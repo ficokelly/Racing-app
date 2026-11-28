@@ -74,6 +74,14 @@ def main():
                         if not E.exact(card,V.aid(x)):runner_errors.append({'runner':name,'issue':'CARD_IDENTITY_MISMATCH'});bad=True;break
                         for i,key in ((2,'horse_id'),(17,'sire'),(18,'dam')):
                             if not x[i] and card.get(key):x[i]=card[key]
+                    if name=='DIGDEEP' and not x[2] and V.n(x[17])==V.n("Poet's Word") and V.n(x[18])==V.n('Theatre View'):
+                        with sqlite3.connect(db) as identity_db:
+                            cols=[z[1] for z in identity_db.execute('pragma table_info(historical_runs)')]
+                            q='select * from historical_runs where "'+cols[17]+'" = ? collate nocase and "'+cols[18]+'" = ? collate nocase'
+                            matches=[z for z in identity_db.execute(q,(x[17],x[18])) if V.n(z[3])==name and z[2]]
+                            ids={z[2] for z in matches}
+                            if len(ids)==1:
+                                x[2]=next(iter(ids))
                     if not all(x[i] for i in (2,9,10,17,18)):runner_errors.append({'runner':name,'missing_fields':[i for i in (2,9,10,17,18) if not x[i]]});bad=True;break
                     x[7],x[8]=exp[name][1],exp[name][0]
                     if x[1].startswith('name:'):x[1]='id:'+str(x[2])
