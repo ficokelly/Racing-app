@@ -1,0 +1,136 @@
+name: Stage220A - Incremental API history and form HPR candidate audit
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage220a-incremental-history-audit.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage220a-candidate-audit
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 requests 'PyYAML>=6,<7'
+      - name: Restore encrypted verified seed from persistent draft release
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          mkdir -p stage220a-work/sealed stage220a-work/restored stage220a-report
+          gh api "repos/$GITHUB_REPOSITORY/releases/461765965" | jq -e '.draft==true and .tag_name=="stage218-history-46175390561-1"' >/dev/null
+          for pair in '805552507 history.tar.gz.gpg.part-000' '805552503 SHA256SUMS'; do
+            read -r id name <<< "$pair"
+            gh api "repos/$GITHUB_REPOSITORY/releases/assets/$id" -H 'Accept: application/octet-stream' > "stage220a-work/sealed/$name"
+          done
+          (cd stage220a-work/sealed && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage220a-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          cat stage220a-work/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage220a-work/restored
+          cd stage220a-work/restored/seed
+          printf '%s  %s\n' 'eefdb981ba949069cf20fa41d9d2e343125d797b008452a8df00ea90f3d8b17c' candidate.sqlite 'a4349c1e3644ac688ff86132063a8762c139c7a413c6872edc1b0694a1f3d7e1' candidate-reference.csv | sha256sum --check --strict
+          cd ../../..
+          rm -rf stage220a-work/sealed
+      - name: Apply existing verified API history reconciliation to private seed copy
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import collections as C,datetime as D,json,pathlib as P,sqlite3
+          from zoneinfo import ZoneInfo
+          from scripts import stage201_recent_history as V
+          w=P.Path('stage220a-work/restored/seed');out=P.Path('stage220a-report')
+          db=w/'candidate.sqlite';ref=w/'candidate-reference.csv'
+          target=(D.datetime.now(ZoneInfo('Europe/Dublin')).date()+D.timedelta(days=1)).isoformat()
+          root=P.Path('data')
+          def counts():
+              with sqlite3.connect(db.resolve().as_uri()+'?mode=ro',uri=True) as c:
+                  return {'races':c.execute('select count(*) from historical_races').fetchone()[0],'runners':c.execute('select count(*) from historical_runs').fetchone()[0],'through':c.execute('select max(race_date) from historical_races').fetchone()[0]}
+          before=counts();assert before=={'races':506390,'runners':5115811,'through':'2026-11-23'}
+          pre=V.coverage(db,target)
+          reports=V.build(root,target)
+          # Only validated rules racing. Never import point-to-point fields.
+          for p in (root/V.LEDGER).glob('????-??-??.json'):
+              obj=json.loads(p.read_text());entries=obj.get('races',[])
+              def allowed(x):
+                  meta=x.get('race_metadata',{});s=' '.join(str(meta.get(k,'')).lower() for k in ('race_name','type','surface'))
+                  return not any(t in s for t in ('point-to-point','point to point','point to-point','point-to point','ptp'))
+              obj['races']=[x for x in entries if allowed(x)]
+              p.write_text(json.dumps(obj,sort_keys=True,separators=(',',':'),ensure_ascii=False)+'\n')
+          changes=V.append(db,ref,target);after=counts()
+          repeat=V.append(db,ref,target);assert counts()==after and not any(x['status']=='ADDED' for x in repeat)
+          assert after['races']==before['races']+sum(x['status']=='ADDED' for x in changes)
+          assert after['runners']==before['runners']+sum(x['starters'] for x in changes if x['status']=='ADDED')
+          with sqlite3.connect(db) as c:
+              assert c.execute('pragma quick_check').fetchall()==[('ok',)]
+              assert not c.execute('pragma foreign_key_check').fetchone()
+              assert after['through']<target
+          post=V.coverage(db,target)
+          summary={'status':'API_CANDIDATE_ONLY','target':target,'before':before,'after':after,'build_counts':dict(C.Counter(x['status'] for x in reports)),'append_counts':dict(C.Counter(x['status'] for x in changes)),'coverage_before':pre,'coverage_after':post,'idempotence':'PASS','production_changed':False,'limitations':['Saved Stage177 seed, not all later repair overlays or v134.','Current-day archive may still be incomplete.','No automatic correction of overlapping races, no promotion.']}
+          (out/'api-update.json').write_text(json.dumps(summary,indent=2)+'\n')
+          print(json.dumps(summary,indent=2))
+          PY
+      - name: Restore existing HPR ledger and reuse exact runner audit without Kaggle
+        run: |
+          set -euo pipefail
+          mkdir -p reports/stage200/ref reports/stage200/output
+          python scripts/stage87_hpr_storage.py restore --dir data/hpr/shards --db reports/stage200/hpr.sqlite
+          python scripts/stage86_hpr_engine.py --mode self-test
+          python - <<'PY'
+          import pathlib as P,yaml,subprocess,os
+          w=P.Path('stage220a-work/restored/seed')
+          # Reuse the proven Stage200 audit with only the source loader replaced.
+          steps=yaml.safe_load(P.Path('.github/workflows/stage200-tomorrow-data-audit.yml').read_text())['jobs']['audit']['steps']
+          block=next(x['run'] for x in steps if x.get('name')=='Audit every runner against the refreshed model database and HPR')
+          old='from stage167_validated_history import refreshed_inputs'
+          new="""from contextlib import contextmanager
+          @contextmanager
+          def refreshed_inputs(base,reference,date):
+           yield P.Path('stage220a-work/restored/seed/candidate.sqlite'),P.Path('stage220a-work/restored/seed/candidate-reference.csv')"""
+          assert block.count(old)==1
+          block=block.replace(old,new,1)
+          oldref="refs=list(P.Path('reports/stage200/ref').rglob('all_races_with_reference_event_ids.csv'));assert len(refs)==1"
+          assert block.count(oldref)==1
+          block=block.replace(oldref,"refs=[P.Path('stage220a-work/restored/seed/candidate-reference.csv')]",1)
+          subprocess.run(['bash','-e','-o','pipefail','-c',block],check=True)
+          PY
+      - name: Build targeted recovery and incremental HPR worklist
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import csv,json,pathlib as P,collections as C
+          p=P.Path('reports/stage200/output');out=P.Path('stage220a-report')
+          audit=json.loads((p/'summary.json').read_text())
+          with (p/'runner-audit.csv').open() as f: rows=list(csv.DictReader(f))
+          flags=lambda r:set(filter(None,r['flags'].split(';')))
+          form={'KNOWN_FORM_NO_EXACT_PEDIGREE_HISTORY','DECLARED_LAST_RUN_DATE_NOT_IN_EXACT_HISTORY','NAME_COLLISION_OR_INCOMPLETE_PEDIGREE_REVIEW'}
+          hpr={'NO_VERIFIED_HPR_PRIOR_RUN','G_LEGACY_HPR_LAST_RUN_GAP'}
+          form_count=sum(bool(flags(r)&form) for r in rows);hpr_count=sum(bool(flags(r)&hpr) for r in rows)
+          summary={'status':'TARGET_SCOPE_ONLY_NOT_DEPLOYED','target':audit['target'],'races':audit['races'],'active':audit['active'],'form_targets':form_count,'hpr_targets':hpr_count,'possible_debuts':sum('POSSIBLE_DEBUT_NOT_CONFIRMED' in flags(r) for r in rows),'flags':audit['flags'],'production_changed':False,'limitations':['Seed plus verified API additions only; v134 and later approved repairs not yet reconciled. These are potential gaps, not proof of missing history.','No HPR recalculation or mutation; target list must be rechecked against consolidated candidate and original G5 state.']}
+          (out/'data-health-summary.json').write_text(json.dumps(summary,indent=2)+'\n')
+          print(json.dumps(summary,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage220a-api-and-data-health-audit
+          path: stage220a-report/
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Clean private history and temporary audit outputs
+        if: always()
+        run: rm -rf stage220a-work "$RUNNER_TEMP/stage220a-gnupg" reports/stage200
