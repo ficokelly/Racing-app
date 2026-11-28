@@ -1,0 +1,137 @@
+name: Stage235Q - Correct source ID reconciliation
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage235q-source-id-reconciliation.yml']
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: stage235q-source-id-reconciliation
+  cancel-in-progress: false
+jobs:
+  recover:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      SOURCE_RUN: '46188876859'
+      ASKED_DATE: '2026-11-29'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 requests kagglehub==0.4.3 kagglesdk==0.1.38 'PyYAML>=6,<7'
+      - name: Verify completed upstream and encrypted snapshot manifest
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_RUN" =~ ^[0-9]+$ ]]
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          mkdir -p stage233b-work/{sealed,restored,evidence} stage233b-report
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" | jq -e --arg repo "$GITHUB_REPOSITORY" '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .head_repository.full_name==$repo and .path==".github/workflows/stage233b-external-form-recovery.yml"' >/dev/null
+          gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name "stage233b-external-recovery-$SOURCE_RUN" --dir stage233b-work/evidence
+          python - <<'PY'
+          import json,pathlib as P,os,re,subprocess
+          w=P.Path('stage233b-work');e=w/'evidence';repo=os.environ['GITHUB_REPOSITORY']
+          m=json.loads((e/'manifest.json').read_text());r=json.loads((e/'backup-receipt.json').read_text())
+          assert m['schema']=='stage233b-candidate-v1' and m['status']=='EXTERNAL_REPAIR_CANDIDATE_NOT_DEPLOYED' and m['model_parity_verified'] is False and set(m['views'])=={'shared','g5-stage167'} and m['production_changed'] is False
+          assert r['status']=='ENCRYPTED_DRAFT_BACKUP_SAVED' and r['tag'].startswith('stage233b-history-'+os.environ['SOURCE_RUN']+'-')
+          rel=json.loads(subprocess.check_output(['gh','api',f'repos/{repo}/releases/{int(r["release_id"])}'],text=True))
+          assert rel['draft'] is True and rel['tag_name']==r['tag']
+          assets={a['name']:a for a in rel['assets']}
+          assert {k:v['size'] for k,v in assets.items()}==r['encrypted_assets']
+          assert 'SHA256SUMS' in assets and len(assets)>1
+          for name,a in assets.items():
+              assert name=='SHA256SUMS' or re.fullmatch(r'history\.tar\.gz\.gpg\.part-[0-9]{3}',name)
+              with (w/'sealed'/name).open('wb') as f:subprocess.run(['gh','api',f'repos/{repo}/releases/assets/{int(a["id"])}','-H','Accept: application/octet-stream'],stdout=f,check=True)
+              assert (w/'sealed'/name).stat().st_size==a['size']
+          PY
+          (cd stage233b-work/sealed && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage233b-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          cat stage233b-work/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage233b-work/restored
+          python - <<'PY'
+          import hashlib,json,pathlib as P,datetime as D,sqlite3,os
+          from zoneinfo import ZoneInfo
+          w=P.Path('stage233b-work');m=json.loads((w/'evidence/manifest.json').read_text())
+          assert json.loads((w/'restored/manifest.json').read_text())==m
+          target=os.environ['ASKED_DATE']; today=D.datetime.now(ZoneInfo('Europe/Dublin')).date(); assert D.date.fromisoformat(target) in (today,today+D.timedelta(days=1))
+          assert m['target_exclusive']==target,'Snapshot is for a different declaration day; do not relabel'
+          for view,v in m['views'].items():
+              for file,k in [('candidate.sqlite','database_sha256'),('candidate-reference.csv','reference_sha256')]:
+                  p=w/'restored'/view/file
+                  with p.open('rb') as f:assert hashlib.file_digest(f,'sha256').hexdigest()==v[k]
+              with sqlite3.connect((w/'restored'/view/'candidate.sqlite').resolve().as_uri()+'?mode=ro',uri=True) as c:
+                  assert c.execute('pragma quick_check').fetchall()==[('ok',)]
+                  assert c.execute('select max(race_date),count(*) from historical_races').fetchone()==(v['through'],v['races'])
+                  assert v['through']<target
+          print('Both encrypted history views restored and verified')
+          PY
+          rm -rf stage233b-work/sealed
+      - name: Diagnose exact field discrepancies without modifying history
+        run: |
+          python - <<'PY'
+          import json,pathlib as P,sqlite3,os,collections
+          import kagglehub
+          from scripts import stage203c_consolidated_history as V,stage203d_archive_recovery as A,stage203_identity_recovery as E,stage233b_external_form_recovery as B
+          root=P.Path('data');target=os.environ['ASKED_DATE'];ev=json.loads((root/f'stage233a-external-evidence-{target}.json').read_text())
+          specs=[x for x in ev['domestic'] if x['horse'] in {'Full of Charm','Inion Tiogair','Iceberg Theory','Lord Roco'}]
+          dates={x['date'] for x in specs}|{d[0] for x in ev['additional_rules_history'] for d in x['starts']}
+          src=P.Path(kagglehub.dataset_download('deltaromeo/horse-racing-results-ukireland-2015-2025/versions/134'))
+          groups,meta=V.load_source(src,dates);out=[]
+          for s in specs:
+              exp={V.n(h):tuple(v) for h,v in s['field'].items()}; k=V.n(s['horse']); candidates=[]
+              for rid in groups:
+                  m=meta[rid][0]
+                  if m[1]!=s['date'] or A.keycourse(m[2])!=A.keycourse(s['course']):continue
+                  by=A.source_field(groups,rid)
+                  if k not in by and set(by)!=set(exp):continue
+                  race,conf=V.merge_values(meta[rid]);missing=collections.Counter();conflicts=collections.Counter()
+                  for name,variants in by.items():
+                      x,df=V.merge_values(variants,ignore=(7,8))
+                      for i in df:conflicts[str(i)]+=1
+                      for i in (2,9,10,17,18):
+                          if not x[i]:missing[str(i)]+=1
+                  candidates.append({'type':m[3],'type_match':B.safe_type(m[3],s),'missing_expected_names':sorted(set(exp)-set(by)),'extra_names':sorted(set(by)-set(exp)),'outcome_conflicts':[n for n in set(by)&set(exp) if any(V.st(x) not in (exp[n],('UNKNOWN',None)) for x in by[n])],'race_conflict_fields':conf,'race_missing_fields':[i for i in (3,4,5,6,9) if not race[i]],'runner_missing_field_counts':dict(missing),'runner_conflict_field_counts':dict(conflicts)})
+              out.append({'horse':s['horse'],'candidates':candidates})
+          for x in ev['additional_rules_history']:
+              for day,course,pos in x['starts']:
+                  matches=[]
+                  for rid in groups:
+                      m=meta[rid][0]
+                      if m[1]!=day or A.keycourse(m[2])!=A.keycourse(course):continue
+                      by=A.source_field(groups,rid);v=by.get(V.n(x['horse']),[])
+                      if v:matches.append({'type':m[3],'field_size':len(by),'exact_identity':any(E.exact(x,V.aid(y)) for y in v),'position_match':any(V.st(y)==('FINISHED',pos) for y in v),'missing_identity_fields':sorted({i for y in v for i in (2,17,18) if not y[i]})})
+                  out.append({'horse':x['horse'],'date':day,'candidates':matches})
+          names={V.n(n) for s in specs for n in s['field']}|{V.n(x['horse']) for x in ev['additional_rules_history']}
+          for view in ('shared','g5-stage167'):
+              db=P.Path('stage233b-work/restored')/view/'candidate.sqlite'
+              with sqlite3.connect(db.resolve().as_uri()+'?mode=ro',uri=True) as c:
+                  c.create_function('norm',1,lambda x:V.n(str(x or '')))
+                  cols=[x[1] for x in c.execute('pragma table_info(historical_runs)')]
+                  print('IDENTITY_SCHEMA',view,json.dumps(cols))
+                  nc=next((x for x in ('horse','horse_name','runner_name') if x in cols),None)
+                  ids=[x for x in ('horse_source_id','sire','dam') if x in cols]
+                  if nc and ids:
+                      quoted=','.join('"'+x+'"' for x in ids)
+                      q='select norm("'+nc+'"),'+quoted+',count(*) from historical_runs where norm("'+nc+'") in ('+','.join('?' for _ in names)+') group by 1,'+','.join(str(z) for z in range(2,len(ids)+2))
+                      found=collections.defaultdict(list)
+                      for row in c.execute(q,sorted(names)):
+                          found[row[0]].append(dict(zip(ids+['records'],row[1:])))
+                      for name in sorted(names):
+                          print('IDENTITY_CANDIDATES',json.dumps({'view':view,'name':name,'candidates':found[name]},default=str))
+          print('TARGETED_DISCREPANCIES',json.dumps({'target':target,'production_changed':False,'rows':out}),flush=True)
+          PY
+      - name: Remove private files
+        if: always()
+        run: rm -rf stage233b-work "$RUNNER_TEMP/stage233b-gnupg"
