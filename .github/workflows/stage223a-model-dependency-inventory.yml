@@ -1,0 +1,57 @@
+name: Stage223A - Model dependency inventory
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage223a-model-dependency-inventory.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Inventory actual route recipes and scheduled model consumers
+        run: |
+          set -euo pipefail
+          mkdir -p stage223a-report
+          python - <<'PY'
+          import ast,collections as C,hashlib,json,pathlib as P,re,textwrap,os
+          root=P.Path('.github/workflows');raw=(root/'stage196f-route-first-combined.yml').read_text()
+          routes=json.loads(raw.split("cat > stage196-work/routes.json <<'ROUTES'\n",1)[1].split('\n          ROUTES',1)[0])
+          assert len(routes)==38
+          # Extract the exact existing family router; no model scoring or database reads.
+          match=re.search(r'(?m)^([ ]+)def family_for\(model\):\n((?:.*\n)+?)(?=\1family_fields=)',raw)
+          assert match,'Router anchors changed'
+          fn=textwrap.dedent(match.group(0));tree=ast.parse(fn)
+          assert len(tree.body)==1 and isinstance(tree.body[0],ast.FunctionDef)
+          ns={};exec(compile(tree,'family_router','exec'),ns)
+          family=ns['family_for']
+          overlay=(root/'stage206-audited-route-first.yml').read_text()
+          assert "'--models',g5,'--db',legacy_db,'--reference',legacy_ref,'--hpr',hpr" in overlay
+          records=[]
+          for typ,v in sorted(routes.items()):
+              model=v['model'];fam=family(model)
+              records.append({'race_type':typ,'model':model,'family':fam,'history_view':'G5_STAGE167_BASELINE' if fam=='G5' else 'SHARED_STAGE167_WITH_REPAIRS','additional_input':'G5 saved G3 state, G5 models and HPR' if fam=='G5' else 'See exact recipe and adapter references; runtime verification pending'})
+          keywords=re.compile(r'(?i)kaggle|historical_ukie_staging|stage167|hpr|strike-rates|racecards|stage109|stage128|form-identity|racing-results|roi-racetype')
+          candidates=[]
+          for p in sorted(root.glob('*.yml')):
+              body=p.read_text(errors='replace')
+              if not re.search(r'(?m)^\s+schedule\s*:',body):continue
+              evidence=[{'line':i,'text':s.strip()[:350]} for i,s in enumerate(body.splitlines(),1) if keywords.search(s)]
+              if evidence:candidates.append({'workflow':p.name,'evidence':evidence[:40],'total_matching_lines':len(evidence),'truncated':len(evidence)>40})
+          report={'status':'STATIC_INVENTORY_ONLY','route_count':len(records),'distinct_models':len({r['model'] for r in records}),'families':dict(C.Counter(r['family'] for r in records)),'routes':records,'scheduled_workflow_candidates':candidates,'route_source_sha256':hashlib.sha256(raw.encode()).hexdigest(),'stage206_overlay_sha256':hashlib.sha256(overlay.encode()).hexdigest(),'limitations':['Stage196F/206 candidate route definitions; live app routing parity not verified.','Scheduled workflow evidence is a discovery inventory, not proof of actual model input access.','Next phase requires runtime coverage and provenance for every model, including non-combined models.'],'production_changed':False}
+          P.Path('stage223a-report/inventory.json').write_text(json.dumps(report,indent=2)+'\n')
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:f.write('## Candidate model dependency inventory\n\n'+json.dumps({k:v for k,v in report.items() if k not in ('routes','scheduled_workflow_candidates')},indent=2)+'\n')
+          print('Routes',len(records),'models',report['distinct_models'],'scheduled candidates',len(candidates))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage223a-dependency-inventory
+          path: stage223a-report/
+          if-no-files-found: warn
+          retention-days: 90
