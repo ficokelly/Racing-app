@@ -1,0 +1,82 @@
+name: Stage234D - Targeted alternate-provider historical evidence
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage234d-alternate-provider-evidence.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    env:
+      PUNTERSEDGE_API_KEY: ${{ secrets.PUNTERSEDGE_API_KEY }}
+      PYTHONPATH: .:scripts
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Query only unresolved historical fields with Dublin-Sydney date safeguards
+        run: |
+          set -euo pipefail
+          mkdir -p stage234d-report
+          python - <<'PY'
+          import datetime as D,json,pathlib as P,os,collections as C,urllib.error,hashlib,re,unicodedata
+          from scripts.stage213_collection import fetch_pages,sydney_dates,timestamp,DUBLIN
+          root=P.Path('data');out=P.Path('stage234d-report')
+          ev=json.loads((root/'stage233a-external-evidence-2026-11-29.json').read_text())
+          targets=[s for s in ev['domestic'] if s['horse'] in ('Full of Charm','Lord Roco','Inion Tiogair','Iceberg Theory')]
+          def n(x):
+              s=unicodedata.normalize('NFKD',str(x or '')).encode('ascii','ignore').decode().upper()
+              return re.sub('[^A-Z0-9]','',re.sub(r'\s*\((?:IRE|GB|FR|USA|GER|AUS|NZ|IT|JPN)\)\s*$','',s))
+          def venue(x):
+              return n(re.sub(r'\s*\((?:AW|IRE|GB)\)','',str(x or ''),flags=re.I))
+          def state(h):
+              s=n(h.get('status') or h.get('outcome'));p=h.get('position',h.get('finish_pos'))
+              t=n(p)
+              if s in ('NR','NONRUNNER','SCRATCHED','WITHDRAWN','DNS') or t in ('NR','NONRUNNER','SCRATCHED','WITHDRAWN','DNS'):return ('NR',None)
+              terminal={'PU':'PU','PULLEDUP':'PU','F':'F','FELL':'F','UR':'UR','UNSEATEDRIDER':'UR','BD':'BD','BROUGHTDOWN':'BD','RO':'RO','RANOUT':'RO','REF':'REF','REFUSED':'REF'}
+              if s in terminal or t in terminal:return (terminal.get(s) or terminal[t],None)
+              if not isinstance(p,bool) and re.fullmatch(r'[0-9]+(?:\.0+)?',str(p)) and float(p)>0:return ('FINISHED',int(float(p)))
+              return ('UNKNOWN',None)
+          days=sorted({str(d) for s in targets for d in sydney_dates(D.date.fromisoformat(s['date']))})
+          key=os.environ.get('PUNTERSEDGE_API_KEY');queries={};results=[]
+          if key:
+              for day in days:
+                  try:
+                      rr,remaining,pages=fetch_pages(key,date=day)
+                      queries[day]={'complete':True,'returned':len(rr),'pages':len(pages)}
+                      results.extend(rr)
+                      if str(remaining).isdigit() and int(remaining)<=2:break
+                  except urllib.error.HTTPError as e:
+                      queries[day]={'complete':False,'http':e.code}
+                      if e.code in (401,402,403,429):break
+                  except (ValueError,OSError,RuntimeError) as e:
+                      queries[day]={'complete':False,'error':type(e).__name__}
+          decisions=[]
+          for s in targets:
+              expected={n(h):tuple(x) for h,x in s['field'].items()}
+              opts={}
+              for r in results:
+                  st=timestamp(r.get('start_time'))
+                  if not st or st.astimezone(DUBLIN).date().isoformat()!=s['date'] or st.astimezone(DUBLIN).strftime('%H:%M')!=s['time'] or venue(r.get('venue_canonical') or r.get('venue'))!=venue(s['course']):continue
+                  if str(r.get('status')).lower() not in ('final','official','finished','complete','completed','resulted') or r.get('country') not in ('GB','IE') or not r.get('race_id'):continue
+                  active=[h for h in r.get('runners',[]) if state(h)[0]!='NR']
+                  field={n(h.get('horse') or h.get('name')):state(h) for h in active}
+                  if len(field)!=len(active) or '' in field:continue
+                  match=field==expected
+                  result={'race_id':str(r['race_id']),'field_matches_independent_evidence':match,'starters':len(active),'unknown_outcomes':sum(x[0]=='UNKNOWN' for x in field.values()),'field_checksum':hashlib.sha256(json.dumps(sorted(field.items()),separators=(',',':')).encode()).hexdigest()}
+                  opts[(result['race_id'],result['field_checksum'])]=result
+              complete=all(queries.get(str(d),{}).get('complete') for d in sydney_dates(D.date.fromisoformat(s['date'])))
+              matches=[v for v in opts.values() if v['field_matches_independent_evidence']]
+              decisions.append({'horse':s['horse'],'date':s['date'],'complete_date_queries':complete,'matches':matches,'candidate_count':len(opts),'status':'UNIQUE_CORROBORATED_FIELD' if complete and len(opts)==1 and len(matches)==1 else 'REVIEW_REQUIRED'})
+          report={'status':'ALTERNATE_PROVIDER_EVIDENCE_ONLY','queries':queries,'decisions':decisions,'production_changed':False,'notes':'Only the four unresolved dates/fields from Stage233A are queried. No raw provider data or HPR calculations are published. Matching fields still require exact identities, metadata and merge validation.'}
+          (out/'summary.json').write_text(json.dumps(report,indent=2)+'\n')
+          print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage234d-alternate-provider-evidence
+          path: stage234d-report/
+          retention-days: 30
