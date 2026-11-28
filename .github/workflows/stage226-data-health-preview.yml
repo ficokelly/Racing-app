@@ -1,0 +1,81 @@
+name: Stage226 - Data Health dashboard evidence preview
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage226-data-health-preview.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Assemble verified audit evidence, without asserting unverified coverage
+        run: |
+          set -euo pipefail
+          mkdir -p stage226-report stage226-work
+          python - <<'PY'
+          import json,subprocess,pathlib as P,datetime as D,os,html
+          repo=os.environ['GITHUB_REPOSITORY'];out=P.Path('stage226-report');work=P.Path('stage226-work')
+          sources=[
+              ('history_backup',46175390561,'stage218-backup-audit-46175390561','manifest.json'),
+              ('kaggle_monitor',46174505013,'stage219a-version-monitor','monitor.json'),
+              ('kaggle_candidate',46175394150,'stage219b-version134-audit','summary.json'),
+              ('model_dependency_inventory',46174590942,'stage223a-dependency-inventory','inventory.json'),
+              ('combined_probability_parity',46174569743,'stage225a-probability-parity','parity.json'),
+              ('combined_feed_preview',46175353458,'stage225b-combined-preview','summary.json')]
+          def api(path):return json.loads(subprocess.check_output(['gh','api',f'repos/{repo}/{path}'],text=True,timeout=45))
+          evidence={}
+          for key,rid,artifact,file in sources:
+              record={'run_id':rid,'run_url':f'https://github.com/{repo}/actions/runs/{rid}'}
+              try:
+                  run=api(f'actions/runs/{rid}')
+                  record.update(workflow_status=run['status'],conclusion=run['conclusion'],updated_at=run['updated_at'])
+                  if run['status']=='completed' and run['conclusion']=='success':
+                      folder=work/key;folder.mkdir()
+                      subprocess.run(['gh','run','download',str(rid),'--repo',repo,'--name',artifact,'--dir',str(folder)],check=True,timeout=90,capture_output=True)
+                      matches=list(folder.rglob(file));assert len(matches)==1
+                      obj=json.loads(matches[0].read_text())
+                      # Keep only aggregate, displayable provenance and diagnostic counts.
+                      allowed=('status','mode','target_exclusive','kaggle_version','views','checked_at','latest_detected_version','deployed_model_baseline_version','candidate_through','version','races','runners','counts','route_count','distinct_models','families','max_absolute_error','basis','models','dates','production_changed','limitations','note')
+                      record['metrics']={k:v for k,v in obj.items() if k in allowed}
+                      if 'views' in record['metrics']:
+                          record['metrics']['views']={k:{a:b for a,b in v.items() if a in ('first','through','races','runner_records','reference_rows')} for k,v in record['metrics']['views'].items()}
+                      record['evidence_status']='AVAILABLE'
+                  else:record['evidence_status']='NOT_YET_VERIFIED'
+              except Exception as exc:record['evidence_status']='UNAVAILABLE';record['error_type']=type(exc).__name__
+              evidence[key]=record
+          dynamic=[('incremental_api_and_form_hpr',46176432850),('standalone_probabilities',46176385413),('hot_pots_ui_preview',46176038107)]
+          for key,rid in dynamic:
+              run=api(f'actions/runs/{rid}')
+              evidence[key]={'run_id':rid,'run_url':run['html_url'],'workflow_status':run['status'],'conclusion':run['conclusion'],'updated_at':run['updated_at'],'evidence_status':'REPORT_NOT_IMPORTED'}
+          report={'schema':'rhp-data-health-preview-v1','generated_at':D.datetime.now(D.timezone.utc).isoformat(),'status':'PREVIEW_NOT_LIVE','production_database_validated':False,'all_model_coverage_verified':False,'sources':evidence,'notes':['Successful candidate workflow is not live deployment.','Data coverage is reported only when supported by a specific validated audit.','The seed excludes later repair overlays; Kaggle 134 remains a staged candidate.','Missing runner, trainer, jockey and HPR metrics remain unknown until the consolidated coverage audit passes.']}
+          (out/'data-health.json').write_text(json.dumps(report,indent=2)+'\n')
+          esc=lambda x:html.escape(str(x),quote=True)
+          rows=[]
+          labels={'history_backup':'Historical database backup','kaggle_monitor':'Daily Kaggle version check','kaggle_candidate':'Kaggle 134 candidate','model_dependency_inventory':'Model dependency inventory','combined_probability_parity':'Win probability parity','combined_feed_preview':'App probability integration','incremental_api_and_form_hpr':'API, form and HPR audit','standalone_probabilities':'Standalone probability audit','hot_pots_ui_preview':'App layout preview'}
+          for key,record in evidence.items():
+              m=record.get('metrics',{});status=record['conclusion'] or record['workflow_status']
+              detail=m.get('status') or record['evidence_status']
+              metrics=[]
+              for field,label in [('latest_detected_version','Detected version'),('deployed_model_baseline_version','Model baseline version'),('candidate_through','Candidate cutoff'),('races','Races'),('runners','Runners'),('route_count','Routes'),('distinct_models','Models')]:
+                  if field in m:metrics.append(f'<span>{esc(label)}: <b>{esc(m[field])}</b></span>')
+              for name,v in m.get('views',{}).items():
+                  metrics.append(f'<span>{esc(name)}: <b>{esc(v.get("races"))}</b> races · through {esc(v.get("through"))}</span>')
+              rows.append(f'<article><h2>{esc(labels[key])}</h2><p><strong>{esc(status)}</strong> · {esc(detail)}</p><div class="metrics">{"".join(metrics)}</div><a href="{esc(record["run_url"])}">View evidence</a></article>')
+          page='<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Data Health preview</title><style>body{font:16px system-ui;background:#101b22;color:#eef6fa;margin:0;padding:16px;max-width:760px;margin:auto}h1{font-size:25px}h2{font-size:17px;margin:0}article{background:#1b2b35;border:1px solid #405462;border-radius:12px;padding:14px;margin:12px 0}p{line-height:1.5}a{color:#a7d7f0}.metrics{display:flex;flex-direction:column;gap:6px;margin:8px 0}.note{color:#c3d1db}</style><h1>Data Health</h1><p class="note">Preview · candidate evidence, not live model certification</p>'+''.join(rows)+'<article><h2>Production coverage</h2><p>Not yet certified. Historical form, HPR and all-model coverage still need full validation.</p></article></html>'
+          (out/'data-health.html').write_text(page)
+          print(json.dumps({k:{'workflow_status':v['workflow_status'],'evidence_status':v['evidence_status']} for k,v in evidence.items()},indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage226-data-health-preview
+          path: stage226-report/
+          retention-days: 7
