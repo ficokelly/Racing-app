@@ -1,0 +1,83 @@
+name: Stage225E - Exact standalone probability integration
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage225e-exact-standalone-integration.yml']
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: stage225e-exact-standalone-integration
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONPATH: .:scripts
+      STANDALONE_VERSION_BUNDLE: stage225e-work/standalone-version-calibration.json
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy==2.2.6
+      - name: Restore and test verified standalone calibration
+        run: |
+          set -euo pipefail
+          mkdir -p stage225e-work stage225e-report
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/46176540376" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .path==".github/workflows/stage225d-standalone-calibration.yml"' >/dev/null
+          gh run download 46176540376 --repo "$GITHUB_REPOSITORY" --name stage225d-standalone-version-calibration --dir stage225e-work
+          python - <<'PY'
+          import json,os,pathlib as P
+          from scripts.stage225_exact_version import load_parameters,estimate_exact
+          path=P.Path(os.environ['STANDALONE_VERSION_BUNDLE'])
+          doc=json.loads(path.read_text())
+          p=load_parameters(doc)
+          assert {m for m,v in p}=={'A','C','D'} and len(p)==3
+          ranks=[{'horse':str(i),'rank':i} for i in range(1,11)]
+          for m,v in p:
+              e=estimate_exact(ranks,m,v,p,doc['cutoff_exclusive'])
+              assert abs(sum(r['estimated_win_probability'] for r in e)-1)<1e-9
+              assert [r['rank'] for r in e]==[r['rank'] for r in ranks]
+              assert estimate_exact(ranks,m,v+'-other',p,doc['cutoff_exclusive']) is None
+              try:estimate_exact(ranks,m,v,p,'2026-01-01')
+              except ValueError:pass
+              else:raise AssertionError('Chronology check failed')
+          doc['source_run']=46176540376
+          doc['integration_test']='PASS'
+          path.write_text(json.dumps(doc,indent=2)+'\n')
+          print('Exact A/C/D version mapping and chronology tests PASS')
+          PY
+      - name: Audit saved upcoming standalone output with validated exact-version estimates
+        run: |
+          set -euo pipefail
+          python -m py_compile scripts/stage225_exact_version.py scripts/stage225c_standalone_probabilities.py
+          python -u scripts/stage225c_standalone_probabilities.py
+          cp stage225c-report/summary.json stage225e-report/
+          cp stage225c-report/all-model-probability-preview.json stage225e-report/
+          cp "$STANDALONE_VERSION_BUNDLE" stage225e-report/calibration.json
+          cat stage225e-report/summary.json >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain verified calibration metadata for future standalone audits
+        run: |
+          set -euo pipefail
+          cp "$STANDALONE_VERSION_BUNDLE" data/stage225-standalone-version-calibration.json
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add data/stage225-standalone-version-calibration.json
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m 'Stage225E: retain tested exact-version probability calibration metadata'
+          for i in 1 2 3; do
+            git pull --rebase origin main && git push origin HEAD:main && exit 0
+            sleep 3
+          done
+          exit 1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage225e-standalone-integration
+          path: stage225e-report/
+          if-no-files-found: warn
+          retention-days: 30
