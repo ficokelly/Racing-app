@@ -1,0 +1,143 @@
+name: Stage230 - Repair date-specific app trainer and jockey form
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage230-dated-form-app-repair.yml']
+  schedule:
+    - cron: '20 0,7 * * *'
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: stage230-dated-form-app
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+      - name: Recover date-correct data and patch app without modifying scoring
+        run: |
+          set -euo pipefail
+          mkdir -p stage230-report data/strike-rates-by-date
+          python - <<'PY'
+          import datetime as D,json,pathlib as P,os,subprocess
+          from zoneinfo import ZoneInfo
+          root=P.Path('data/strike-rates-by-date');repo=os.environ['GITHUB_REPOSITORY'];tz=ZoneInfo('Europe/Dublin')
+          today=D.datetime.now(tz).date()
+          live=json.loads(P.Path('data/strike-rates.json').read_text())
+          def valid(x,asof):
+              return x.get('as_of')==asof and isinstance(x.get('periods'),dict) and bool(x['periods']) and all(all(d<=asof for d in v.get('dates_available',[])) for v in x['periods'].values())
+          report=[]
+          for d in (today-D.timedelta(days=1),today):
+              day=d.isoformat();dest=root/(day+'.json')
+              if valid(live,day):
+                  x=live;source='CURRENT_EXACT_DATED_FEED'
+              elif dest.exists() and valid(json.loads(dest.read_text()),day):
+                  report.append({'as_of':day,'status':'VERIFIED_SNAPSHOT_RETAINED'});continue
+              else:
+                  until=D.datetime.combine(d+D.timedelta(days=1),D.time.min,tz)-D.timedelta(seconds=1)
+                  commits=json.loads(subprocess.check_output(['gh','api','-X','GET',f'repos/{repo}/commits','-f','path=data/strike-rates.json','-f','until='+until.astimezone(D.timezone.utc).isoformat(),'-F','per_page=15'],text=True))
+                  x=None;source=None
+                  for c in commits[:8]:
+                      ts=D.datetime.fromisoformat(c['commit']['committer']['date'].replace('Z','+00:00'))
+                      if ts>until:continue
+                      data=json.loads(subprocess.check_output(['gh','api',f'repos/{repo}/contents/data/strike-rates.json?ref={c["sha"]}','-H','Accept: application/vnd.github.raw+json'],text=True))
+                      if valid(data,day):x=data;source=c['sha'];break
+                  if x is None:
+                      report.append({'as_of':day,'status':'NO_EXACT_SNAPSHOT'});continue
+              dest.write_text(json.dumps(x,separators=(',',':'),ensure_ascii=False)+'\n')
+              report.append({'as_of':day,'status':'EXACT_DATED_FEED','source':source})
+          P.Path('stage230-report/summary.json').write_text(json.dumps(report,indent=2)+'\n')
+          print(json.dumps(report))
+          p=P.Path('index.html');s=p.read_text()
+          if 'RHP_STAGE230_DATED_FORM' not in s:
+              def once(a,b):
+                  global s
+                  assert s.count(a)==1,(a[:120],s.count(a))
+                  s=s.replace(a,b,1)
+              once('function formStats(row,type){','''// RHP_STAGE230_DATED_FORM
+          const rhp230DatedForms=new Map();
+          const rhp230Indexes=new WeakMap();
+          function rhp230Prior(day){
+           if(!/^\d{4}-\d{2}-\d{2}$/.test(day||''))return '';
+           const d=new Date(day+'T12:00:00Z');d.setUTCDate(d.getUTCDate()-1);return d.toISOString().slice(0,10);
+          }
+          function rhp230FormFor(day){
+           const prior=rhp230Prior(day);if(!prior)return null;
+           if(formData?.as_of===prior)return formData;
+           const exact=rhp230DatedForms.get(prior);if(exact?.as_of===prior)return exact;
+           return formData?.as_of&&formData.as_of<=prior?formData:null;
+          }
+          function rhp230FormIndex(raw){
+           if(!rhp230Indexes.has(raw)){
+            const old=formIndex;indexFormNames(raw);rhp230Indexes.set(raw,formIndex);formIndex=old;
+           }return rhp230Indexes.get(raw);
+          }
+          function formStats(row,type){
+            const data=rhp230FormFor(row.day),idx=data?rhp230FormIndex(data):null;''')
+              start=s.index('function formStats(row,type){');end=s.index('function indexFormNames(raw){',start)
+              block=s[start:end].replace('!formData||!formData.periods','!data||!data.periods').replace('formData.as_of','data.as_of').replace('formData.periods','data.periods').replace('formIndex[type]','idx[type]')
+              s=s[:start]+block+s[end:]
+              once('formData=raw;indexFormNames(raw);autoWatchQualifiers();','''formData=raw;indexFormNames(raw);
+            const dateKeys=[marketDateFor('today'),marketDateFor('tomorrow')].map(rhp230Prior).filter(Boolean);
+            await Promise.all([...new Set(dateKeys)].map(async d=>{
+             if(raw.as_of===d){rhp230DatedForms.set(d,raw);return;}
+             try{const r=await fetch('./data/strike-rates-by-date/'+d+'.json?v='+Date.now(),{cache:'no-store'});if(r.ok){const x=await r.json();if(x.as_of===d&&x.periods)rhp230DatedForms.set(d,x);}}catch(_){}
+            }));
+            autoWatchQualifiers();''')
+              once('function hotPeriod(){\n if(!formData?.periods)return null;\n const asOf=formData.as_of;', '''function hotPeriod(){
+           const days=rhpValues(hotSelectedDay).map(marketDateFor).sort();
+           const data=rhp230FormFor(days[0]);if(!data?.periods)return null;
+           const asOf=data.as_of;''')
+              once('const p=formData.periods[String(hotDays)];','const p=data.periods[String(hotDays)];')
+              once('return {period:p,days:verified,requestedDays:hotDays};','return {period:p,days:verified,requestedDays:hotDays,asOf};')
+              once('Matched results through ${formData.as_of}','Matched results through ${info.asOf}')
+              once('const stat=trainerStat||formStats(row,type);','const stat=formStats(row,type);')
+              p.write_text(s)
+          PY
+          python - <<'PY'
+          import pathlib as P,re,subprocess
+          s=P.Path('index.html').read_text()
+          for i,js in enumerate(re.findall(r'<script\b[^>]*>([\s\S]*?)</script\s*>',s,re.I)):
+              if not js.strip():continue
+              f=P.Path('stage230-report')/f'check-{i}.js';f.write_text(js);subprocess.run(['node','--check',str(f)],check=True);f.unlink()
+          assert 'RHP_STAGE230_DATED_FORM' in s
+          PY
+          node <<'JS'
+          const fs=require('fs'),vm=require('vm'),assert=require('assert/strict');
+          const html=fs.readFileSync('index.html','utf8'),start=html.indexOf('const formName='),end=html.indexOf('function renderBands(){',start);
+          const ctx=vm.createContext({formData:null,formIndex:{trainer:{},jockey:{}},trainerDays:14,jockeyDays:14});
+          vm.runInContext(html.slice(start,end),ctx);
+          const current={as_of:'2026-11-28',periods:{'1':{dates_available:['2026-11-28'],trainers:{a:{name:'Example',wins:1,runs:1}},jockeys:{}}}};
+          const prior={as_of:'2026-11-27',periods:{'1':{dates_available:['2026-11-27'],trainers:{a:{name:'Example',wins:0,runs:2}},jockeys:{}}}};
+          ctx.formData=current;ctx.prior=prior;vm.runInContext("rhp230DatedForms.set('2026-11-27',prior)",ctx);
+          assert.equal(ctx.formStats({trainer:'Example',trainer_id:'a',day:'2026-11-28'},'trainer').runs,2);
+          assert.equal(ctx.formStats({trainer:'Example',trainer_id:'a',day:'2026-11-29'},'trainer').wins,1);
+          assert.equal(ctx.formStats({trainer:'Example',trainer_id:'a',day:'2026-11-26'},'trainer'),null);
+          console.log('PASS: prior-date form and no same-day leakage');
+          JS
+          git diff --check
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add index.html data/strike-rates-by-date/
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m 'Stage230: date-specific trainer and jockey form display; preserve live model data'
+          for i in 1 2 3; do
+            git pull --rebase origin main && git push origin HEAD:main && exit 0
+            sleep 3
+          done
+          exit 1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage230-dated-form-report
+          path: stage230-report/summary.json
+          retention-days: 30
