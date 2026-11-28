@@ -1,0 +1,64 @@
+name: Stage219A - Daily Kaggle version monitor
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage219a-kaggle-version-monitor.yml']
+  schedule:
+    - cron: '12 4 * * *'
+permissions:
+  contents: read
+concurrency:
+  group: stage219a-kaggle-monitor
+  cancel-in-progress: false
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check exact version metadata without downloading dataset
+        run: |
+          set -euo pipefail
+          mkdir -p stage219a-report
+          python - <<'PY'
+          import json, datetime, time, os
+          from pathlib import Path
+          from urllib.request import Request, urlopen
+          dataset='deltaromeo/horse-racing-results-ukireland-2015-2025'
+          # Existing form baseline is not proof of deployment into all models.
+          form=json.loads(Path('data/kaggle-form-baseline.json').read_text())
+          deployed=132
+          state=Path('data/history-storage/deployed-manifest.json')
+          if state.exists():
+              manifest=json.loads(state.read_text())
+              assert manifest.get('status')=='PRODUCTION_VALIDATED'
+              deployed=int(manifest['kaggle_version'])
+          report={'checked_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'dataset':dataset,'deployed_model_baseline_version':deployed,'form_baseline_version':form['version'],'latest_detected_version':None,'downloaded':False,'production_changed':False}
+          for attempt in range(3):
+              try:
+                  url='https://www.kaggle.com/api/v1/datasets/view/'+dataset
+                  with urlopen(Request(url,headers={'Accept':'application/json','User-Agent':'RacingApp-version-monitor/1.0'}),timeout=45) as r:
+                      obj=json.load(r)
+                  version=next((int(obj[k]) for k in ('currentVersionNumber','versionNumber','current_version_number','version_number') if str(obj.get(k)).isdigit() and int(obj[k])>0),None)
+                  if version is None: raise ValueError('No explicit version in metadata')
+                  report.update(latest_detected_version=version,provider_updated_at=obj.get('lastUpdated') or obj.get('last_updated'),status='NEW_VERSION_PENDING_VALIDATION' if version>deployed else 'UP_TO_DATE' if version==deployed else 'PROVIDER_VERSION_REGRESSION')
+                  break
+              except Exception as exc:
+                  report.update(status='METADATA_CHECK_FAILED',error=type(exc).__name__+': '+str(exc)[:300])
+                  if attempt<2: time.sleep(10*(attempt+1))
+          if report['latest_detected_version'] is not None: report.pop('error',None)
+          Path('stage219a-report/monitor.json').write_text(json.dumps(report,indent=2)+'\n')
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f: f.write('## Kaggle daily metadata monitor\n\n'+json.dumps(report,indent=2)+'\n')
+          print(json.dumps(report,indent=2))
+          if report['status'] in ('METADATA_CHECK_FAILED','PROVIDER_VERSION_REGRESSION'): raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage219a-version-monitor
+          path: stage219a-report/
+          if-no-files-found: warn
+          retention-days: 90
