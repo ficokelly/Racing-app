@@ -1,0 +1,142 @@
+name: Stage221C - Reaudit guarded reconstructed history candidate
+on:
+  workflow_run:
+    workflows: ['Stage220C - Recover guarded history from persistent seed']
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      source_run:
+        description: Successful Stage220C run ID
+        required: true
+        type: string
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: stage221c-persistent-history-audit
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.head_branch == 'main')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      SOURCE_RUN: ${{ github.event.workflow_run.id || inputs.source_run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 requests 'PyYAML>=6,<7'
+      - name: Verify completed upstream and encrypted snapshot manifest
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_RUN" =~ ^[0-9]+$ ]]
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          mkdir -p stage221c-work/{sealed,restored,evidence} stage221c-report
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" | jq -e --arg repo "$GITHUB_REPOSITORY" '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .head_repository.full_name==$repo and .path==".github/workflows/stage220c-guarded-seed-reconstruction.yml"' >/dev/null
+          gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name "stage220c-reconstruction-audit-$SOURCE_RUN" --dir stage221c-work/evidence
+          python - <<'PY'
+          import json,pathlib as P,os,re,subprocess
+          w=P.Path('stage221c-work');e=w/'evidence';repo=os.environ['GITHUB_REPOSITORY']
+          m=json.loads((e/'manifest.json').read_text());r=json.loads((e/'backup-receipt.json').read_text())
+          assert m['schema']=='stage220c-candidate-v1' and m['status']=='RECONSTRUCTED_CANDIDATE_NOT_DEPLOYED' and m['model_parity_verified'] is False and set(m['views'])=={'shared','g5-stage167'} and m['production_changed'] is False
+          assert r['status']=='ENCRYPTED_DRAFT_BACKUP_SAVED' and r['tag'].startswith('stage220c-history-'+os.environ['SOURCE_RUN']+'-')
+          rel=json.loads(subprocess.check_output(['gh','api',f'repos/{repo}/releases/{int(r["release_id"])}'],text=True))
+          assert rel['draft'] is True and rel['tag_name']==r['tag']
+          assets={a['name']:a for a in rel['assets']}
+          assert {k:v['size'] for k,v in assets.items()}==r['encrypted_assets']
+          assert 'SHA256SUMS' in assets and len(assets)>1
+          for name,a in assets.items():
+              assert name=='SHA256SUMS' or re.fullmatch(r'history\.tar\.gz\.gpg\.part-[0-9]{3}',name)
+              with (w/'sealed'/name).open('wb') as f:subprocess.run(['gh','api',f'repos/{repo}/releases/assets/{int(a["id"])}','-H','Accept: application/octet-stream'],stdout=f,check=True)
+              assert (w/'sealed'/name).stat().st_size==a['size']
+          PY
+          (cd stage221c-work/sealed && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage221c-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          cat stage221c-work/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage221c-work/restored
+          python - <<'PY'
+          import hashlib,json,pathlib as P,datetime as D,sqlite3
+          from zoneinfo import ZoneInfo
+          w=P.Path('stage221c-work');m=json.loads((w/'evidence/manifest.json').read_text())
+          assert json.loads((w/'restored/manifest.json').read_text())==m
+          target=(D.datetime.now(ZoneInfo('Europe/Dublin')).date()+D.timedelta(days=1)).isoformat()
+          assert m['target_exclusive']==target,'Snapshot is for a different declaration day; do not relabel'
+          for view,v in m['views'].items():
+              for file,k in [('candidate.sqlite','database_sha256'),('candidate-reference.csv','reference_sha256')]:
+                  p=w/'restored'/view/file
+                  with p.open('rb') as f:assert hashlib.file_digest(f,'sha256').hexdigest()==v[k]
+              with sqlite3.connect((w/'restored'/view/'candidate.sqlite').resolve().as_uri()+'?mode=ro',uri=True) as c:
+                  assert c.execute('pragma quick_check').fetchall()==[('ok',)]
+                  assert c.execute('select max(race_date),count(*) from historical_races').fetchone()==(v['through'],v['races'])
+                  assert v['through']<target
+          print('Both encrypted history views restored and verified')
+          PY
+          rm -rf stage221c-work/sealed stage221c-work/restored/g5-stage167
+      - name: Restore existing HPR ledger and reuse exact runner audit without Kaggle
+        run: |
+          set -euo pipefail
+          mkdir -p reports/stage200/ref reports/stage200/output
+          python scripts/stage87_hpr_storage.py restore --dir data/hpr/shards --db reports/stage200/hpr.sqlite
+          python scripts/stage86_hpr_engine.py --mode self-test
+          python - <<'PY'
+          import pathlib as P,yaml,subprocess,os
+          w=P.Path('stage221c-work/restored/shared')
+          # Reuse the proven Stage200 audit with only the source loader replaced.
+          steps=yaml.safe_load(P.Path('.github/workflows/stage200-tomorrow-data-audit.yml').read_text())['jobs']['audit']['steps']
+          block=next(x['run'] for x in steps if x.get('name')=='Audit every runner against the refreshed model database and HPR')
+          old='from stage167_validated_history import refreshed_inputs'
+          new="""from contextlib import contextmanager
+          @contextmanager
+          def refreshed_inputs(base,reference,date):
+           yield P.Path('stage221c-work/restored/shared/candidate.sqlite'),P.Path('stage221c-work/restored/shared/candidate-reference.csv')"""
+          assert block.count(old)==1
+          block=block.replace(old,new,1)
+          oldref="refs=list(P.Path('reports/stage200/ref').rglob('all_races_with_reference_event_ids.csv'));assert len(refs)==1"
+          assert block.count(oldref)==1
+          block=block.replace(oldref,"refs=[P.Path('stage221c-work/restored/shared/candidate-reference.csv')]",1)
+          subprocess.run(['bash','-e','-o','pipefail','-c',block],check=True)
+          PY
+      - name: Build targeted recovery and incremental HPR worklist
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import csv,json,pathlib as P,collections as C
+          p=P.Path('reports/stage200/output');out=P.Path('stage221c-report')
+          audit=json.loads((p/'summary.json').read_text())
+          with (p/'runner-audit.csv').open() as f: rows=list(csv.DictReader(f))
+          flags=lambda r:set(filter(None,r['flags'].split(';')))
+          form={'KNOWN_FORM_NO_EXACT_PEDIGREE_HISTORY','DECLARED_LAST_RUN_DATE_NOT_IN_EXACT_HISTORY','NAME_COLLISION_OR_INCOMPLETE_PEDIGREE_REVIEW'}
+          hpr={'NO_VERIFIED_HPR_PRIOR_RUN','G_LEGACY_HPR_LAST_RUN_GAP'}
+          form_count=sum(bool(flags(r)&form) for r in rows);hpr_count=sum(bool(flags(r)&hpr) for r in rows)
+          summary={'status':'TARGET_SCOPE_ONLY_NOT_DEPLOYED','target':audit['target'],'races':audit['races'],'active':audit['active'],'form_targets':form_count,'hpr_targets':hpr_count,'possible_debuts':sum('POSSIBLE_DEBUT_NOT_CONFIRMED' in flags(r) for r in rows),'flags':audit['flags'],'production_changed':False,'limitations':['Guarded reconstruction candidate; some approved repair hooks may be rolled back or deferred. Kaggle 134 not yet fully reconciled. These are potential gaps, not proof of missing history.','No HPR recalculation or mutation; G5-specific HPR linkage and v134 reconciliation are separate gates.']}
+          m=json.loads(P.Path('stage221c-work/evidence/manifest.json').read_text())
+          summary['upstream_reconstruction']={k:m[k] for k in ('replayed','rolled_back','deferred','source_version','model_parity_verified')}
+          summary['worklist_only']=True
+          with (out/'target-worklist.csv').open('w',newline='') as f:
+              cols=['horse_id','race_id','course','time','flags']
+              w=csv.DictWriter(f,fieldnames=cols,extrasaction='ignore');w.writeheader()
+              w.writerows(r for r in rows if flags(r)&(form|hpr|{'POSSIBLE_DEBUT_NOT_CONFIRMED'}))
+          (out/'data-health-summary.json').write_text(json.dumps(summary,indent=2)+'\n')
+          print(json.dumps(summary,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage221c-repaired-history-audit
+          path: stage221c-report/
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Remove private data
+        if: always()
+        run: rm -rf stage221c-work "$RUNNER_TEMP/stage221c-gnupg" reports/stage200
