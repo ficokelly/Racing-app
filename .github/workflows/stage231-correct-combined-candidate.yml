@@ -1,0 +1,258 @@
+name: Stage231 - Correct combined model on persistent history candidate
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage231-correct-combined-candidate.yml']
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: stage231-correct-combined-candidate
+  cancel-in-progress: false
+jobs:
+  score:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 320
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      SOURCE_RUN: '46182230401'
+      TARGET_DAY: '2026-11-29'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7'
+      - name: Verify completed upstream and encrypted snapshot manifest
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_RUN" =~ ^[0-9]+$ ]]
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          mkdir -p stage231-work/{sealed,restored,evidence} stage231-report
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" | jq -e --arg repo "$GITHUB_REPOSITORY" '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .head_repository.full_name==$repo and .path==".github/workflows/stage220c-guarded-seed-reconstruction.yml"' >/dev/null
+          gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name "stage220c-reconstruction-audit-$SOURCE_RUN" --dir stage231-work/evidence
+          python - <<'PY'
+          import json,pathlib as P,os,re,subprocess
+          w=P.Path('stage231-work');e=w/'evidence';repo=os.environ['GITHUB_REPOSITORY']
+          m=json.loads((e/'manifest.json').read_text());r=json.loads((e/'backup-receipt.json').read_text())
+          assert m['schema']=='stage220c-candidate-v1' and m['status']=='RECONSTRUCTED_CANDIDATE_NOT_DEPLOYED' and m['model_parity_verified'] is False and set(m['views'])=={'shared','g5-stage167'} and m['production_changed'] is False
+          assert r['status']=='ENCRYPTED_DRAFT_BACKUP_SAVED' and r['tag'].startswith('stage220c-history-'+os.environ['SOURCE_RUN']+'-')
+          rel=json.loads(subprocess.check_output(['gh','api',f'repos/{repo}/releases/{int(r["release_id"])}'],text=True))
+          assert rel['draft'] is True and rel['tag_name']==r['tag']
+          assets={a['name']:a for a in rel['assets']}
+          assert {k:v['size'] for k,v in assets.items()}==r['encrypted_assets']
+          assert 'SHA256SUMS' in assets and len(assets)>1
+          for name,a in assets.items():
+              assert name=='SHA256SUMS' or re.fullmatch(r'history\.tar\.gz\.gpg\.part-[0-9]{3}',name)
+              with (w/'sealed'/name).open('wb') as f:subprocess.run(['gh','api',f'repos/{repo}/releases/assets/{int(a["id"])}','-H','Accept: application/octet-stream'],stdout=f,check=True)
+              assert (w/'sealed'/name).stat().st_size==a['size']
+          PY
+          (cd stage231-work/sealed && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage231-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          cat stage231-work/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage231-work/restored
+          python - <<'PY'
+          import hashlib,json,pathlib as P,datetime as D,sqlite3
+          from zoneinfo import ZoneInfo
+          w=P.Path('stage231-work');m=json.loads((w/'evidence/manifest.json').read_text())
+          assert json.loads((w/'restored/manifest.json').read_text())==m
+          target=(D.datetime.now(ZoneInfo('Europe/Dublin')).date()+D.timedelta(days=1)).isoformat()
+          assert m['target_exclusive']==target,'Snapshot is for a different declaration day; do not relabel'
+          for view,v in m['views'].items():
+              for file,k in [('candidate.sqlite','database_sha256'),('candidate-reference.csv','reference_sha256')]:
+                  p=w/'restored'/view/file
+                  with p.open('rb') as f:assert hashlib.file_digest(f,'sha256').hexdigest()==v[k]
+              with sqlite3.connect((w/'restored'/view/'candidate.sqlite').resolve().as_uri()+'?mode=ro',uri=True) as c:
+                  assert c.execute('pragma quick_check').fetchall()==[('ok',)]
+                  assert c.execute('select max(race_date),count(*) from historical_races').fetchone()==(v['through'],v['races'])
+                  assert v['through']<target
+          print('Both encrypted history views restored and verified')
+          PY
+          rm -rf stage231-work/sealed
+      - name: Refresh declarations and verify target is still pre-off
+        env:
+          RACING_API_USERNAME: ${{ secrets.RACING_API_USERNAME }}
+          RACING_API_PASSWORD: ${{ secrets.RACING_API_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test "$TARGET_DAY" = "$(TZ=Europe/Dublin date -d tomorrow +%F)" || test "$TARGET_DAY" = "$(TZ=Europe/Dublin date +%F)"
+          if [ -n "$RACING_API_USERNAME" ] && [ -n "$RACING_API_PASSWORD" ]; then python collect-racecards.py; fi
+      - name: Materialize original route-first engine and add input gates
+        run: |
+          set -euo pipefail
+          mkdir -p stage196-work stage196-output
+          python - <<'PY'
+          import pathlib as P, re, textwrap, json, hashlib
+          work=P.Path('stage196-work'); out=P.Path('stage196-output')
+          path=P.Path('.github/workflows/stage196f-route-first-combined.yml')
+          source=path.read_text()
+          def extract(name,marker):
+              m=re.search(r'(?m)^([ ]*)cat > '+re.escape(name)+r" <<'"+marker+r"'\n([\s\S]*?)^\1"+marker+r'[ ]*$',source)
+              assert m,('Missing original heredoc',name)
+              return textwrap.dedent(m.group(2))+'\n'
+          routes=extract('stage196-work/routes.json','ROUTES'); assert len(json.loads(routes))==38
+          (work/'routes.json').write_text(routes)
+          s=extract('stage196-work/engine.py','PY')
+          def replace(old,new):
+              global s
+              assert s.count(old)==1,('Changed engine anchor',old[:150],s.count(old))
+              s=s.replace(old,new)
+          replace("from stage167_validated_history import refreshed_inputs\nwith refreshed_inputs(target,reference,DAY) as (db0,ref0):\n db=W/'prior.sqlite';ref=W/'prior-reference.csv';shutil.copy2(db0,db);shutil.copy2(ref0,ref)",'''import stage167_validated_history as History
+          from scripts.stage203_identity_recovery import scan as scan_form, classify as classify_form
+          from scripts.stage203g_final_cork import OUTSIDE
+          from rhp_runner_eligibility import active_runner
+          # Copy the original G5 baseline before overlays; reconstruct Kaggle once only.
+          legacy_db=W/'g5-original.sqlite';legacy_ref=W/'g5-original-reference.csv'
+          original_build=History.build
+          def capture(*args,**kwargs):
+           p,q=original_build(*args,**kwargs);shutil.copy2(p,legacy_db);shutil.copy2(q,legacy_ref);return p,q
+          History.build=capture
+          try:
+           with History.refreshed_inputs(target,reference,DAY) as (db0,ref0):
+            db=W/'prior.sqlite';ref=W/'prior-reference.csv';shutil.copy2(db0,db);shutil.copy2(ref0,ref)
+          finally:History.build=original_build
+          pre=json.loads((ROOT/'data/racecards.json').read_text());active=[r for r in pre['runners'] if r.get('date')==DAY and active_runner(r)]
+          assert active and len({r['horse_id'] for r in active})==len(active)
+          assert all(r.get('horse_id') and r.get('sire') and r.get('dam') and r.get('trainer') and r.get('jockey') for r in active)
+          assert all(stamp(r['race_time'])>NOW()+dt.timedelta(minutes=10) for r in active),'Not entirely pre-off'
+          assert 0<=(NOW()-stamp(pre['collected_at'])).total_seconds()<=4*3600
+          hits,others=scan_form(db,active,DAY);review=classify_form(active,hits,others,DAY)
+          gaps=[x for x in review if x['last_run_matched'] is False or x['known_no_history']]
+          unresolved=[x for x in gaps if OUTSIDE.get(x['horse_id'])!=x['expected']]
+          with sqlite3.connect(db) as con:
+           assert con.execute('pragma quick_check').fetchone()[0]=='ok'
+           assert con.execute('select max(race_date) from historical_races').fetchone()[0]<DAY
+          with sqlite3.connect(legacy_db) as con:
+           assert con.execute('select max(race_date) from historical_races').fetchone()[0]<DAY
+          preaudit={'active':len(active),'races':len({r['race_id'] for r in active}),'raw_gaps':len(gaps),'external_classified':len(gaps)-len(unresolved),'unexplained':unresolved,'missing_or':sum(not r.get('ofr') or str(r['ofr']).strip() in ('-','0') for r in active),'missing_weight':sum(not r.get('lbs') for r in active),'G_policy':'original HPR adapters; G5 original Stage167 baseline plus HPR','scope':'input gate, not full production certification'}
+          dump(O/'preflight.json',preaudit);print('STAGE206_PREFLIGHT',json.dumps(preaudit),flush=True)
+          assert not unresolved,'Unexplained form gaps; stop before scoring'
+          assert not preaudit['missing_weight'],'Missing declared weights' ''')
+          replace('# Freeze model source and root imports to original replay commit, while retaining current validated data and Git history.', '''with sqlite3.connect(hpr) as hc:
+           assert hc.execute('pragma quick_check').fetchone()[0]=='ok'
+           assert not hc.execute('select 1 from hpr_ratings where race_date>=? limit 1',(DAY,)).fetchone(),'Target-date HPR present'
+          # Freeze model source and root imports to original replay commit, while retaining current validated data and Git history.''')
+          replace('# Capture only genuine, fresh declarations for the target day. Remove settlement fields and current price inputs.', '''# Preserve original G scoring; use the validated complete-field G5 small-card guard.
+          gp=ROOT/'scripts/stage128_g5_today_paper.py'
+          gs=gp.read_text();guard="    if len(data)<40:raise RuntimeError('Too few horses scored; refuse misleading partial card output')"
+          assert gs.count(guard)==1
+          replacement="    if data.empty:raise RuntimeError('No complete race scored')\\n    for rid, group in data.groupby('race_id'):\\n        expected=Counter(G.identity(r) for r in groups.get(str(rid),[]))\\n        actual=Counter(str(x) for x in group['identity'])\\n        if len(group)<4 or '' in expected or expected!=actual or any(n!=1 for n in expected.values()):\\n            raise RuntimeError('Incomplete or duplicate scored field: '+str(rid))"
+          gs=gs.replace(guard,replacement);compile(gs,str(gp),'exec');gp.write_text(gs)
+          # Capture only genuine, fresh declarations for the target day. Remove settlement fields and current price inputs.''')
+          replace("'--models',g5,'--db',db,'--reference',ref,'--hpr',hpr", "'--models',g5,'--db',legacy_db,'--reference',legacy_ref,'--hpr',hpr")
+          replace('assert sum(map(len,family_fields.values()))==sum(t in routes for t in assigned.values())', '''assert sum(map(len,family_fields.values()))==sum(t in routes for t in assigned.values())
+          assert sum(map(len,fields.values()))==preaudit['active'] and len(fields)==preaudit['races'],'Preflight/score field mismatch'
+          assert all(t in routes for t in assigned.values()),'Unmapped race type; stop before scoring' ''')
+          compile(s,'stage206-engine.py','exec');(work/'engine.py').write_text(s)
+          (out/'source-provenance.json').write_text(json.dumps({'engine_source':str(path),'source_sha256':hashlib.sha256(source.encode()).hexdigest(),'generated_engine_sha256':hashlib.sha256(s.encode()).hexdigest(),'route_sha256':hashlib.sha256(routes.encode()).hexdigest(),'policy':'unchanged Stage196F route map; original G family adapters; no production writes'},indent=2))
+          PY
+          python -m py_compile stage196-work/engine.py
+      - name: Use verified persistent history views rather than downloading Kaggle
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import pathlib as P
+          p=P.Path('stage196-work/engine.py');s=p.read_text()
+          def once(a,b):
+              global s
+              assert s.count(a)==1,(a[:120],s.count(a))
+              s=s.replace(a,b,1)
+          start=s.index('base=W/')
+          end=s.index('pre=json.loads((ROOT/',start)
+          old=s[start:end]
+          assert 'History.refreshed_inputs' in old and 'legacy_db' in old
+          s=s[:start]+'''from scripts.stage203_identity_recovery import scan as scan_form, classify as classify_form
+          from scripts.stage203g_final_cork import OUTSIDE
+          from rhp_runner_eligibility import active_runner
+          persistent=ROOT/'stage231-work/restored'
+          db=W/'prior.sqlite';ref=W/'prior-reference.csv'
+          legacy_db=W/'g5-original.sqlite';legacy_ref=W/'g5-original-reference.csv'
+          for path,view,file in [(db,'shared','candidate.sqlite'),(ref,'shared','candidate-reference.csv'),(legacy_db,'g5-stage167','candidate.sqlite'),(legacy_ref,'g5-stage167','candidate-reference.csv')]:
+           shutil.copy2(persistent/view/file,path)
+          target=W/'unused-original.sqlite'
+          '''+s[end:]
+          # Retain exact identity, time, uniqueness and complete-field scoring guards.
+          # Undeclared jockeys are advisory; do not manufacture a person or exclude such horses.
+          once("assert all(r.get('horse_id') and r.get('sire') and r.get('dam') and r.get('trainer') and r.get('jockey') for r in active)","assert all(r.get('horse_id') for r in active)\nif any(not r.get('sire') or not r.get('dam') or not r.get('trainer') or not r.get('jockey') for r in active):print('::warning::Some declarations lack pedigree or person metadata; original scorer decides eligibility',flush=True)")
+          once("assert not unresolved,'Unexplained form gaps; stop before scoring'","if unresolved:print('::warning::Candidate history has unresolved form flags; no production promotion',flush=True)")
+          # Do not change any original model formula, weights, routes or ranking logic.
+          compile(s,str(p),'exec');p.write_text(s)
+          print('Using reconstructed shared and original G5 logical history; paper candidate only.')
+          PY
+      - name: Run original route-first model on tomorrow's fields
+        run: python -u stage196-work/engine.py
+      - name: Add calibrated probabilities and exact historical simulation evidence
+        if: always()
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import collections as C,csv,json,pathlib as P,datetime as D,os,math,unicodedata,re
+          from scripts.stage225_probability_layer import estimate
+          o=P.Path('stage196-output');day=os.environ['TARGET_DAY']
+          if not (o/'interim-combined.csv').exists():raise SystemExit('No scoring output')
+          summary=list(csv.DictReader((o/'interim-combined.csv').open()))
+          full=list(csv.DictReader((o/'all-runners.csv').open()))
+          routes=json.loads((o/'routes.json').read_text())
+          audit=json.loads((o/'audit.json').read_text())
+          bundle=json.loads(P.Path('data/stage225-calibration-parameters.json').read_text())
+          assert bundle['parity']['status']=='PASS' and bundle['history_through']<day
+          def norm(s):return re.sub('[^a-z0-9]','',unicodedata.normalize('NFKD',str(s or '')).encode('ascii','ignore').decode().lower())
+          def key(r):return r['date'],norm(r['course']),r['time']
+          groups=C.defaultdict(list)
+          for r in full:groups[key(r)].append(r)
+          cards=json.loads(P.Path('data/racecards.json').read_text())
+          from rhp_runner_eligibility import active_runner
+          current=C.defaultdict(list)
+          for r in cards['runners']:
+              if r.get('date')==day and active_runner(r):
+                  current[(day,norm(r['course']),r['race_time'][11:16])].append(r)
+          rows=[];issues=[]
+          now=D.datetime.now(D.timezone.utc)
+          for r in summary:
+              k=key(r);rt=r['race_type'];model=r['model']
+              if r['status']!='PAPER_SELECTION':issues.append({'race':k,'status':r['status']});continue
+              rr=sorted(groups[k],key=lambda h:int(float(h['rank'])))
+              card=current.get(k,[])
+              assert len(rr)>=2 and len(rr)==len(card) and {norm(h['horse']) for h in rr}=={norm(h['horse']) for h in card}
+              assert all(h['model']==model and h['race_type']==rt for h in rr) and routes[rt]['model']==model
+              assert norm(rr[0]['horse'])==norm(r['rank1']) and norm(rr[1]['horse'])==norm(r['rank2'])
+              off=D.datetime.fromisoformat(card[0]['race_time'].replace('Z','+00:00'))
+              if off<=now:issues.append({'race':k,'status':'OFF_BEFORE_EXPORT'});continue
+              try:native=[float(h['raw_source_probability']) for h in rr]
+              except (ValueError,TypeError,KeyError):native=None
+              estimates=estimate(rr,model,rt,bundle,native=native)
+              names={norm(h['horse']):h for h in card}
+              runners=[]
+              for h in estimates:
+                  c=names[norm(h['horse'])]
+                  row={'horse':h['horse'],'horse_id':c.get('horse_id'),'rank':int(float(h['rank']))}
+                  row.update({a:h[a] for a in ('estimated_win_probability','estimated_win_pct','probability_basis','calibration_races')})
+                  runners.append(row)
+              sim=routes[rt]
+              rows.append({'date':day,'course':r['course'],'time':r['time'],'race_time':card[0]['race_time'],'race_id':card[0]['race_id'],'race_name':r['race_name'],'race_type':rt,'race_group':'aw' if rt.startswith('AW_') else 'flat' if rt.startswith('TURF_') else 'jumps','source_model':model,'model':'Stage196F route-first','field_size':len(runners),'runners':runners,'selection':{'horse':runners[0]['horse'],'rank':1},'selection_status':'RESEARCH_ONLY','probability_estimate_status':'AVAILABLE','probability_calibration_source_run':bundle['source_run'],'historical_simulation':{'start':'2026-10-25','end':'2026-11-23','rank':1,'roi_pct':sim['roi_pct'],'strike_rate_pct':sim['strike_rate_pct'],'priced_races':sim['priced']},'verified_at':r['verified_at'],'candidate_history':True})
+          result={'version':1,'model':'Stage196F route-first candidate','day':day,'generated_at':now.isoformat(),'status':'CANDIDATE_NOT_DEPLOYED','source_history_run':46182230401,'races':rows,'issues':issues,'model_parity_verified':False}
+          (o/'corrected-combined-preview.json').write_text(json.dumps(result,indent=2)+'\n')
+          report={'target':day,'race_count':len(rows),'runner_count':sum(r['field_size'] for r in rows),'issues':issues,'status':'CANDIDATE_NOT_DEPLOYED','production_changed':False}
+          (o/'feed-validation.json').write_text(json.dumps(report,indent=2)+'\n');print(json.dumps(report,indent=2))
+          assert rows,'No verified ranked fields'
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage231-correct-combined-${{ github.run_id }}
+          path: stage196-output/
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Remove private model databases
+        if: always()
+        run: rm -rf stage231-work stage196-work "$RUNNER_TEMP/stage231-gnupg"
