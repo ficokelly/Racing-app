@@ -1,0 +1,201 @@
+name: Stage220B - Exact model history snapshots
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage220b-exact-history-snapshots.yml']
+  workflow_dispatch:
+    inputs:
+      target_date:
+        description: 'Only for current-model-snapshots; blank = tomorrow in Dublin'
+        type: string
+        required: false
+        default: ''
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: stage220b-persistent-history-bootstrap
+  cancel-in-progress: false
+jobs:
+  bootstrap:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[run-stage220b]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      SOURCE_MODE: current-model-snapshots
+      ASKED_DATE: ${{ inputs.target_date }}
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Check prerequisites and pin source
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          test "$SOURCE_MODE" = current-model-snapshots
+          if [ "${#HISTORY_BACKUP_PASSPHRASE}" -lt 32 ]; then
+            echo '::error::Set repository Actions secret HISTORY_BACKUP_PASSPHRASE to a random passphrase of at least 32 characters first.'
+            exit 1
+          fi
+          command -v gh; command -v gpg; command -v gzip; command -v sha256sum; command -v jq
+          mkdir -p stage220b-work/payload stage220b-work/sealed stage220b-report
+          git rev-parse HEAD > stage220b-work/source-commit.txt
+          df -h .
+          test "$(df -Pk . | tail -1 | awk '{print $4}')" -ge 12000000
+      - name: Verify completed preceding audit runs
+        run: |
+          set -euo pipefail
+          for run in 46176732631 46176570405; do
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main"' >/dev/null
+          done
+      - name: Restore original inputs for exact current model snapshots
+        if: env.SOURCE_MODE == 'current-model-snapshots'
+        run: |
+          set -euo pipefail
+          mkdir -p reports/stage152-specialists/source/stage2 reports/stage128/source/stage2 stage220b-work/ref
+          gh run download 43089770857 --repo "$GITHUB_REPOSITORY" --name stage2-historical-staging-database --dir reports/stage152-specialists/source/stage2
+          gh run download 43089770857 --repo "$GITHUB_REPOSITORY" --name stage4-reference-named-events-and-winners --dir stage220b-work/ref
+          test -s reports/stage152-specialists/source/stage2/historical_ukie_staging.sqlite
+          ln reports/stage152-specialists/source/stage2/historical_ukie_staging.sqlite reports/stage128/source/stage2/historical_ukie_staging.sqlite
+          pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 requests kagglehub==0.4.3 kagglesdk==0.1.38 'PyYAML>=6,<7'
+      - name: Materialize exact shared and G5 history views (one-time Kaggle bootstrap)
+        if: env.SOURCE_MODE == 'current-model-snapshots'
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import datetime as D, os, pathlib as P, shutil, time
+          from zoneinfo import ZoneInfo
+          import kagglehub
+          from stage167_validated_history import refreshed_inputs
+          today=D.datetime.now(ZoneInfo('Europe/Dublin')).date()
+          target=D.date.fromisoformat(os.environ['ASKED_DATE']) if os.environ['ASKED_DATE'] else today+D.timedelta(days=1)
+          assert target in (today,today+D.timedelta(days=1))
+          target=target.isoformat()
+          refs=list(P.Path('stage220b-work/ref').rglob('all_races_with_reference_event_ids.csv')); assert len(refs)==1
+          # Fetch once, pin v132, and reuse that exact directory in both existing loaders.
+          download=kagglehub.dataset_download
+          handle='deltaromeo/horse-racing-results-ukireland-2015-2025/versions/132'
+          for attempt in range(1,4):
+              try:
+                  source=P.Path(download(handle)).resolve()
+                  assert source.exists()
+                  break
+              except Exception:
+                  if attempt==3: raise
+                  print(f'Pinned Kaggle download attempt {attempt} failed; retrying',flush=True)
+                  time.sleep(20*attempt)
+          def pinned(h,*args,**kwargs):
+              if h!=handle or args or kwargs:
+                  raise RuntimeError('Unexpected dataset request; do not substitute a different source')
+              return str(source)
+          kagglehub.dataset_download=pinned
+          root=P.Path('stage220b-work/payload')
+          (root/'target-date.txt').write_text(target+'\n')
+          # Keep the exact existing Stage167 scope split. Do not feed the shared overlay to G5.
+          for name,base in [('shared','reports/stage152-specialists/source/stage2/historical_ukie_staging.sqlite'),('g5-stage167','reports/stage128/source/stage2/historical_ukie_staging.sqlite')]:
+              out=root/name;out.mkdir()
+              with refreshed_inputs(P.Path(base),refs[0],target) as (db,ref):
+                  shutil.copy2(db,out/'candidate.sqlite');shutil.copy2(ref,out/'candidate-reference.csv')
+          PY
+      - name: Validate SQLite integrity, historical cutoffs, reference and provenance
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import csv, hashlib, json, os, pathlib as P, sqlite3
+          root=P.Path('stage220b-work/payload')
+          mode=os.environ['SOURCE_MODE']
+          def digest(p):
+              h=hashlib.sha256()
+              with p.open('rb') as f:
+                  for block in iter(lambda:f.read(8*1024*1024),b''): h.update(block)
+              return h.hexdigest()
+          target=(root/'target-date.txt').read_text().strip() if mode=='current-model-snapshots' else '2026-11-24'
+          views=['seed'] if mode=='stored-stage177' else ['shared','g5-stage167']
+          report={'schema':'stage220b-snapshot-v1','mode':mode,'target_exclusive':target,'source_commit':P.Path('stage220b-work/source-commit.txt').read_text().strip(),'source_run':'45491296882' if mode=='stored-stage177' else '43089770857','kaggle_version':132,'views':{},'production_changed':False,'model_parity_verified':False}
+          for name in views:
+              db=root/name/'candidate.sqlite';ref=root/name/'candidate-reference.csv'
+              with sqlite3.connect(db.resolve().as_uri()+'?mode=ro',uri=True) as c:
+                  c.execute('PRAGMA query_only=ON')
+                  assert c.execute('PRAGMA quick_check').fetchall()==[('ok',)]
+                  assert not c.execute('PRAGMA foreign_key_check').fetchone()
+                  first,last,races=c.execute('SELECT MIN(race_date),MAX(race_date),COUNT(*) FROM historical_races').fetchone()
+                  runs=c.execute('SELECT COUNT(*) FROM historical_runs').fetchone()[0]
+                  assert first and last and first<=last<target and races>=506332 and runs>=5115256,(name,first,last,races,runs)
+                  assert not c.execute('SELECT 1 FROM historical_runs h LEFT JOIN historical_races r ON r.id=h.race_id WHERE r.id IS NULL LIMIT 1').fetchone()
+              n=0;ref_last=''
+              with ref.open(encoding='utf-8-sig',newline='') as f:
+                  rd=csv.DictReader(f);assert {'stage2_race_id','date'}<=set(rd.fieldnames or [])
+                  for row in rd:
+                      d=row['date'];assert d and d<target,(name,d,target)
+                      ref_last=max(ref_last,d);n+=1
+              assert n and ref_last
+              if name=='seed':
+                  assert (last,races,runs)==('2026-11-23',506390,5115811)
+                  assert digest(db)=='eefdb981ba949069cf20fa41d9d2e343125d797b008452a8df00ea90f3d8b17c'
+                  assert digest(ref)=='a4349c1e3644ac688ff86132063a8762c139c7a413c6872edc1b0694a1f3d7e1'
+              if name=='g5-stage167': assert (last,races,runs)==('2026-11-20',506332,5115256)
+              report['views'][name]={'first':first,'through':last,'races':races,'runner_records':runs,'reference_rows':n,'reference_through':ref_last,'database_sha256':digest(db),'reference_sha256':digest(ref)}
+          report['status']='VERIFIED_SEED_ONLY' if mode=='stored-stage177' else 'VERIFIED_SNAPSHOT_CANDIDATES'
+          report['note']='Stored seed ends 23 November and excludes later repairs; not a production substitute.' if mode=='stored-stage177' else 'Separate shared and G5 Stage167 views; G5 downstream state, HPR linkage and all model output parity still need validation.'
+          for p in (root/'manifest.json',P.Path('stage220b-report/manifest.json')): p.write_text(json.dumps(report,indent=2)+'\n')
+          print(json.dumps(report,indent=2))
+          PY
+      - name: Encrypt and verify backup before retention (no plaintext publication)
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          root=stage220b-work
+          export GNUPGHOME="$RUNNER_TEMP/stage220b-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          # Compress exactly once. No decrypted archive is uploaded.
+          tar -C "$root/payload" -cf - . | gzip -1 > "$root/bundle.tar.gz"
+          expected=$(sha256sum "$root/bundle.tar.gz" | cut -d' ' -f1)
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --cipher-algo AES256 --s2k-mode 3 --s2k-digest-algo SHA512 --compress-algo none --output "$root/bundle.tar.gz.gpg" --symmetric "$root/bundle.tar.gz" 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          restored=$(gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$root/bundle.tar.gz.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE" | sha256sum | cut -d' ' -f1)
+          test "$expected" = "$restored"
+          # Keep release assets safely below GitHub's 2 GiB per-file limit.
+          split -b 900M -d -a 3 "$root/bundle.tar.gz.gpg" "$root/sealed/history.tar.gz.gpg.part-"
+          (cd "$root/sealed" && sha256sum history.tar.gz.gpg.part-* > SHA256SUMS)
+          rm -f "$root/bundle.tar.gz" "$root/bundle.tar.gz.gpg"
+      - name: Store encrypted backup in a non-public draft release
+        run: |
+          set -euo pipefail
+          tag="stage220b-history-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          # Draft release is not published. Every database byte is encrypted even in the draft.
+          gh release create "$tag" stage220b-work/sealed/history.tar.gz.gpg.part-* stage220b-work/sealed/SHA256SUMS --repo "$GITHUB_REPOSITORY" --draft --target "$(cat stage220b-work/source-commit.txt)" --title "Encrypted historical backup $tag" --notes 'Internal encrypted database backup. Do not publish this draft. Contains no plaintext data. Not approved for live model use.'
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s --arg t "$tag" '[.[][] | select(.tag_name==$t)] | if length==1 then .[0] else error("Draft release lookup failed") end' > stage220b-work/release.json
+          python - <<'PY'
+          import json, pathlib as P, os
+          r=json.loads(P.Path('stage220b-work/release.json').read_text())
+          assert r['draft'] is True and not r.get('published_at')
+          files={p.name:p.stat().st_size for p in P.Path('stage220b-work/sealed').iterdir() if p.is_file()}
+          assets={a['name']:a['size'] for a in r['assets'] if a['state']=='uploaded'}
+          assert assets==files,(assets,files)
+          receipt={'status':'ENCRYPTED_DRAFT_BACKUP_SAVED','release_id':r['id'],'tag':r['tag_name'],'release_url':r['html_url'],'encrypted_assets':assets,'retention':'Draft release persists until deleted; keep encryption secret backed up separately.','production_changed':False}
+          P.Path('stage220b-report/backup-receipt.json').write_text(json.dumps(receipt,indent=2)+'\n')
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+              print('## Stage220B backup saved and encrypted round-trip verified',file=f)
+              print('Draft release: '+r['html_url'],file=f)
+              print('Production workflows, databases, model parameters and selections are unchanged.',file=f)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage220b-backup-audit-${{ github.run_id }}
+          path: stage220b-report/
+          if-no-files-found: warn
+          retention-days: 90
+      - name: Clean local backup material
+        if: always()
+        run: rm -rf stage220b-work "$RUNNER_TEMP/stage220b-gnupg"
