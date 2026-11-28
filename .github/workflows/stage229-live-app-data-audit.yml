@@ -1,0 +1,134 @@
+name: Stage229 - Live app data coverage and dated form audit
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage229-live-app-data-audit.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage229-live-app-data-audit
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Recover historical strike rate snapshots without rewriting live data
+        run: |
+          set -euo pipefail
+          mkdir -p stage229-work stage229-report
+          python - <<'PY'
+          import datetime as D,json,os,pathlib as P,subprocess
+          from zoneinfo import ZoneInfo
+          root=P.Path('stage229-work');tz=ZoneInfo('Europe/Dublin')
+          today=D.datetime.now(tz).date();days=[today,today+D.timedelta(days=1)]
+          repo=os.environ['GITHUB_REPOSITORY']
+          live=json.loads(P.Path('data/strike-rates.json').read_text())
+          records={}
+          for day in days:
+              cutoff=D.datetime.combine(day,D.time.min,tz).astimezone(D.timezone.utc)
+              prior=(day-D.timedelta(days=1)).isoformat()
+              record={'race_day':day.isoformat(),'required_as_of':prior,'live_as_of':live.get('as_of'),'live_eligible':str(live.get('as_of','9999'))<=prior}
+              # A published snapshot must be dated before the race day; never use results from the race itself.
+              # Search commits before midnight local time and require the embedded as_of to match the prior day exactly.
+              try:
+                  raw=subprocess.check_output(['gh','api','-X','GET',f'repos/{repo}/commits','-f','path=data/strike-rates.json','-f','until='+(cutoff-D.timedelta(seconds=1)).isoformat().replace('+00:00','Z'),'-F','per_page=12'],text=True,timeout=60)
+                  commits=json.loads(raw)
+                  for c in commits[:8]:
+                      ts=D.datetime.fromisoformat(c['commit']['committer']['date'].replace('Z','+00:00'))
+                      if ts>=cutoff:continue
+                      sha=c['sha']
+                      data=json.loads(subprocess.check_output(['gh','api',f'repos/{repo}/contents/data/strike-rates.json?ref={sha}','-H','Accept: application/vnd.github.raw+json'],text=True,timeout=45))
+                      if data.get('as_of')!=prior or not isinstance(data.get('periods'),dict):continue
+                      (root/(day.isoformat()+'.json')).write_text(json.dumps(data))
+                      record.update(snapshot_status='EXACT_PRIOR_DAY_ARCHIVE',commit=sha,committed_at=ts.isoformat());break
+                  else:record['snapshot_status']='NO_EXACT_PRIOR_DAY_ARCHIVE'
+              except Exception as e:record.update(snapshot_status='ARCHIVE_LOOKUP_ERROR',error_type=type(e).__name__)
+              # For tomorrow, current data is eligible only if it represents today's completed results.
+              # Treat it as a preview, not as evidence of complete final results.
+              if record.get('snapshot_status')!='EXACT_PRIOR_DAY_ARCHIVE' and live.get('as_of')==prior:
+                  (root/(day.isoformat()+'.json')).write_text(json.dumps(live))
+                  record['snapshot_status']='CURRENT_PRIOR_DAY_FEED_PREVIEW'
+              records[day.isoformat()]=record
+          (root/'sources.json').write_text(json.dumps(records))
+          PY
+      - name: Evaluate actual app formStats logic and combined data completeness
+        run: |
+          set -euo pipefail
+          node <<'JS'
+          const fs=require('fs'),vm=require('vm'),assert=require('assert/strict');
+          const html=fs.readFileSync('index.html','utf8');
+          const start=html.indexOf('const formName='),end=html.indexOf('function renderBands(){',start);
+          assert(start>=0&&end>start,'App formStats anchors changed');
+          const ctx=vm.createContext({formData:null,formIndex:{trainer:{},jockey:{}},trainerDays:14,jockeyDays:14});
+          vm.runInContext(html.slice(start,end),ctx);
+          const read=p=>JSON.parse(fs.readFileSync(p,'utf8'));
+          const sources=read('stage229-work/sources.json'),live=read('data/strike-rates.json');
+          const cards=read('data/racecards.json'),feed=read('data/strategy-roi-combined.json');
+          const active=r=>!(r.non_runner===true||r.is_non_runner===true||r.is_withdrawn===true||String(r.number||'').toUpperCase()==='NR'||['nr','nonrunner','withdrawn','scratched','dns'].includes(String(r.runner_status||r.status||'').toLowerCase().replace(/[^a-z]/g,'')));
+          const name=x=>String(x||'').replace(/\s*\([A-Za-z]{2,3}\)\s*$/,'').normalize('NFKD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[^a-z0-9]/g,'');
+          const course=x=>{const n=name(String(x||'').replace(/\s*\((?:AW|all[ -]?weather)\)\s*$/i,''));return ({kemptonpark:'kempton',chelmsfordcity:'chelmsford',lingfieldpark:'lingfield',bangorondee:'bangor'})[n]||n};
+          const fmt=new Intl.DateTimeFormat('en-GB',{timeZone:'Europe/Dublin',hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
+          const time=r=>/^\d{2}:\d{2}$/.test(r.time||'')?r.time:fmt.format(new Date(r.race_time||r.time));
+          const key=r=>[r.date,course(r.course),time(r)].join('|');
+          function evaluate(rows,data,day){
+            ctx.formData=data;ctx.indexFormNames(data);
+            const out={};
+            for(const type of ['trainer','jockey']){
+              const counts={runners:rows.length,available:0,unavailable:0,missing_name:0,as_of_after_prior_day:0,missing_or_ambiguous_identity:0};
+              const prior=new Date(day+'T12:00:00Z');prior.setUTCDate(prior.getUTCDate()-1);
+              for(const r of rows){
+                const row={...r,day};
+                if(ctx.formStats(row,type))counts.available++;
+                else {counts.unavailable++;if(!row[type])counts.missing_name++;else if(data.as_of>prior.toISOString().slice(0,10))counts.as_of_after_prior_day++;else counts.missing_or_ambiguous_identity++;}
+              }
+              out[type]=counts;
+            }
+            return out;
+          }
+          const results={};
+          for(const [day,src] of Object.entries(sources)){
+            const runners=cards.runners.filter(r=>r.date===day&&active(r));
+            const candidatePath='stage229-work/'+day+'.json';
+            const groups=new Map();
+            for(const r of runners){const k=key(r);if(!groups.has(k))groups.set(k,[]);groups.get(k).push(r);}
+            const app=new Map();
+            for(const r of feed.races.filter(r=>r.date===day)){const k=key(r);if(!app.has(k))app.set(k,[]);app.get(k).push(r);}
+            const coverage={active_races:groups.size,active_runners:runners.length,ranked_exact_fields:0,rank1_rank2_present:0,estimated_probability_fields:0,simulation_fields:0,missing_race:0,ambiguous_race:0,changed_or_incomplete_field:0,missing_model_counts:{}};
+            for(const [k,rr] of groups){
+              const matches=app.get(k)||[];
+              if(!matches.length){coverage.missing_race++;continue;}
+              if(matches.length!==1){coverage.ambiguous_race++;continue;}
+              const r=matches[0],rs=r.runners||[],names=new Set(rr.map(x=>name(x.horse))),got=new Set(rs.map(x=>name(x.horse)));
+              if(names.size!==rr.length||got.size!==rs.length||names.size!==got.size||[...names].some(n=>!got.has(n))){coverage.changed_or_incomplete_field++;continue;}
+              const ranks=rs.map(x=>Number(x.rank)).sort((a,b)=>a-b);
+              if(!r.source_model||ranks.some((x,i)=>x!==i+1))continue;
+              coverage.ranked_exact_fields++;if(ranks.length>=2)coverage.rank1_rank2_present++;
+              const probs=rs.map(x=>x.estimated_win_probability);
+              if(r.probability_estimate_status==='AVAILABLE'&&r.field_size===rs.length&&probs.every(p=>Number.isFinite(p)&&p>=0&&p<=1)&&Math.abs(probs.reduce((a,b)=>a+b,0)-1)<1e-6)coverage.estimated_probability_fields++;
+              else coverage.missing_model_counts[r.source_model]=(coverage.missing_model_counts[r.source_model]||0)+1;
+              const s=r.historical_simulation;
+              if(s&&s.rank===1&&Number.isFinite(s.roi_pct)&&Number.isFinite(s.strike_rate_pct)&&Number.isInteger(s.priced_races)&&s.priced_races>0)coverage.simulation_fields++;
+            }
+            results[day]={...src,current_app_form:evaluate(runners,live,day),dated_candidate_form:fs.existsSync(candidatePath)?evaluate(runners,read(candidatePath),day):null,combined_feed:coverage};
+          }
+          const report={status:'READ_ONLY_AUDIT',generated_at:new Date().toISOString(),card_asof:cards.collected_at,feed_generated_at:feed.generated_at,production_changed:false,results,limitations:['Combined coverage is an exact current-field comparison, not a rescore or performance test.','Historical form snapshots are strictly date-specific and may still have incomplete result coverage.','Simulation counts here cover explicit feed metadata only, not the app historical lookup table.','No live publication or replacement of model outputs.']};
+          fs.writeFileSync('stage229-report/summary.json',JSON.stringify(report,null,2)+'\n');
+          console.log(JSON.stringify(report,null,2));
+          JS
+          git diff --exit-code -- index.html data
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage229-live-app-data-audit
+          path: stage229-report/
+          if-no-files-found: warn
+          retention-days: 30
