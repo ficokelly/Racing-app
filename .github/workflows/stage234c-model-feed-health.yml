@@ -1,0 +1,100 @@
+name: Stage234C - Model feed ownership and current Data Health audit
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage234c-model-feed-health.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Inventory actual model input paths and competing live-feed writers
+        run: |
+          set -euo pipefail
+          mkdir -p stage234c-report stage234c-work
+          gh run download 46174590942 --repo "$GITHUB_REPOSITORY" --name stage223a-dependency-inventory --dir stage234c-work
+          python - <<'PY'
+          import json,pathlib as P,re,collections as C,hashlib
+          root=P.Path('.github/workflows');out=P.Path('stage234c-report')
+          inv=json.loads(P.Path('stage234c-work/inventory.json').read_text())
+          assert inv['route_count']==38 and inv['distinct_models']==22
+          feeds=['strategy-roi-combined.json','strategy-roi-combined-results.json','strike-rates.json','racecards.json','data-health.json']
+          deps=re.compile(r'(?i)historical_ukie_staging|candidate\.sqlite|stage167|hpr(?:[-_/ .]|$)|kaggle|racecards\.json|strike-rates\.json|racing-results|g3.state|g5.state|stage225')
+          records=[]
+          for p in sorted(root.glob('*.yml')):
+              src=p.read_text(errors='replace');lines=src.splitlines()
+              schedule=bool(re.search(r'(?m)^\s+schedule\s*:',src))
+              hits=[{'line':i,'text':s.strip()[:260]} for i,s in enumerate(lines,1) if any(f in s for f in feeds)]
+              writes=[v for v in hits if re.search(r'git add|git push|--output|\.write_text\(|\bcp\b|\bmv\b|publish',v['text'],re.I)]
+              dependencies=[{'line':i,'text':s.strip()[:240]} for i,s in enumerate(lines,1) if deps.search(s)]
+              if hits or (schedule and dependencies):
+                  records.append({'file':p.name,'scheduled':schedule,'feed_references':hits[:45],'write_candidates':writes[:30],'dependency_evidence':dependencies[:50]})
+          ui=P.Path('index.html').read_text()
+          live={f:len(re.findall(re.escape(f),ui)) for f in feeds}
+          assert live['strategy-roi-combined.json']>0
+          known=next(x for x in records if x['file']=='stage153-roi-combined.yml')
+          assert known['scheduled'] and any('git add' in x['text'] and 'strategy-roi-combined.json' in x['text'] for x in known['write_candidates'])
+          report={'status':'STATIC_OWNERSHIP_AND_DEPENDENCY_AUDIT_ONLY','route_count':38,'distinct_models':22,'families':inv['families'],'routes':inv['routes'],'app_feed_references':live,'confirmed_legacy_scheduled_writer':'stage153-roi-combined.yml','scheduled_candidates':sum(x['scheduled'] for x in records),'records':records,'recommended_gate':'Use a dedicated corrected candidate feed or transfer canonical ownership only after model parity, pre-off field and probability validation. Do not disable existing writer or rewrite settled history in this audit.','runtime_model_input_parity_verified':False,'production_changed':False}
+          (out/'model-feed-ownership.json').write_text(json.dumps(report,indent=2)+'\n')
+          print(json.dumps({k:v for k,v in report.items() if k not in ('routes','records')},indent=2))
+          PY
+      - name: Refresh Data Health preview from actual completed evidence
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json,pathlib as P,os,subprocess,datetime as D,html
+          repo=os.environ['GITHUB_REPOSITORY'];out=P.Path('stage234c-report');work=P.Path('stage234c-work')
+          sources=[
+              ('Reconstructed history',46182230401,'stage220c-reconstruction-audit-46182230401','manifest.json'),
+              ('Runner coverage audit',46183643269,'stage221c-repaired-history-audit','data-health-summary.json'),
+              ('API and archive recovery',46185954411,'stage232a-targeted-recovery-46185954411','manifest.json'),
+              ('Kaggle reconciliation',46186009880,'stage232b-reconciliation-plan','summary.json'),
+              ('Research and HPR inventory',46186060855,'stage232c-target-inventory','summary.json'),
+              ('First external recovery',46187820573,'stage233a-external-recovery-46187820573','summary.json'),
+              ('Corrected external recovery',46188876859,'stage233b-external-recovery-46188876859','summary.json')]
+          def get(rid):
+              return json.loads(subprocess.check_output(['gh','api',f'repos/{repo}/actions/runs/{rid}'],text=True,timeout=30))
+          records=[]
+          for label,rid,artifact,file in sources:
+              run=get(rid);rec={'label':label,'run_id':rid,'run_url':run['html_url'],'workflow_status':run['status'],'conclusion':run['conclusion'],'metrics':{},'evidence_status':'PENDING_OR_FAILED'}
+              if run['status']=='completed' and run['conclusion']=='success':
+                  try:
+                      dest=work/str(rid);dest.mkdir(exist_ok=True)
+                      subprocess.run(['gh','run','download',str(rid),'--repo',repo,'--name',artifact,'--dir',str(dest)],check=True,timeout=90,capture_output=True)
+                      matches=list(dest.rglob(file));assert len(matches)==1
+                      obj=json.loads(matches[0].read_text())
+                      # Only aggregate counts and safe status values; no source rows or identities.
+                      metrics={k:obj[k] for k in ('status','target','target_exclusive','active','form_targets','hpr_targets','possible_debuts','candidate_races','candidate_runners','approved_repairs','raw_gaps','source_status','external_research_targets') if k in obj}
+                      if 'views' in obj:metrics['views']={k:{a:v[a] for a in ('through','races','runner_records') if a in v} for k,v in obj['views'].items()}
+                      if 'recovery_summary' in obj:metrics['recovery_summary']={k:obj['recovery_summary'][k] for k in ('active','gaps_after','no_history_after','possible_debuts','provider_calls','provider_errors','status_counts') if k in obj['recovery_summary']}
+                      if 'counts' in obj:metrics['counts']=obj['counts']
+                      rec['metrics']=metrics;rec['evidence_status']='AVAILABLE'
+                  except Exception as e:rec['evidence_status']='UNAVAILABLE';rec['error_type']=type(e).__name__
+              records.append(rec)
+          report={'schema':'rhp-data-health-preview-v2','generated_at':D.datetime.now(D.timezone.utc).isoformat(),'status':'PREVIEW_NOT_LIVE','target':'2026-11-29','sources':records,'production_database_validated':False,'all_model_coverage_verified':False,'notes':['Success means the workflow completed; it does not mean all data gaps were recovered.','HPR replay is intentionally deferred until historical repairs are completed.','No corrected combined selections have been promoted.','Independent evidence still requires validation against model inputs.']}
+          (out/'data-health.json').write_text(json.dumps(report,indent=2)+'\n')
+          esc=lambda x:html.escape(str(x),quote=True)
+          rows=[]
+          for r in records:
+              metrics=''.join('<li>'+esc(k.replace('_',' '))+': '+esc(json.dumps(v,ensure_ascii=False) if isinstance(v,dict) else v)+'</li>' for k,v in r['metrics'].items())
+              rows.append('<article><h2>'+esc(r['label'])+'</h2><p>'+esc(r['conclusion'] or r['workflow_status'])+' · '+esc(r['evidence_status'])+'</p><ul>'+metrics+'</ul><a href="'+esc(r['run_url'])+'">View workflow evidence</a></article>')
+          page='<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Data Health preview</title><style>body{font:16px system-ui;background:#101b22;color:#eef6fa;margin:0;padding:16px;max-width:760px;margin:auto}article{background:#1b2b35;border:1px solid #405462;border-radius:12px;padding:14px;margin:12px 0;overflow-wrap:anywhere}h2{font-size:17px}li{margin:6px 0}a{color:#a7d7f0}</style><h1>Data Health</h1><p>Candidate evidence only. Not live model certification.</p>'+''.join(rows)+'<article><h2>Outstanding validation</h2><p>'+esc(' '.join(report['notes']))+'</p></article></html>'
+          (out/'data-health.html').write_text(page)
+          print(json.dumps([{'label':r['label'],'status':r['conclusion'] or r['workflow_status'],'evidence':r['evidence_status']} for r in records],indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage234c-model-feed-health
+          path: stage234c-report/
+          if-no-files-found: warn
+          retention-days: 30
