@@ -2,10 +2,13 @@
 import collections as C,csv,datetime as D,json,math,os,pathlib as P,re,subprocess as S,unicodedata
 from zoneinfo import ZoneInfo
 from scripts.stage225_probability_layer import estimate
+from scripts.stage225_exact_version import load_parameters,estimate_exact
 from scripts.rhp_runner_eligibility import eligibility
 ROOT=P.Path.cwd();out=ROOT/'stage225c-report';out.mkdir(exist_ok=True)
 bundle=json.loads((ROOT/'data/stage225-calibration-parameters.json').read_text())
 assert bundle['parity']['status']=='PASS'
+version_path=P.Path(os.getenv('STANDALONE_VERSION_BUNDLE','data/stage225-standalone-version-calibration.json'))
+version_params=load_parameters(json.loads(version_path.read_text())) if version_path.exists() else {}
 now=D.datetime.now(D.timezone.utc);today=now.astimezone(ZoneInfo('Europe/Dublin')).date()
 days={today.isoformat(),(today+D.timedelta(days=1)).isoformat()}
 def stamp(x):
@@ -60,6 +63,8 @@ def process(model,k,rows,asof,source,rtype='',native_fields=(),native_only=False
         if native is not None:
             total=sum(native)
             e=[dict(r,estimated_win_probability=p/total,estimated_win_pct=100*p/total,probability_basis='NATIVE_MODEL_PROBABILITY',calibration_races=None) for r,p in zip(rr,native)]
+        elif (model,version) in version_params:
+            e=estimate_exact(rr,model,version,version_params,k[0])
         elif model in known and not native_only:
             e=estimate(rr,model,rtype,bundle,scores=vec(rr,('research_score','score')))
             if any(r['probability_basis']=='RANK_POOLED' for r in e):raise ValueError('Standalone model lacks its own calibration')
@@ -133,7 +138,7 @@ for workflow,filename,default in tasks:
         if not found:source_errors.append({'workflow':workflow,'status':'FULL_FIELD_ARTIFACT_NOT_FOUND'})
     except Exception as exc:source_errors.append({'workflow':workflow,'status':'SOURCE_ERROR','reason':str(exc)[:180]})
 model_counts=C.Counter(r['model'] for r in results.values())
-summary={'status':'STANDALONE_PROBABILITY_PREVIEW_NOT_LIVE','target_dates':sorted(days),'upcoming_races':len(fields),'models_with_estimates':dict(model_counts),'estimated_model_races':len(results),'estimated_runners':sum(r['field_size'] for r in results.values()),'audit_counts':dict(C.Counter(r['status'] for r in audit)),'source_issues':source_errors,'limitations':['Only already available full-field pre-off evidence; no scoring run or model changes.','Model-specific calibration may only be supported for the route-specific historical sample.','No automatic substitution from another model.','Missing archived rankings and uncalibrated standalone versions are reported, not guessed.']}
+summary={'status':'STANDALONE_PROBABILITY_PREVIEW_NOT_LIVE','target_dates':sorted(days),'upcoming_races':len(fields),'models_with_estimates':dict(model_counts),'estimated_model_races':len(results),'estimated_runners':sum(r['field_size'] for r in results.values()),'audit_counts':dict(C.Counter(r['status'] for r in audit)),'source_issues':source_errors,'exact_version_calibrations':len(version_params),'limitations':['Only already available full-field pre-off evidence; no scoring run or model changes.','Model-specific calibration may only be supported for the route-specific historical sample.','No automatic substitution from another model.','Missing archived rankings and uncalibrated standalone versions are reported, not guessed.']}
 (out/'all-model-probability-preview.json').write_text(json.dumps({'summary':summary,'races':list(results.values()),'audit':audit},indent=2)+'\n')
 (out/'summary.json').write_text(json.dumps(summary,indent=2)+'\n')
 print(json.dumps(summary,indent=2))
