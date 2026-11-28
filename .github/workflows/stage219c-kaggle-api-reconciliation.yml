@@ -1,0 +1,98 @@
+name: Stage219C - Kaggle 134 and verified API reconciliation audit
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage219c-kaggle-api-reconciliation.yml']
+permissions:
+  contents: write
+  actions: read
+jobs:
+  reconcile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONPATH: .:scripts
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore encrypted Kaggle candidate delta
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          mkdir -p stage219c-work stage219c-report
+          gh api "repos/$GITHUB_REPOSITORY/releases/461768118" | jq -e '.draft==true and .tag_name=="stage219b-v134-46175394150-1"' >/dev/null
+          for pair in '805564917 delta.tar.gz.gpg' '805564918 SHA256SUMS'; do
+            read -r id name <<< "$pair"
+            gh api "repos/$GITHUB_REPOSITORY/releases/assets/$id" -H 'Accept: application/octet-stream' > "stage219c-work/$name"
+          done
+          (cd stage219c-work && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage219c-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt stage219c-work/delta.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage219c-work
+      - name: Compare new and overlapping source fields to independently verified final results
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import collections as C,json,sqlite3,pathlib as P
+          from scripts import stage201_recent_history as V,stage171_recent_history as M
+          root=P.Path('data');w=P.Path('stage219c-work');out=P.Path('stage219c-report')
+          review=json.loads((w/'review.json').read_text())
+          assert review['summary']['version']==134 and review['summary']['status']=='STAGED_NOT_DEPLOYED'
+          decisions=review['decisions'];facts=review['reference_facts']
+          archives=C.defaultdict(list);counts=C.Counter();dates=C.defaultdict(C.Counter)
+          for day in sorted({r['date'] for r in decisions}):
+              p=root/'racing-results'/(day+'.json')
+              if not p.exists():continue
+              for r in json.loads(p.read_text()).get('results',[]):
+                  field=V.final_field(r,day)
+                  if field is None:continue
+                  names={V.norm(h['horse']):h for h in field}
+                  if len(names)!=len(field):continue
+                  archives[day,V.course(r['course'])].append((r,names))
+          detail=[]
+          with sqlite3.connect((w/'delta.sqlite').resolve().as_uri()+'?mode=ro',uri=True) as c:
+              assert c.execute('pragma quick_check').fetchall()==[('ok',)]
+              for d in decisions:
+                  rid,day,kind=d['race_id'],d['date'],d['status']
+                  result='NOT_ELIGIBLE_FOR_AUTOMATIC_RECONCILIATION'
+                  if kind in ('NEW_RACE_CANDIDATE','CROSS_PROVIDER_ID_REVIEW','OVERLAP_REVIEW_DIFFERENCES','OVERLAP_AGREES'):
+                      f=facts.get(rid)
+                      if not f or f[4] not in ('GB','IRELAND'):result='MISSING_VERIFIED_REGION'
+                      else:
+                          records=c.execute('select horse_name,finish_pos,outcome,sire,dam from historical_runs where race_id=?',(rid,)).fetchall()
+                          runners=[(V.norm(h),V.state({'position':p,'status':s}),V.norm(sire),V.norm(dam)) for h,p,s,sire,dam in records if V.state({'position':p,'status':s})[0]!='NR']
+                          names={x[0] for x in runners}
+                          if len(names)!=len(runners) or not names or any(x[1][0]=='UNKNOWN' for x in runners):result='SOURCE_FIELD_OR_OUTCOME_INCOMPLETE'
+                          else:
+                              options=[(r,rr) for r,rr in archives.get((day,V.course(f[1])),[]) if set(rr)==names]
+                              if not options:result='NO_EXACT_VERIFIED_API_FIELD'
+                              elif len(options)!=1:result='AMBIGUOUS_VERIFIED_API_FIELDS'
+                              else:
+                                  r,rr=options[0]
+                                  if any(V.state(rr[h])!=state for h,state,_,_ in runners):result='FINAL_OUTCOME_CONFLICT'
+                                  elif any(sire and V.norm(rr[h].get('sire')) and sire!=V.norm(rr[h]['sire']) or dam and V.norm(rr[h].get('dam')) and dam!=V.norm(rr[h]['dam']) for h,_,sire,dam in runners):result='PEDIGREE_CONFLICT'
+                                  else:result='EXACT_API_FIELD_AND_OUTCOME_AGREEMENT'
+                  counts[kind,result]+=1;dates[day][result]+=1
+                  detail.append({'date':day,'source_class':kind,'api_class':result})
+          report={'status':'RECONCILIATION_EVIDENCE_ONLY','kaggle_version':134,'records':len(decisions),'matrix':[{'source_class':k,'api_class':v,'races':n} for (k,v),n in sorted(counts.items())],'by_day':{k:dict(v) for k,v in sorted(dates.items())},'production_changed':False,'limitations':['Matching API final outcomes is necessary but not sufficient for promotion.','Later repair ledgers, race metadata, HPR and all-model history parity still require reconciliation.','No automatic cross-provider identity merge or overwrite.']}
+          assert sum(counts.values())==len(decisions)
+          (out/'reconciliation.json').write_text(json.dumps(report,indent=2)+'\n')
+          print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage219c-kaggle-api-reconciliation
+          path: stage219c-report/
+          if-no-files-found: warn
+          retention-days: 90
+      - name: Remove private delta
+        if: always()
+        run: rm -rf stage219c-work "$RUNNER_TEMP/stage219c-gnupg"
