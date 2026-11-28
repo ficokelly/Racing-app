@@ -1,0 +1,118 @@
+name: Stage220C - Recover guarded history from persistent seed
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage220c-guarded-seed-reconstruction.yml']
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: stage220c-guarded-seed-reconstruction
+  cancel-in-progress: false
+jobs:
+  rebuild:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 requests kagglehub==0.4.3 kagglesdk==0.1.38 'PyYAML>=6,<7'
+      - name: Restore encrypted verified seed from persistent draft release
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          mkdir -p stage220c-work/sealed stage220c-work/restored stage220c-report
+          gh api "repos/$GITHUB_REPOSITORY/releases/461765965" | jq -e '.draft==true and .tag_name=="stage218-history-46175390561-1"' >/dev/null
+          for pair in '805552507 history.tar.gz.gpg.part-000' '805552503 SHA256SUMS'; do
+            read -r id name <<< "$pair"
+            gh api "repos/$GITHUB_REPOSITORY/releases/assets/$id" -H 'Accept: application/octet-stream' > "stage220c-work/sealed/$name"
+          done
+          (cd stage220c-work/sealed && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage220c-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          cat stage220c-work/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage220c-work/restored
+          cd stage220c-work/restored/seed
+          printf '%s  %s\n' 'eefdb981ba949069cf20fa41d9d2e343125d797b008452a8df00ea90f3d8b17c' candidate.sqlite 'a4349c1e3644ac688ff86132063a8762c139c7a413c6872edc1b0694a1f3d7e1' candidate-reference.csv | sha256sum --check --strict
+          cd ../../..
+          rm -rf stage220c-work/sealed
+      - name: Attempt pinned v134 source once for guarded source-backed repairs
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import pathlib as P, kagglehub
+          try:
+              p=P.Path(kagglehub.dataset_download('deltaromeo/horse-racing-results-ukireland-2015-2025/versions/134')).resolve()
+              assert p.exists()
+              P.Path('stage220c-work/source-path.txt').write_text(str(p))
+              print('Pinned v134 available; original repair signature checks remain mandatory')
+          except Exception as e:
+              print('v134 unavailable:',type(e).__name__,'; continue with archive-backed repairs')
+          PY
+      - name: Recover logical G5 base and replay guarded repairs in original order
+        run: |
+          set -euo pipefail
+          python -m py_compile scripts/stage220c_rebuild_from_seed.py
+          python -u scripts/stage220c_rebuild_from_seed.py
+      - name: Encrypt and verify backup before retention (no plaintext publication)
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          root=stage220c-work
+          export GNUPGHOME="$RUNNER_TEMP/stage220c-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          # Compress exactly once. No decrypted archive is uploaded.
+          tar -C "$root/payload" -cf - . | gzip -1 > "$root/bundle.tar.gz"
+          expected=$(sha256sum "$root/bundle.tar.gz" | cut -d' ' -f1)
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --cipher-algo AES256 --s2k-mode 3 --s2k-digest-algo SHA512 --compress-algo none --output "$root/bundle.tar.gz.gpg" --symmetric "$root/bundle.tar.gz" 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          restored=$(gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$root/bundle.tar.gz.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE" | sha256sum | cut -d' ' -f1)
+          test "$expected" = "$restored"
+          # Keep release assets safely below GitHub's 2 GiB per-file limit.
+          split -b 900M -d -a 3 "$root/bundle.tar.gz.gpg" "$root/sealed/history.tar.gz.gpg.part-"
+          (cd "$root/sealed" && sha256sum history.tar.gz.gpg.part-* > SHA256SUMS)
+          rm -f "$root/bundle.tar.gz" "$root/bundle.tar.gz.gpg"
+      - name: Store encrypted backup in a non-public draft release
+        run: |
+          set -euo pipefail
+          tag="stage220c-history-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          # Draft release is not published. Every database byte is encrypted even in the draft.
+          gh release create "$tag" stage220c-work/sealed/history.tar.gz.gpg.part-* stage220c-work/sealed/SHA256SUMS --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" --title "Encrypted historical backup $tag" --notes 'Internal encrypted database backup. Do not publish this draft. Contains no plaintext data. Not approved for live model use.'
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s --arg t "$tag" '[.[][] | select(.tag_name==$t)] | if length==1 then .[0] else error("Draft release lookup failed") end' > stage220c-work/release.json
+          python - <<'PY'
+          import json, pathlib as P, os
+          r=json.loads(P.Path('stage220c-work/release.json').read_text())
+          assert r['draft'] is True and not r.get('published_at')
+          files={p.name:p.stat().st_size for p in P.Path('stage220c-work/sealed').iterdir() if p.is_file()}
+          assets={a['name']:a['size'] for a in r['assets'] if a['state']=='uploaded'}
+          assert assets==files,(assets,files)
+          receipt={'status':'ENCRYPTED_DRAFT_BACKUP_SAVED','release_id':r['id'],'tag':r['tag_name'],'release_url':r['html_url'],'encrypted_assets':assets,'retention':'Draft release persists until deleted; keep encryption secret backed up separately.','production_changed':False}
+          P.Path('stage220c-report/backup-receipt.json').write_text(json.dumps(receipt,indent=2)+'\n')
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+              print('## Stage220C backup saved and encrypted round-trip verified',file=f)
+              print('Draft release: '+r['html_url'],file=f)
+              print('Production workflows, databases, model parameters and selections are unchanged.',file=f)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage220c-reconstruction-audit-${{ github.run_id }}
+          path: stage220c-report/
+          if-no-files-found: warn
+          retention-days: 90
+      - name: Remove private reconstruction files
+        if: always()
+        run: rm -rf stage220c-work "$RUNNER_TEMP/stage220c-gnupg"
