@@ -1,0 +1,63 @@
+name: Stage234A - Provider access and recovery endpoint diagnosis
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage234a-provider-diagnosis.yml']
+permissions:
+  contents: read
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      RACING_API_USERNAME: ${{ secrets.RACING_API_USERNAME }}
+      RACING_API_PASSWORD: ${{ secrets.RACING_API_PASSWORD }}
+      PUNTERSEDGE_API_KEY: ${{ secrets.PUNTERSEDGE_API_KEY }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install requests
+      - name: Check approved existing endpoints once each without recording private results
+        run: |
+          set -euo pipefail
+          mkdir -p stage234a-report
+          python - <<'PY'
+          import json,os,pathlib as P,requests,datetime as D
+          u=os.getenv('RACING_API_USERNAME');p=os.getenv('RACING_API_PASSWORD');token=os.getenv('PUNTERSEDGE_API_KEY')
+          records=[]
+          def probe(label,url,params=None,auth=None,headers=None):
+              try:
+                  r=requests.get(url,params=params,auth=auth,headers=headers,timeout=25,allow_redirects=False)
+                  result={'endpoint':label,'http':r.status_code,'status':'ACCESSIBLE' if r.ok else 'ACCESS_DENIED' if r.status_code in (401,403) else 'RATE_LIMITED' if r.status_code==429 else 'UNAVAILABLE'}
+                  if r.ok:
+                      try:
+                          data=r.json();result['json_type']=type(data).__name__
+                          result['list_keys']=[k for k in ('results','races','racecards','horses','data') if isinstance(data,dict) and isinstance(data.get(k),list)]
+                      except ValueError:result['status']='NON_JSON_RESPONSE'
+                  records.append(result)
+                  return r.status_code
+              except requests.RequestException as e:
+                  records.append({'endpoint':label,'status':'NETWORK_ERROR','error_type':type(e).__name__});return None
+          if u and p:
+              base='https://api.theracingapi.com'
+              first=probe('free_racecards',base+'/v1/racecards/free',{'day':'tomorrow'},auth=(u,p))
+              if first not in (401,429):
+                  result=probe('dated_results',base+'/v1/results',{'start_date':'2026-10-14','end_date':'2026-10-14','limit':1},auth=(u,p))
+                  if result not in (401,429):
+                      probe('horse_results',base+'/v1/horses/hrs_47098443/results',{'limit':1},auth=(u,p))
+              else:records.append({'endpoint':'paid_results_and_horse_results','status':'NOT_ATTEMPTED_AFTER_AUTH_OR_RATE_LIMIT'})
+          else:records.append({'endpoint':'racing_api','status':'MISSING_CREDENTIALS'})
+          if token:
+              probe('puntersedge_results','https://api.puntersedge.online/v1/racing/results',{'categories':'horse','country':'GB,IE','limit':1,'date':'2026-10-14'},headers={'X-API-Key':token,'Accept':'application/json'})
+          else:records.append({'endpoint':'puntersedge','status':'MISSING_CREDENTIALS'})
+          report={'status':'DIAGNOSTIC_ONLY','checked_at':D.datetime.now(D.timezone.utc).isoformat(),'checks':records,'note':'No response bodies, credentials, historical results or selections recorded. A successful response proves access only, not completeness. No retries on rate limit or auth failure.','production_changed':False}
+          P.Path('stage234a-report/summary.json').write_text(json.dumps(report,indent=2)+'\n')
+          print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage234a-provider-diagnosis
+          path: stage234a-report/
+          retention-days: 30
