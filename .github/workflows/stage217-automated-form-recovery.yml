@@ -1,0 +1,121 @@
+name: Stage217 - Automated form recovery pilot
+on:
+  workflow_dispatch:
+    inputs:
+      target_date:
+        description: Dublin racing date (blank = tomorrow)
+        type: string
+        required: false
+        default: ''
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage217-form-recovery
+  cancel-in-progress: false
+jobs:
+  recover:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      GH_TOKEN: ${{ github.token }}
+      ASKED_DATE: ${{ inputs.target_date }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Validate target date and install dependencies
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import datetime as D, os
+          from zoneinfo import ZoneInfo
+          today=D.datetime.now(ZoneInfo('Europe/Dublin')).date()
+          day=D.date.fromisoformat(os.environ['ASKED_DATE']) if os.environ['ASKED_DATE'] else today+D.timedelta(days=1)
+          assert day in (today,today+D.timedelta(days=1))
+          with open(os.environ['GITHUB_ENV'],'a') as f: print('ASKED_DATE='+str(day),file=f)
+          PY
+          pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7'
+      - name: Refresh racecards
+        env:
+          RACING_API_USERNAME: ${{ secrets.RACING_API_USERNAME }}
+          RACING_API_PASSWORD: ${{ secrets.RACING_API_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$RACING_API_USERNAME" && test -n "$RACING_API_PASSWORD"
+          python collect-racecards.py
+      - name: Restore shared history once
+        run: |
+          set -euo pipefail
+          mkdir -p reports/stage152-specialists/source/stage2 reports/stage203c/ref reports/stage204c/ref reports/stage200/ref
+          gh run download 43089770857 --repo "$GITHUB_REPOSITORY" --name stage2-historical-staging-database --dir reports/stage152-specialists/source/stage2
+          gh run download 43089770857 --repo "$GITHUB_REPOSITORY" --name stage4-reference-named-events-and-winners --dir reports/stage203c/ref
+          cp -a reports/stage203c/ref/. reports/stage204c/ref/
+          cp -a reports/stage203c/ref/. reports/stage200/ref/
+          test -s reports/stage152-specialists/source/stage2/historical_ukie_staging.sqlite
+      - name: Run existing targeted recovery and verify history ledger
+        env:
+          PUNTERSEDGE_API_KEY: ${{ secrets.PUNTERSEDGE_API_KEY }}
+        run: |
+          set -euo pipefail
+          python -u scripts/stage203c_consolidated_history.py
+          python - <<'PY'
+          import json, os, pathlib
+          a=json.loads(pathlib.Path('reports/stage203c/output/summary.json').read_text())
+          assert a['target']==os.environ['ASKED_DATE'] and a['idempotence_passed']
+          PY
+      - name: Build and verify targeted HPR candidate using existing Stage204C
+        run: |
+          set -euo pipefail
+          python scripts/stage87_hpr_storage.py restore --dir data/hpr/shards --db reports/stage204c/hpr-original.sqlite
+          python - <<'PY'
+          import pathlib as P, subprocess, yaml
+          path=P.Path('.github/workflows/stage204c-hpr-shared-history.yml')
+          steps=yaml.safe_load(path.read_text())['jobs']['validate']['steps']
+          matches=[s['run'] for s in steps if s.get('name')=='Validate HPR linked database and targeted rating replay']
+          assert len(matches)==1
+          subprocess.run(['bash','-e','-o','pipefail','-c',matches[0]],check=True)
+          PY
+      - name: Reaudit candidate shared database and HPR
+        run: |
+          set -euo pipefail
+          mkdir -p reports/stage200/output
+          cp reports/stage204c/hpr-candidate.sqlite reports/stage200/hpr.sqlite
+          python - <<'PY'
+          import pathlib as P, subprocess, yaml
+          steps=yaml.safe_load(P.Path('.github/workflows/stage200-tomorrow-data-audit.yml').read_text())['jobs']['audit']['steps']
+          matches=[s['run'] for s in steps if s.get('name')=='Audit every runner against the refreshed model database and HPR']
+          assert len(matches)==1
+          subprocess.run(['bash','-e','-o','pipefail','-c',matches[0]],check=True)
+          PY
+      - name: Summarise pilot and remaining scope
+        run: |
+          python - <<'PY'
+          import json, os, pathlib as P
+          paths=['reports/stage203c/output/summary.json','reports/stage204c/output/summary.json','reports/stage200/output/summary.json']
+          docs=[json.loads(P.Path(p).read_text()) for p in paths]
+          assert all(d['target']==os.environ['ASKED_DATE'] for d in docs)
+          assert docs[1]['original_revisions_preserved'] and docs[1]['second_save_idempotent']
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+              print('## Stage217: shared-history recovery pilot',file=f)
+              print('Candidate only; no production writes, model changes or selection withholding. Exact G5 state, all-model dependency audit and automatic promotion still require validation.',file=f)
+              print('Remaining shared audit flags: '+json.dumps(docs[2]['flags']),file=f)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage217-form-recovery-pilot-${{ github.run_id }}
+          path: |
+            reports/stage203c/output/
+            reports/stage204c/output/
+            reports/stage200/output/
+          if-no-files-found: warn
+          retention-days: 30
