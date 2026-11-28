@@ -1,0 +1,143 @@
+name: Stage219B - Kaggle 134 candidate import and overlap validation
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage219b-kaggle-candidate.yml']
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: stage219b-kaggle-candidate
+  cancel-in-progress: false
+jobs:
+  candidate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install kagglehub==0.4.3 kagglesdk==0.1.38
+      - name: Restore verified historical seed and download pinned new version once
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          mkdir -p stage219b-work/seed stage219b-report
+          gh run download 45491296882 --repo "$GITHUB_REPOSITORY" --name stage177-shared-db --dir stage219b-work/seed
+          cd stage219b-work/seed
+          printf '%s  %s\n' '9434247646a9f0cbdff6a942a79cb0d873d004ba0beb5a123bbbe2b0f3a5b032' candidate.sqlite 'a4349c1e3644ac688ff86132063a8762c139c7a413c6872edc1b0694a1f3d7e1' candidate-reference.csv | sha256sum --check --strict
+          cd ../..
+          python - <<'PY'
+          import kagglehub,time,pathlib as P
+          for i in range(3):
+              try:
+                  source=P.Path(kagglehub.dataset_download('deltaromeo/horse-racing-results-ukireland-2015-2025/versions/134')).resolve()
+                  assert source.exists()
+                  P.Path('stage219b-work/source.txt').write_text(str(source))
+                  break
+              except Exception:
+                  if i==2:raise
+                  time.sleep(20*(i+1))
+          PY
+      - name: Import recent window into isolated staging database, compare overlap without overwrite
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json,sqlite3,pathlib as P,datetime as D,collections as C,csv,re
+          from zoneinfo import ZoneInfo
+          import import_historical_ukie as I
+          import stage4_match_all_recurring_races as R
+          w=P.Path('stage219b-work');out=P.Path('stage219b-report')
+          src=P.Path((w/'source.txt').read_text())
+          first='2026-10-23';last=(D.datetime.now(ZoneInfo('Europe/Dublin')).date()-D.timedelta(days=1)).isoformat()
+          delta=w/'delta.sqlite'
+          report=I.process(src,delta,first,last,'import')
+          assert report['inserted']>0 and report['date_max']>='2026-11-20',report
+          names={};bad=set();seen={}
+          for filename,opener in I.source_iter(src):
+              with opener() as f:
+                  rd=csv.DictReader(f);m=I.mapping(rd.fieldnames or [])
+                  if not all(m.get(k) for k in ('race_date','course','horse','finish','race_id')):continue
+                  for row in rd:
+                      day=I.dateparse(I.value(row,m,'race_date'))
+                      if not day or not first<=day<=last:continue
+                      course=I.value(row,m,'course');raw=I.value(row,m,'race_id');horse=I.value(row,m,'horse')
+                      if not course or not raw or not horse:continue
+                      rid=I.SOURCE+':'+day+':'+I.normhead(course)+':'+re.sub('[^a-zA-Z0-9_-]','',raw)[:90]
+                      facts=(day,course,I.value(row,m,'race_type'),str(row.get('race_name') or '').strip(),R.region(course),raw)
+                      if rid in names and names[rid]!=facts:bad.add(rid)
+                      names[rid]=facts
+                      hid=I.value(row,m,'horse_id');key=(rid,'id:'+hid if hid else 'name:'+I.normname(horse))
+                      signature=tuple(I.value(row,m,k) for k in ('horse','country','foaled','finish','trainer','jockey','rating','weight','sp','draw','age','sex','sire','dam','rpr','ts','comment','beaten'))
+                      if key in seen and seen[key]!=signature:bad.add(rid)
+                      seen[key]=signature
+          counts=C.Counter();decisions=[]
+          with sqlite3.connect(delta) as c:
+              assert c.execute('pragma quick_check').fetchone()[0]=='ok'
+              assert not c.execute('pragma foreign_key_check').fetchone()
+              c.execute('attach database ? as baseline',(str((w/'seed/candidate.sqlite').resolve()),))
+              oldslots=C.defaultdict(set);newslots=C.defaultdict(set)
+              def slot(d,course,horse):return (d,R.canonical_course(course),I.normname(horse))
+              for rid,d,course,h in c.execute('select r.id,r.race_date,r.course,h.horse_name from baseline.historical_races r join baseline.historical_runs h on h.race_id=r.id where r.race_date between ? and ?',(first,last)):
+                  oldslots[slot(d,course,h)].add(rid)
+              for rid,d,course,h in c.execute('select r.id,r.race_date,r.course,h.horse_name from main.historical_races r join main.historical_runs h on h.race_id=r.id'):
+                  newslots[slot(d,course,h)].add(rid)
+              cross=set()
+              for k,ids in newslots.items():
+                  for rid in ids:
+                      if oldslots[k]-{rid} or len(ids)>1:cross.add(rid)
+              for rid,d,course in c.execute('select id,race_date,course from main.historical_races order by race_date,id'):
+                  facts=names.get(rid);reason='NEW_RACE_CANDIDATE'
+                  if rid in bad:reason='SOURCE_CONFLICT'
+                  elif not facts or not facts[3] or facts[4] not in ('GB','IRELAND'):reason='MISSING_REFERENCE_OR_OUTSIDE_SCOPE'
+                  elif 'point to point' in facts[3].lower() or 'point-to-point' in facts[3].lower() or 'point to point' in facts[2].lower() or 'point-to-point' in facts[2].lower():reason='POINT_TO_POINT_EXCLUDED'
+                  elif rid in cross:reason='CROSS_PROVIDER_ID_REVIEW'
+                  elif c.execute('select 1 from baseline.historical_races where id=?',(rid,)).fetchone():
+                      cols='runner_key,horse_name_norm,finish_pos,outcome,trainer,jockey,official_rating,weight_lbs,sp_decimal'
+                      different=any(c.execute(f'select {cols} from {a}.historical_runs where race_id=? except select {cols} from {b}.historical_runs where race_id=? limit 1',(rid,rid)).fetchone() for a,b in [('main','baseline'),('baseline','main')])
+                      reason='OVERLAP_REVIEW_DIFFERENCES' if different else 'OVERLAP_AGREES'
+                  counts[reason]+=1;decisions.append({'race_id':rid,'date':d,'status':reason})
+              races=c.execute('select count(*) from main.historical_races').fetchone()[0]
+              runners=c.execute('select count(*) from main.historical_runs').fetchone()[0]
+          assert sum(counts.values())==races and races>0
+          result={'status':'STAGED_NOT_DEPLOYED','version':134,'baseline_version':132,'baseline_through':'2026-11-23','window_start':first,'candidate_through':report['date_max'],'races':races,'runners':runners,'counts':dict(counts),'production_changed':False,'limitations':['Recent window only; older archive corrections, full API and repair-ledger reconciliation, G5 state, and HPR parity still require validation.','No automatic overwrite or cross-ID merge.','Point-to-point exclusion needs final scope validation before promotion.']}
+          (out/'summary.json').write_text(json.dumps(result,indent=2)+'\n')
+          (w/'review.json').write_text(json.dumps({'summary':result,'decisions':decisions,'reference_facts':{k:v for k,v in names.items()}},indent=2)+'\n')
+          print(json.dumps(result,indent=2))
+          PY
+      - name: Retain encrypted staged delta for later reconciliation
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          w=stage219b-work
+          export GNUPGHOME="$RUNNER_TEMP/stage219b-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          tar -C "$w" -cf - delta.sqlite review.json | gzip -1 > "$w/delta.tar.gz"
+          sha=$(sha256sum "$w/delta.tar.gz"|cut -d' ' -f1)
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --cipher-algo AES256 --s2k-mode 3 --s2k-digest-algo SHA512 --compress-algo none --output "$w/delta.tar.gz.gpg" --symmetric "$w/delta.tar.gz" 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          test "$sha" = "$(gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$w/delta.tar.gz.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE"|sha256sum|cut -d' ' -f1)"
+          (cd "$w" && sha256sum delta.tar.gz.gpg > SHA256SUMS)
+          tag="stage219b-v134-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" "$w/delta.tar.gz.gpg" "$w/SHA256SUMS" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" --title "Encrypted Kaggle v134 staging delta" --notes "Unapproved candidate; encrypted archive only. Do not publish."
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s --arg t "$tag" '[.[][]|select(.tag_name==$t)]|if length==1 and .[0].draft==true and (.[0].assets|length)==2 then {id:.[0].id,tag:.[0].tag_name,draft:true} else error("Staged backup validation failed") end' > stage219b-report/receipt.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage219b-version134-audit
+          path: stage219b-report/
+          if-no-files-found: warn
+          retention-days: 90
+      - name: Remove local staging data
+        if: always()
+        run: rm -rf stage219b-work "$RUNNER_TEMP/stage219b-gnupg"
