@@ -1,0 +1,98 @@
+name: Stage235C - Daily recovery controller
+on:
+  schedule:
+    - cron: '0 6,8,17,19 * * *'
+  workflow_dispatch:
+permissions:
+  actions: write
+  contents: read
+concurrency:
+  group: daily-recovery-controller
+  cancel-in-progress: false
+jobs:
+  recovery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Discover audit evidence and attempt bounded targeted recovery
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p report audit
+          gh api "repos/$GH_REPO/actions/runs?per_page=100" > report/runs.json
+          python - <<'PY'
+          import json,pathlib
+          r=json.load(open('report/runs.json'))['workflow_runs']
+          a=[x for x in r if 'audit' in x['name'].lower() and x['status']=='completed' and x['conclusion']=='success' and x['head_branch']=='main' and '235' not in x['name']]
+          pathlib.Path('report/audit-id').write_text(str(a[0]['id']) if a else '')
+          PY
+          id=$(cat report/audit-id)
+          if [ -n "$id" ]; then
+            gh api "repos/$GH_REPO/actions/runs/$id/artifacts" > report/audit-artifacts.json
+            gh run download "$id" -D audit || echo "Audit artifact download failed" >> report/errors.txt
+          else
+            echo "No successful full audit located" >> report/errors.txt
+          fi
+          python - <<'PY'
+          import json,pathlib,datetime,urllib.request,urllib.error,time
+          out=pathlib.Path('report'); targets={}; urls={}
+          def walk(x):
+              if isinstance(x,dict):
+                  h=x.get('horse') or x.get('horse_name')
+                  if isinstance(h,str) and h:
+                      targets.setdefault(h,[]).append({k:v for k,v in x.items() if k in ('horse_id','expected','date','course','status','reason','possible_debut')})
+                      for k in ('url','source'):
+                          u=x.get(k)
+                          if isinstance(u,str) and u.startswith('https://'):urls.setdefault(h,set()).add(u)
+                  for v in x.values():
+                      if isinstance(v,(dict,list)):walk(v)
+              elif isinstance(x,list):
+                  for v in x:walk(v)
+          for p in pathlib.Path('audit').rglob('*.json'):
+              if p.stat().st_size<20000000:
+                  try:walk(json.loads(p.read_text()))
+                  except (ValueError,UnicodeError):pass
+          today=datetime.datetime.now(datetime.timezone.utc).date()
+          for p in pathlib.Path('data').glob('stage233*-external-evidence-*.json'):
+              try:
+                  o=json.loads(p.read_text())
+                  if o.get('target') in (str(today),str(today+datetime.timedelta(days=1))):walk(o)
+              except ValueError:pass
+          checks=[]
+          allowed=('racingpost.com','sportinglife.com','irishracing.com','myracing.com','paddocksense.com')
+          from urllib.parse import urlparse
+          for horse,us in urls.items():
+              for u in sorted(us):
+                  host=(urlparse(u).hostname or '').lower()
+                  if not any(host==d or host.endswith('.'+d) for d in allowed):continue
+                  try:
+                      req=urllib.request.Request(u,headers={'User-Agent':'RacingAppEvidenceAudit/1.0'})
+                      with urllib.request.urlopen(req,timeout=12) as r:
+                          body=r.read(1500000).decode('utf-8','replace')
+                          checks.append({'horse':horse,'url':u,'http':r.status,'name_present':horse.casefold() in body.casefold(),'validated':False})
+                  except Exception as e:checks.append({'horse':horse,'url':u,'error':str(e)[:160],'validated':False})
+                  time.sleep(.25)
+          (out/'individual-targets.json').write_text(json.dumps(targets,indent=2))
+          (out/'external-checks.json').write_text(json.dumps(checks,indent=2))
+          (out/'coverage-status.json').write_text(json.dumps({'targets':len(targets),'external_checks':len(checks),'coverage_verified':False,'production_changed':False,'note':'HTTP/name checks are discovery only; full-field and identity validation required'},indent=2))
+          PY
+          if [ "$(date -u +%F)" = 2026-11-29 ]; then
+            gh workflow run stage234d-alternate-provider-evidence.yml --ref main || echo "Targeted recovery dispatch failed" >> report/errors.txt
+          else
+            echo "Date-specific Stage234D not dispatched outside its target date" >> report/errors.txt
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: daily-recovery-report-${{ github.run_id }}
+          path: report/
+      - name: Enforce truthful coverage status
+        run: |
+          echo "Recovery evidence collected; full coverage remains unverified." >> "$GITHUB_STEP_SUMMARY"
+          exit 1
