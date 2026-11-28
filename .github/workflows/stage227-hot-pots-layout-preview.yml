@@ -1,0 +1,63 @@
+name: Stage227 - Hot Pots Markets Trainers layout preview
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage227-hot-pots-layout-preview.yml']
+permissions:
+  contents: read
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Apply exact patch to preview only
+        run: |
+          set -euo pipefail
+          mkdir -p stage227-report
+          python scripts/stage227_hot_pots_ui_preview.py --input index.html --output stage227-report/index.html
+          python - <<'PY'
+          from pathlib import Path
+          import re
+          s=Path('stage227-report/index.html').read_text()
+          snippets=re.findall(r'<script(?:\s[^>]*)?>([\s\S]*?)</script>',s,re.I)
+          main=[x for x in snippets if 'RHP_STAGE227_SHARED_PROBABILITY_V1' in x]
+          assert len(main)==1
+          Path('stage227-report/main-check.js').write_text(main[0])
+          a=main[0].split('// RHP_STAGE227_SHARED_PROBABILITY_V1',1)[1].split('// END_RHP_STAGE227_SHARED_PROBABILITY_V1',1)[0]
+          Path('stage227-report/helper-check.js').write_text(a)
+          assert "let rhp227Sort='win'" in s
+          assert 'rhp227ModelCard(x.horse,x.course,x.day' in s
+          assert 'trainerView?rhp227ModelCard' in s
+          assert 'rhp227CompareRaces(a,b,rhp227Sort)' in s
+          PY
+          node --check stage227-report/main-check.js
+      - name: Verify descending win chance, chronological option, unavailable fields
+        run: |
+          set -euo pipefail
+          node <<'JS'
+          const fs=require('fs'),vm=require('vm'),assert=require('assert/strict');
+          const context=vm.createContext({rhpCFieldChanged:r=>!!r.changed,clock:x=>x,safe:x=>String(x)});
+          vm.runInContext(fs.readFileSync('stage227-report/helper-check.js','utf8'),context);
+          const race=(time,p)=>({time,course:'Test',date:'2026-11-28',field_size:2,probability_estimate_status:'AVAILABLE',runners:[{rank:1,estimated_win_probability:p},{rank:2,estimated_win_probability:1-p}]});
+          const high=race('15:00',.7),low=race('12:00',.55),missing=race('11:00',.8);
+          missing.probability_estimate_status='UNAVAILABLE';
+          assert.deepEqual([low,missing,high].sort((a,b)=>context.rhp227CompareRaces(a,b,'win')).map(r=>r.time),['15:00','12:00','11:00']);
+          assert.deepEqual([high,missing,low].sort((a,b)=>context.rhp227CompareRaces(a,b,'time')).map(r=>r.time),['11:00','12:00','15:00']);
+          assert.equal(context.rhp227RaceChance({...high,changed:true}),null);
+          assert.equal(context.rhp227RaceChance({...high,field_size:3}),null);
+          assert.equal(context.rhp227RaceChance({...high,runners:[{rank:1,estimated_win_probability:.7},{rank:2,estimated_win_probability:.7}]}),null);
+          assert.equal(context.rhp227Chance(high,high.runners[1]),.30000000000000004);
+          console.log('PASS: sort, full field validation, stale-field suppression, original rank pair');
+          JS
+          git diff --exit-code -- index.html
+          rm stage227-report/main-check.js stage227-report/helper-check.js
+          printf '%s\n' 'Preview only. No live app or model changes.' 'Default: Rank 1 win chance descending, Rank 2 remains paired.' 'Alternative: chronological race time.' 'Markets and Trainers: same horse rank, estimated chance, model and available Rank 1 simulation evidence.' > stage227-report/README.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage227-ui-preview
+          path: stage227-report/
+          retention-days: 7
