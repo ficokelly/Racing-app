@@ -1,0 +1,166 @@
+name: Stage232B - Reconcile v134 against reconstructed history
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage232b-kaggle-reconciliation.yml']
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: stage232b-kaggle-reconciliation
+  cancel-in-progress: false
+jobs:
+  reconcile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONPATH: .:scripts
+      SOURCE_RUN: '46182230401'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 requests
+      - name: Verify completed upstream and encrypted snapshot manifest
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_RUN" =~ ^[0-9]+$ ]]
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          mkdir -p stage232b-work/{sealed,restored,evidence} stage232b-report
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" | jq -e --arg repo "$GITHUB_REPOSITORY" '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .head_repository.full_name==$repo and .path==".github/workflows/stage220c-guarded-seed-reconstruction.yml"' >/dev/null
+          gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name "stage220c-reconstruction-audit-$SOURCE_RUN" --dir stage232b-work/evidence
+          python - <<'PY'
+          import json,pathlib as P,os,re,subprocess
+          w=P.Path('stage232b-work');e=w/'evidence';repo=os.environ['GITHUB_REPOSITORY']
+          m=json.loads((e/'manifest.json').read_text());r=json.loads((e/'backup-receipt.json').read_text())
+          assert m['schema']=='stage220c-candidate-v1' and m['status']=='RECONSTRUCTED_CANDIDATE_NOT_DEPLOYED' and m['model_parity_verified'] is False and set(m['views'])=={'shared','g5-stage167'} and m['production_changed'] is False
+          assert r['status']=='ENCRYPTED_DRAFT_BACKUP_SAVED' and r['tag'].startswith('stage220c-history-'+os.environ['SOURCE_RUN']+'-')
+          rel=json.loads(subprocess.check_output(['gh','api',f'repos/{repo}/releases/{int(r["release_id"])}'],text=True))
+          assert rel['draft'] is True and rel['tag_name']==r['tag']
+          assets={a['name']:a for a in rel['assets']}
+          assert {k:v['size'] for k,v in assets.items()}==r['encrypted_assets']
+          assert 'SHA256SUMS' in assets and len(assets)>1
+          for name,a in assets.items():
+              assert name=='SHA256SUMS' or re.fullmatch(r'history\.tar\.gz\.gpg\.part-[0-9]{3}',name)
+              with (w/'sealed'/name).open('wb') as f:subprocess.run(['gh','api',f'repos/{repo}/releases/assets/{int(a["id"])}','-H','Accept: application/octet-stream'],stdout=f,check=True)
+              assert (w/'sealed'/name).stat().st_size==a['size']
+          PY
+          (cd stage232b-work/sealed && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage232b-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          cat stage232b-work/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage232b-work/restored
+          python - <<'PY'
+          import hashlib,json,pathlib as P,datetime as D,sqlite3
+          from zoneinfo import ZoneInfo
+          w=P.Path('stage232b-work');m=json.loads((w/'evidence/manifest.json').read_text())
+          assert json.loads((w/'restored/manifest.json').read_text())==m
+          target=(D.datetime.now(ZoneInfo('Europe/Dublin')).date()+D.timedelta(days=1)).isoformat()
+          assert m['target_exclusive']==target,'Snapshot is for a different declaration day; do not relabel'
+          for view,v in m['views'].items():
+              for file,k in [('candidate.sqlite','database_sha256'),('candidate-reference.csv','reference_sha256')]:
+                  p=w/'restored'/view/file
+                  with p.open('rb') as f:assert hashlib.file_digest(f,'sha256').hexdigest()==v[k]
+              with sqlite3.connect((w/'restored'/view/'candidate.sqlite').resolve().as_uri()+'?mode=ro',uri=True) as c:
+                  assert c.execute('pragma quick_check').fetchall()==[('ok',)]
+                  assert c.execute('select max(race_date),count(*) from historical_races').fetchone()==(v['through'],v['races'])
+                  assert v['through']<target
+          print('Both encrypted history views restored and verified')
+          PY
+          rm -rf stage232b-work/sealed stage232b-work/restored/g5-stage167
+      - name: Restore encrypted Kaggle candidate delta
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          mkdir -p stage232b-delta-work stage232b-delta-report
+          gh api "repos/$GITHUB_REPOSITORY/releases/461768118" | jq -e '.draft==true and .tag_name=="stage219b-v134-46175394150-1"' >/dev/null
+          for pair in '805564917 delta.tar.gz.gpg' '805564918 SHA256SUMS'; do
+            read -r id name <<< "$pair"
+            gh api "repos/$GITHUB_REPOSITORY/releases/assets/$id" -H 'Accept: application/octet-stream' > "stage232b-delta-work/$name"
+          done
+          (cd stage232b-delta-work && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage232b-delta-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt stage232b-delta-work/delta.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage232b-delta-work
+      - name: Build exact non-overlapping addition plan using independently verified final fields
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import collections as C,csv,json,pathlib as P,sqlite3,hashlib
+          from scripts import stage201_recent_history as V
+          from scripts import stage203c_consolidated_history as Q
+          w=P.Path('stage232b-work');d=P.Path('stage232b-delta-work');out=P.Path('stage232b-report')
+          manifest=json.loads((w/'restored/manifest.json').read_text());target=manifest['target_exclusive']
+          review=json.loads((d/'review.json').read_text());assert review['summary']['version']==134
+          facts=review['reference_facts'];decisions=review['decisions']
+          archives=C.defaultdict(list);counts=C.Counter();details=[];plan=[]
+          for day in sorted({r['date'] for r in decisions if r['date']<target}):
+              p=P.Path('data/racing-results')/(day+'.json')
+              if not p.exists():continue
+              for r in json.loads(p.read_text()).get('results',[]):
+                  field=V.final_field(r,day)
+                  if field is None:continue
+                  names={V.norm(h['horse']):h for h in field}
+                  if len(names)==len(field):archives[day,V.course(r['course'])].append((r,names))
+          with sqlite3.connect((w/'restored/shared/candidate.sqlite').resolve().as_uri()+'?mode=ro',uri=True) as db,sqlite3.connect((d/'delta.sqlite').resolve().as_uri()+'?mode=ro',uri=True) as src:
+              assert src.execute('pragma quick_check').fetchall()==[('ok',)]
+              dates={r['date'] for r in decisions if r['date']<target}
+              prior=C.defaultdict(list)
+              for day in dates:
+                  for rid,co,h,hid,p,s,sire,dam in db.execute('select r.id,r.course,u.horse_name,u.horse_source_id,u.finish_pos,u.outcome,u.sire,u.dam from historical_runs u join historical_races r on r.id=u.race_id where r.race_date=?',(day,)):
+                      if V.state({'position':p,'status':s})[0]!='NR':prior[day].append((rid,V.course(co),V.norm(h),hid,V.state({'position':p,'status':s}),V.norm(sire),V.norm(dam)))
+              for x in decisions:
+                  day=x['date'];rid=x['race_id'];kind=x['status'];reason='SOURCE_NOT_ELIGIBLE'
+                  if day>=target:reason='AFTER_CUTOFF'
+                  elif kind in ('NEW_RACE_CANDIDATE','CROSS_PROVIDER_ID_REVIEW','OVERLAP_REVIEW_DIFFERENCES','OVERLAP_AGREES'):
+                      f=facts.get(rid)
+                      race=src.execute('select * from historical_races where id=?',(rid,)).fetchone()
+                      rr=[list(r) for r in src.execute('select * from historical_runs where race_id=? order by runner_key',(rid,)) if V.state({'position':r[7],'status':r[8]})[0]!='NR']
+                      names={V.norm(r[3]):r for r in rr}; ids={str(r[2]) for r in rr if r[2]}
+                      if not f or f[4] not in ('GB','IRELAND') or not race:reason='MISSING_VERIFIED_REGION'
+                      elif 'point to point' in (' '.join(map(str,f))+' '+str(race[3])).lower().replace('-',' '):reason='POINT_TO_POINT_EXCLUDED'
+                      elif not rr or len(names)!=len(rr) or any(V.state({'position':r[7],'status':r[8]})[0]=='UNKNOWN' for r in rr):reason='INCOMPLETE_SOURCE_FIELD'
+                      else:
+                          options=[(a,b) for a,b in archives[day,V.course(race[2])] if set(b)==set(names)]
+                          if len(options)!=1:reason='NO_UNIQUE_VERIFIED_FINAL_FIELD'
+                          else:
+                              ar,af=options[0]
+                              if any(V.state(af[h])!=V.state({'position':r[7],'status':r[8]}) for h,r in names.items()):reason='OUTCOME_CONFLICT'
+                              elif any(any(V.norm(r[i]) and V.norm(af[h].get(k)) and V.norm(r[i])!=V.norm(af[h][k]) for i,k in ((17,'sire'),(18,'dam'))) for h,r in names.items()):reason='PEDIGREE_CONFLICT'
+                              else:
+                                  occupied=[z for z in prior[day] if z[2] in names or (z[3] and str(z[3]) in ids)]
+                                  if occupied:
+                                      matched={z[0] for z in occupied}
+                                      allold=[z for z in prior[day] if z[0] in matched]
+                                      exact=len(matched)==1 and len(allold)==len(names) and {z[2] for z in allold}==set(names) and all(z[1]==V.course(race[2]) and z[4]==V.state({'position':names[z[2]][7],'status':names[z[2]][8]}) for z in allold)
+                                      reason='ALREADY_PRESENT_FIELD_OUTCOMES' if exact else 'EXISTING_OVERLAP_REVIEW'
+                                  elif not all(r[2] and r[17] and r[18] and r[9] and r[10] for r in rr) or len(ids)!=len(rr) or not all(race[i] for i in (3,4,5,6)):reason='MISSING_REQUIRED_METADATA'
+                                  else:
+                                      reason='DISJOINT_CORROBORATED_CANDIDATE'
+                                      plan.append({'race_id':rid,'date':day,'race_sha256':Q.digest([list(race),rr]),'archive_sha256':Q.digest(ar),'runner_count':len(rr)})
+                  counts[reason]+=1;details.append({'date':day,'status':reason})
+          # Prevent candidate/candidate collisions during the subsequent merge; retain evidence only.
+          report={'status':'ADDITION_PLAN_NOT_DEPLOYED','source_run':46182230401,'target':target,'counts':dict(counts),'candidate_races':len(plan),'candidate_runners':sum(r['runner_count'] for r in plan),'production_changed':False,'limitations':['Plan must be rechecked against the Stage232A candidate before any addition.','No existing outcome or identity overwritten; overlaps require individual review.','Exact field outcomes do not establish full model parity.']}
+          assert sum(counts.values())==len(decisions)
+          (out/'summary.json').write_text(json.dumps(report,indent=2)+'\n')
+          (out/'candidate-checksums.json').write_text(json.dumps(plan,indent=2)+'\n')
+          print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage232b-reconciliation-plan
+          path: stage232b-report/
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Remove private files
+        if: always()
+        run: rm -rf stage232b-work stage232b-delta-work "$RUNNER_TEMP/stage232b-gnupg" "$RUNNER_TEMP/stage232b-delta-gnupg"
