@@ -66,20 +66,20 @@ def main():
                 race,md=V.merge_values(meta[rid])
                 if md or 'POINTTOPOINT' in V.n(race[9]) or not safe_type(race[3],s) or R.region(race[2]) not in ('GB','IRELAND') or not (race[9] and race[4] and race[5] and 0<race[5]<50 and race[6]):
                     reasons.append('SOURCE_RACE_METADATA_CONFLICT_OR_MISSING:'+str({'conflict_fields':md,'type':race[3],'region':R.region(race[2]),'missing_fields':[i for i in (9,4,5,6) if not race[i]]}));continue
-                runs=[];bad=False
+                runs=[];bad=False;runner_errors=[]
                 for name,variants in by.items():
                     x,df=V.merge_values(variants,ignore=(7,8))
-                    if df:bad=True;break
+                    if df:runner_errors.append({'runner':name,'conflicting_fields':df});bad=True;break
                     if name==k:
-                        if not E.exact(card,V.aid(x)):bad=True;break
+                        if not E.exact(card,V.aid(x)):runner_errors.append({'runner':name,'issue':'CARD_IDENTITY_MISMATCH'});bad=True;break
                         for i,key in ((2,'horse_id'),(17,'sire'),(18,'dam')):
                             if not x[i] and card.get(key):x[i]=card[key]
-                    if not all(x[i] for i in (2,9,10,17,18)):bad=True;break
+                    if not all(x[i] for i in (2,9,10,17,18)):runner_errors.append({'runner':name,'missing_fields':[i for i in (2,9,10,17,18) if not x[i]]});bad=True;break
                     x[7],x[8]=exp[name][1],exp[name][0]
                     if x[1].startswith('name:'):x[1]='id:'+str(x[2])
                     runs.append(x)
                 if bad or len({x[2] for x in runs})!=len(runs) or len({x[1] for x in runs})!=len(runs):
-                    reasons.append('RUNNER_METADATA_OR_IDENTITY_CONFLICT');continue
+                    reasons.append('RUNNER_METADATA_OR_IDENTITY_CONFLICT:'+str(runner_errors or [{'issue':'DUPLICATE_RUNNER_ID'}]));continue
                 candidates.append(J.entry(s,'append',[race[:9],sorted(runs,key=lambda x:x[1]),race[9],race[10]]))
             # Independently corroborated archive-only fallback, never a partial field.
             archive_candidates=[]
