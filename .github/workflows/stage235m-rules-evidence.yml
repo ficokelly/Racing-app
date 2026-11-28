@@ -1,0 +1,167 @@
+name: Stage235M - Scoped prior Rules evidence diagnostics
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage235m-rules-evidence.yml']
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: stage235m-rules-evidence
+  cancel-in-progress: false
+jobs:
+  recover:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      SOURCE_RUN: '46188876859'
+      ASKED_DATE: '2026-11-29'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 requests kagglehub==0.4.3 kagglesdk==0.1.38 'PyYAML>=6,<7'
+      - name: Verify completed upstream and encrypted snapshot manifest
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_RUN" =~ ^[0-9]+$ ]]
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          mkdir -p stage233b-work/{sealed,restored,evidence} stage233b-report
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" | jq -e --arg repo "$GITHUB_REPOSITORY" '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .head_repository.full_name==$repo and .path==".github/workflows/stage233b-external-form-recovery.yml"' >/dev/null
+          gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name "stage233b-external-recovery-$SOURCE_RUN" --dir stage233b-work/evidence
+          python - <<'PY'
+          import json,pathlib as P,os,re,subprocess
+          w=P.Path('stage233b-work');e=w/'evidence';repo=os.environ['GITHUB_REPOSITORY']
+          m=json.loads((e/'manifest.json').read_text());r=json.loads((e/'backup-receipt.json').read_text())
+          assert m['schema']=='stage233b-candidate-v1' and m['status']=='EXTERNAL_REPAIR_CANDIDATE_NOT_DEPLOYED' and m['model_parity_verified'] is False and set(m['views'])=={'shared','g5-stage167'} and m['production_changed'] is False
+          assert r['status']=='ENCRYPTED_DRAFT_BACKUP_SAVED' and r['tag'].startswith('stage233b-history-'+os.environ['SOURCE_RUN']+'-')
+          rel=json.loads(subprocess.check_output(['gh','api',f'repos/{repo}/releases/{int(r["release_id"])}'],text=True))
+          assert rel['draft'] is True and rel['tag_name']==r['tag']
+          assets={a['name']:a for a in rel['assets']}
+          assert {k:v['size'] for k,v in assets.items()}==r['encrypted_assets']
+          assert 'SHA256SUMS' in assets and len(assets)>1
+          for name,a in assets.items():
+              assert name=='SHA256SUMS' or re.fullmatch(r'history\.tar\.gz\.gpg\.part-[0-9]{3}',name)
+              with (w/'sealed'/name).open('wb') as f:subprocess.run(['gh','api',f'repos/{repo}/releases/assets/{int(a["id"])}','-H','Accept: application/octet-stream'],stdout=f,check=True)
+              assert (w/'sealed'/name).stat().st_size==a['size']
+          PY
+          (cd stage233b-work/sealed && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage233b-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          cat stage233b-work/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage233b-work/restored
+          python - <<'PY'
+          import hashlib,json,pathlib as P,datetime as D,sqlite3,os
+          from zoneinfo import ZoneInfo
+          w=P.Path('stage233b-work');m=json.loads((w/'evidence/manifest.json').read_text())
+          assert json.loads((w/'restored/manifest.json').read_text())==m
+          target=os.environ['ASKED_DATE']; today=D.datetime.now(ZoneInfo('Europe/Dublin')).date(); assert D.date.fromisoformat(target) in (today,today+D.timedelta(days=1))
+          assert m['target_exclusive']==target,'Snapshot is for a different declaration day; do not relabel'
+          for view,v in m['views'].items():
+              for file,k in [('candidate.sqlite','database_sha256'),('candidate-reference.csv','reference_sha256')]:
+                  p=w/'restored'/view/file
+                  with p.open('rb') as f:assert hashlib.file_digest(f,'sha256').hexdigest()==v[k]
+              with sqlite3.connect((w/'restored'/view/'candidate.sqlite').resolve().as_uri()+'?mode=ro',uri=True) as c:
+                  assert c.execute('pragma quick_check').fetchall()==[('ok',)]
+                  assert c.execute('select max(race_date),count(*) from historical_races').fetchone()==(v['through'],v['races'])
+                  assert v['through']<target
+          print('Both encrypted history views restored and verified')
+          PY
+          rm -rf stage233b-work/sealed
+      - name: Inspect exact prior Rules candidates without altering either history view
+        run: |
+          python - <<'PY'
+          import json, pathlib as P, sqlite3, os, collections
+          import kagglehub
+          from scripts import stage203c_consolidated_history as V, stage203d_archive_recovery as A, stage203_identity_recovery as E, stage203j_domestic_recovery as J
+          from scripts import stage233b_external_form_recovery as B
+          import stage4_match_all_recurring_races as R
+          root=P.Path('data'); target=os.environ['ASKED_DATE']
+          ev=json.loads((root/f'stage233a-external-evidence-{target}.json').read_text())
+          horses={'Full of Charm','Lord Roco','Inion Tiogair','Iceberg Theory'}
+          domestic=[s for s in ev['domestic'] if s['horse'] in horses]
+          assert len(domestic)==4
+          earlier=[x for x in ev['additional_rules_history'] if x['horse']=='Trust Me Nate']
+          assert len(earlier)==1 and len(earlier[0]['starts'])==5
+          dates={s['date'] for s in domestic}|{d[0] for x in earlier for d in x['starts']}|{'2026-03-14'}
+          assert all(d<target for d in dates)
+          src=P.Path(kagglehub.dataset_download('deltaromeo/horse-racing-results-ukireland-2015-2025/versions/134'))
+          groups,meta=V.load_source(src,dates)
+          db=P.Path('stage233b-work/restored/shared/candidate.sqlite')
+          con=sqlite3.connect(db.resolve().as_uri()+'?mode=ro',uri=True)
+          con.create_function('normalized',1,V.n,deterministic=True)
+          def identity_counts(name,sire,dam):
+              rows=con.execute('select distinct horse_source_id from historical_runs where normalized(horse_name)=? and normalized(sire)=? and normalized(dam)=? and horse_source_id is not null and horse_source_id<>?',(V.n(name),V.n(sire),V.n(dam),''))
+              ids={x[0] for x in rows}
+              return len(ids),ids
+          dc,dids=identity_counts('Dig Deep',"Poet's Word",'Theatre View')
+          dig_source=set()
+          for rid in groups:
+              if meta[rid][0][1]!='2026-03-14' or A.keycourse(meta[rid][0][2])!=A.keycourse('Uttoxeter'):continue
+              for x in A.source_field(groups,rid).get(V.n('Dig Deep'),[]):
+                  if V.n(x[17])==V.n("Poet's Word") and V.n(x[18])==V.n('Theatre View') and V.st(x)==('FINISHED',1) and x[2]:dig_source.add(x[2])
+          dig_arch=set()
+          for r in A.day_arch(root,'2026-03-14'):
+              if A.keycourse(r.get('course'))!=A.keycourse('Uttoxeter'):continue
+              h=A.resultfield(r).get(V.n('Dig Deep'))
+              if h and V.n(h.get('sire'))==V.n("Poet's Word") and V.n(h.get('dam'))==V.n('Theatre View') and A.states({V.n('Dig Deep'):h})[V.n('Dig Deep')]==('FINISHED',1) and h.get('horse_id'):dig_arch.add(h['horse_id'])
+          out={'target':target,'scope':'GB_IE_RULES_ONLY','excluded':['point_to_point','french_racing'],'production_changed':False,'diagnostic_only':True,'dig_deep':{'normalized_database_id_count':dc,'march_archive_id_count':len(dig_arch),'march_kaggle_id_count':len(dig_source),'union_id_count':len(dids|dig_arch|dig_source)},'domestic':[],'earlier_rules':[]}
+          def allowed(rid):
+              m=meta[rid][0]
+              return B.typ(m[3]) in {'flat','chase','hurdle','nhflat'} and R.region(m[2]) in ('GB','IRELAND') and 'POINTTOPOINT' not in V.n(m[9])
+          for s in domestic:
+              exp={V.n(h):tuple(x) for h,x in s['field'].items()}
+              report={'horse':s['horse'],'date':s['date'],'field_matches':0,'archive_verified_candidates':0,'reasons':[]}
+              for rid in groups:
+                  m=meta[rid][0]
+                  if m[1]!=s['date'] or A.keycourse(m[2])!=A.keycourse(s['course']) or not allowed(rid) or not B.safe_type(m[3],s):continue
+                  by=A.source_field(groups,rid)
+                  if set(by)!=set(exp) or not A.known_agrees(by,exp):continue
+                  report['field_matches']+=1
+                  candidate,why=A.options(rid,groups,meta,root)
+                  if candidate:
+                      data=candidate[1]
+                      if {V.n(x[3]):V.st(x) for x in data[1]}==exp:report['archive_verified_candidates']+=1
+                  report['reasons'].extend(why)
+              report['reasons']=sorted(set(report['reasons']))
+              out['domestic'].append(report)
+          for x in earlier:
+              for day,course,pos in x['starts']:
+                  report={'horse':x['horse'],'date':day,'course':course,'exact_source_candidates':0,'archive_verified_candidates':0,'reasons':[]}
+                  for rid in groups:
+                      m=meta[rid][0]
+                      if m[1]!=day or A.keycourse(m[2])!=A.keycourse(course) or not allowed(rid):continue
+                      by=A.source_field(groups,rid)
+                      if not any(E.exact(x,V.aid(y)) and V.st(y)==('FINISHED',pos) for y in by.get(V.n(x['horse']),[])):continue
+                      report['exact_source_candidates']+=1
+                      candidate,why=A.options(rid,groups,meta,root)
+                      if candidate:report['archive_verified_candidates']+=1
+                      report['reasons'].extend(why)
+                  report['reasons']=sorted(set(report['reasons']))
+                  out['earlier_rules'].append(report)
+          con.close()
+          # Only counts and reason codes; never dump raw source or historical records.
+          p=P.Path('stage233b-report/scoped-rules-diagnostics.json')
+          p.write_text(json.dumps(out,indent=2)+'\n')
+          print('SCOPED_RULES_DIAGNOSTICS',json.dumps(out),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage235m-rules-diagnostics-${{ github.run_id }}
+          path: stage233b-report/scoped-rules-diagnostics.json
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Remove private files
+        if: always()
+        run: rm -rf stage233b-work "$RUNNER_TEMP/stage233b-gnupg" reports/stage203
