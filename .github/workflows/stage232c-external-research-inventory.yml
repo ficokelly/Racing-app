@@ -1,0 +1,61 @@
+name: Stage232C - External research and HPR target inventory
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage232c-external-research-inventory.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONPATH: .:scripts
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Recover exact audited worklist and classify independent research requirements
+        run: |
+          set -euo pipefail
+          mkdir -p stage232c-work stage232c-report
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/46183643269" | jq -e '.conclusion=="success" and .path==".github/workflows/stage221c-guarded-reconstruction-audit.yml"' >/dev/null
+          gh run download 46183643269 --repo "$GITHUB_REPOSITORY" --name stage221c-repaired-history-audit --dir stage232c-work
+          python - <<'PY'
+          import collections as C,csv,json,pathlib as P,datetime as D
+          from scripts.rhp_runner_eligibility import eligibility
+          w=P.Path('stage232c-work');o=P.Path('stage232c-report')
+          s=json.loads((w/'data-health-summary.json').read_text());day=s['target']
+          cards=json.loads(P.Path('data/racecards.json').read_text())
+          current={r['horse_id']:r for r in cards['runners'] if r.get('date')==day and eligibility(r)=='ACTIVE'}
+          rows=list(csv.DictReader((w/'target-worklist.csv').open()))
+          form={'KNOWN_FORM_NO_EXACT_PEDIGREE_HISTORY','DECLARED_LAST_RUN_DATE_NOT_IN_EXACT_HISTORY','NAME_COLLISION_OR_INCOMPLETE_PEDIGREE_REVIEW'}
+          hpr={'NO_VERIFIED_HPR_PRIOR_RUN','G_LEGACY_HPR_LAST_RUN_GAP'}
+          counts=C.Counter();external=[];ratings=[]
+          for r in rows:
+              flags=set(r['flags'].split(';'));c=current.get(r['horse_id'])
+              if not c:counts['DECLARATION_CHANGED']+=1;continue
+              try:
+                  days=int(c.get('last_run'))
+                  expected=(D.date.fromisoformat(day)-D.timedelta(days=days)).isoformat() if days>0 else None
+              except (ValueError,TypeError):expected=None
+              base={'horse_id':r['horse_id'],'horse':c['horse'],'sire':c.get('sire'),'dam':c.get('dam'),'expected':expected,'course':c.get('course'),'form':c.get('form'),'flags':sorted(flags)}
+              if flags&form or 'POSSIBLE_DEBUT_NOT_CONFIRMED' in flags:
+                  item={**base,'research_status':'REQUIRES_INDEPENDENT_EVIDENCE','checks':['horse profile and career history','exact last-run date and venue','complete race field and outcomes','pedigree and identity','overseas and point-to-point scope','debut status only with positive evidence']}
+                  external.append(item)
+                  print('RESEARCH_TARGET',json.dumps(base,ensure_ascii=False))
+              if flags&hpr:
+                  ratings.append({**base,'hpr_status':'WAIT_FOR_FORM_VALIDATION' if flags&form else 'VERIFY_EXISTING_LEDGER_AND_EXACT_MODEL_HISTORY'})
+                  counts['HPR_WITH_FORM_GAP' if flags&form else 'HPR_WITHOUT_FLAGGED_FORM_GAP']+=1
+          report={'status':'TARGET_INVENTORY_NOT_RECOVERY_COMPLETE','target':day,'source_run':46183643269,'source_card_asof':cards.get('collected_at'),'original_audit':{k:s[k] for k in ('active','form_targets','hpr_targets','possible_debuts')},'external_research_targets':len(external),'hpr_targets':len(ratings),'counts':dict(counts),'production_changed':False}
+          for n,v in [('summary',report),('external-research-targets',external),('hpr-replay-worklist',ratings)]:(o/(n+'.json')).write_text(json.dumps(v,indent=2,ensure_ascii=False)+'\n')
+          print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage232c-target-inventory
+          path: stage232c-report/
+          retention-days: 30
