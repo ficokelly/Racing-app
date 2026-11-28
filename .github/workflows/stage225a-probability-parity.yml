@@ -1,0 +1,94 @@
+name: Stage225A - Permanent probability parity validation
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage225a-probability-parity.yml']
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: stage225a-probability-parity
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONPATH: .:scripts
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy==2.2.6
+      - name: Restore successful Stage216 evidence
+        run: |
+          set -euo pipefail
+          mkdir -p stage225a-work stage225a-report
+          gh run download 46090021698 --repo "$GITHUB_REPOSITORY" --name stage216-win-probabilities-46090021698 --dir stage225a-work
+      - name: Verify reusable implementation against every saved runner
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import collections as C,csv,json,pathlib as P,os,math
+          from scripts.stage225_probability_layer import estimate
+          w=P.Path('stage225a-work');out=P.Path('stage225a-report')
+          def file(name):
+              paths=list(w.rglob(name));assert len(paths)==1,(name,paths);return paths[0]
+          summary=json.loads(file('stage216-summary.json').read_text())
+          assert summary['status']=='CANDIDATE_PROBABILITIES_NOT_LIVE' and summary['races']==45 and summary['runners']==445 and not summary['rankings_changed']
+          params=json.loads(file('stage216-calibration-parameters.json').read_text())
+          bundle={'schema':'stage225-probability-v1','source_run':46090021698,'source_date':'2026-11-28','history_through':max(summary['history_days']),'parameters':params,'score_models_passing_holdout':summary['score_models_passing_holdout'],'verified_historical_races':summary['verified_historical_races'],'holdout_races':summary['holdout_races'],'limitations':summary['limitations']}
+          def rows(name):
+              with file(name).open(newline='',encoding='utf-8-sig') as f:return list(csv.DictReader(f))
+          def key(r):return (r['date'],r['course'].strip().casefold(),str(r.get('time') or r.get('time_utc') or r.get('off_utc') or '')[:5],r['model'])
+          groups=C.defaultdict(list)
+          for r in rows('stage216-all-runner-probabilities.csv'):groups[key(r)].append(r)
+          audits=rows('stage216-race-audit.csv');counts=C.Counter();maxerr=0.;total=0
+          for k,rr in groups.items():
+              rr.sort(key=lambda r:int(float(r['rank'])))
+              matches=[a for a in audits if a['date']==k[0] and a['course'].strip().casefold()==k[1] and str(a['time'])[:5]==k[2] and a['model']==k[3]]
+              assert len(matches)==1,(k,matches)
+              a=matches[0]
+              def numeric(field):
+                  try:
+                      v=[float(r[field]) for r in rr];return v if all(math.isfinite(x) for x in v) else None
+                  except (KeyError,ValueError,TypeError):return None
+              result=estimate(rr,k[3],a.get('race_type') or next(p['race_type'] for p in rows('stage216-rank1-probabilities.csv') if key(p)==k),bundle,native=numeric('source_native_probability'),scores=numeric('recovered_original_score'))
+              for old,new in zip(rr,result):
+                  assert old['horse']==new['horse'] and old['rank']==new['rank']
+                  error=abs(float(old['estimated_win_probability'])-new['estimated_win_probability']);maxerr=max(maxerr,error)
+                  assert error<1e-9 and old['probability_basis']==new['probability_basis'],(k,error,old['probability_basis'],new['probability_basis'])
+              assert abs(sum(r['estimated_win_probability'] for r in result)-1)<1e-9
+              counts[result[0]['probability_basis']]+=1;total+=len(rr)
+          assert len(groups)==45 and total==445 and dict(counts)==summary['probability_basis']
+          bundle['parity']={'races':len(groups),'runners':total,'max_absolute_error':maxerr,'status':'PASS'}
+          path=P.Path('data/stage225-calibration-parameters.json');path.parent.mkdir(exist_ok=True)
+          path.write_text(json.dumps(bundle,indent=2)+'\n')
+          report={'status':'PASS','races':len(groups),'runners':total,'max_absolute_error':maxerr,'basis':dict(counts),'production_changed':False}
+          (out/'parity.json').write_text(json.dumps(report,indent=2)+'\n')
+          print(json.dumps(report,indent=2))
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:f.write(json.dumps(report,indent=2)+'\n')
+          PY
+      - name: Save verified calibration only (no live model or app changes)
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add data/stage225-calibration-parameters.json
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m 'Stage225A: persist parity-validated Stage216 calibration'
+          for i in 1 2 3; do
+            git pull --rebase origin main && git push origin HEAD:main && exit 0
+            sleep 3
+          done
+          exit 1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage225a-probability-parity
+          path: stage225a-report/
+          if-no-files-found: warn
+          retention-days: 90
