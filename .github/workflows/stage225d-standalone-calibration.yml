@@ -1,0 +1,111 @@
+name: Stage225D - Standalone model-version probability calibration
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage225d-standalone-calibration.yml']
+permissions:
+  contents: read
+jobs:
+  calibrate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      PYTHONPATH: .:scripts
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy==2.2.6 scipy==1.15.3
+      - name: Fit rank-only calibration on verified historical pre-off standalone model versions
+        run: |
+          set -euo pipefail
+          mkdir -p stage225d-report
+          python - <<'PY'
+          import collections as C,datetime as D,json,pathlib as P,math
+          import numpy as np
+          from scipy.optimize import minimize
+          from zoneinfo import ZoneInfo
+          from scripts import stage201_recent_history as V,stage171_recent_history as M
+          root=P.Path('data');out=P.Path('stage225d-report')
+          cutoff=D.datetime.now(ZoneInfo('Europe/Dublin')).date().isoformat()
+          samples=C.defaultdict(list);rejections=C.Counter();coverage=C.Counter();seen=set()
+          def stamp(v):
+              try:
+                  t=D.datetime.fromisoformat(str(v).replace('Z','+00:00'))
+                  return t.astimezone(D.timezone.utc) if t.tzinfo else None
+              except (ValueError,TypeError):return None
+          def key(r,day):return day,V.course(r.get('course')),M.off(r)
+          for p in sorted((root/'model-performance').glob('????-??-??.json')):
+              day=p.stem
+              if not '2026-11-01'<=day<cutoff:continue
+              fp=root/'racing-results'/p.name
+              if not fp.exists():rejections['NO_INDEPENDENT_RESULT_DAY']+=1;continue
+              final=C.defaultdict(list)
+              for r in json.loads(fp.read_text()).get('results',[]):
+                  rr=V.final_field(r,day)
+                  if rr is not None:final[key(r,day)].append(rr)
+              for model,rs in json.loads(p.read_text()).get('models',{}).items():
+                  for r in rs:
+                      coverage[model]+=1
+                      v=r.get('model_version')
+                      if not v or r.get('pre_off_valid') is not True:rejections['NO_EXACT_VERSION_OR_PREOFF_FLAG']+=1;continue
+                      off=stamp(r.get('race_time'));asof=stamp(r.get('snapshot_at'))
+                      if not off or not asof or asof>=off:rejections['INVALID_PREOFF_TIME']+=1;continue
+                      k=key(r,day);opts=final.get(k,[])
+                      if len(opts)!=1:rejections['NO_UNIQUE_VERIFIED_FINAL_FIELD']+=1;continue
+                      field=opts[0];actual={V.norm(h['horse']):V.state(h) for h in field}
+                      if len(actual)!=len(field):rejections['RESULT_IDENTITY_COLLISION']+=1;continue
+                      rr=[x for x in r.get('runners',[]) if str(x.get('status') or '').lower()!='non-runner']
+                      try:
+                          rr.sort(key=lambda h:int(h['rank']))
+                          ranks=[int(h['rank']) for h in rr]
+                          names=[V.norm(h['horse']) for h in rr]
+                      except (KeyError,ValueError,TypeError):rejections['NO_FULL_FIELD_RANKS']+=1;continue
+                      if len(rr)<2 or len(set(names))!=len(rr) or set(names)!=set(actual) or ranks!=list(range(1,len(rr)+1)):rejections['FIELD_OR_RANK_MISMATCH']+=1;continue
+                      # Reject archives whose pre-off snapshot contained a non-runner rank.
+                      if any(x.get('rank') is not None for x in r['runners'] if str(x.get('status') or '').lower()=='non-runner'):rejections['FIELD_CHANGED_AFTER_RANKING']+=1;continue
+                      winners=[i for i,n in enumerate(names) if actual[n][1]==1]
+                      if len(winners)!=1:rejections['NO_UNIQUE_WINNER']+=1;continue
+                      sig=(model,v,k)
+                      if sig in seen:raise ValueError(('duplicate model race',sig))
+                      seen.add(sig)
+                      samples[model,v].append((day,len(rr),winners[0]))
+          def prob(n,b):
+              a=-np.log(np.arange(1,n+1))*b
+              e=np.exp(a-a.max());return e/e.sum()
+          def loss(z,b):return float(-np.log(max(prob(z[1],b)[z[2]],1e-15)))
+          def fit(rows):
+              f=lambda x:sum(loss(z,float(x[0])) for z in rows)+1.5*(float(x[0])-.7)**2
+              opt=minimize(f,[.7],bounds=[(0,8)],method='L-BFGS-B')
+              if not opt.success:raise RuntimeError(str(opt.message))
+              return float(opt.x[0])
+          results=[];params=[]
+          for (model,version),rs in sorted(samples.items()):
+              dates=sorted({x[0] for x in rs})
+              split=dates[max(1,int(len(dates)*.7))] if len(dates)>1 else '9999-12-31'
+              train=[z for z in rs if z[0]<split];test=[z for z in rs if z[0]>=split]
+              record={'model':model,'model_version':version,'verified_races':len(rs),'training':len(train),'holdout':len(test),'training_end_exclusive':split}
+              if len(train)<30 or len(test)<15 or len(dates)<4:
+                  record['status']='INSUFFICIENT_CHRONOLOGICAL_EVIDENCE';results.append(record);continue
+              b=fit(train);ll=sum(loss(z,b) for z in test)/len(test);uniform=sum(math.log(z[1]) for z in test)/len(test)
+              record.update(holdout_log_loss=ll,uniform_log_loss=uniform,holdout_actual_rank1_win_share=sum(z[2]==0 for z in test)/len(test),holdout_mean_rank1_probability=sum(prob(z[1],b)[0] for z in test)/len(test))
+              if ll>=uniform:record['status']='HOLDOUT_NOT_BETTER_THAN_UNIFORM'
+              else:
+                  record['status']='RANK_MODEL_VERSION_CANDIDATE'
+                  params.append({'model':model,'model_version':version,'mode':'rank','coefficients':[fit(rs)],'n':len(rs),'scope':'EXACT_MODEL_VERSION','holdout_log_loss':ll,'uniform_log_loss':uniform})
+              results.append(record)
+          report={'status':'RESEARCH_CANDIDATES_ONLY','cutoff_exclusive':cutoff,'archive_counts':dict(coverage),'verified_samples':sum(map(len,samples.values())),'rejections':dict(rejections),'version_results':results,'parameters':params,'production_changed':False,'limitations':['Requires genuine original complete pre-off ranks and independently verified final fields.','No use of SP or current race outcomes to create live predictions.','Holdout comparison against uniform is a minimum quality gate, not evidence of betting edge.','Exact model versions only; not interchangeable with combined specialist routes.']}
+          (out/'standalone-version-calibration.json').write_text(json.dumps(report,indent=2)+'\n')
+          print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage225d-standalone-version-calibration
+          path: stage225d-report/
+          if-no-files-found: warn
+          retention-days: 90
