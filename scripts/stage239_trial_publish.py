@@ -7,6 +7,7 @@ import stage87_hpr_storage as Store
 MARK=DATA/('stage239-trial-completion-'+TARGET+'.json')
 FEED=DATA/('stage239-trial-combined-'+TARGET+'.json')
 LIVE=DATA/'strategy-roi-combined.json'
+ALT=DATA/'strategy-combined-14d.json'
 CARD_FIELDS=('race_id','race_time','course','race_name','type','surface','distance_f','going','race_class','pattern','horse','horse_id','sire','dam','trainer','trainer_id','jockey','jockey_id','age','sex','lbs','draw','ofr','form','last_run','headgear','performance_rating','speed_rating','course_wins','distance_wins','course_distance_wins','last_handicap_winning_mark','course_winner','distance_winner')
 def fingerprint(doc):
     by=C.defaultdict(list)
@@ -22,8 +23,10 @@ def poll():
     completed=prev.get('target')==TARGET and prev.get('status')=='PUBLISHED_TRIAL' and FEED.is_file() and prev.get('trial_feed_sha256')==sha(FEED)
     current=read(DATA/'hpr/shards/manifest.json',{})
     completed=completed and prev.get('hpr_ledger_sha256')==current.get('ledger_sha256')
+    completed=completed and ALT.is_file() and prev.get('combined_14d_feed_sha256')==sha(ALT)
     oldfp=prev.get('card_fingerprints',{}) if completed else {}
-    changed=sorted(k for k in fp if oldfp.get(k)!=fp[k]);removed=sorted(set(oldfp)-set(fp))
+    pending=set(prev.get('combined_14d_pending_race_ids',[])) if completed else set()
+    changed=sorted(k for k in fp if oldfp.get(k)!=fp[k] or k in pending);removed=sorted(set(oldfp)-set(fp))
     dump(W/'changes.json',{'prior_completed':bool(completed),'changed_races':changed,'removed_races':removed,'fingerprints':fp})
     if not fp:status='AWAITING_TUESDAY_CARDS'
     elif completed and not changed and not removed:status='ALREADY_PUBLISHED_UNCHANGED'
@@ -96,6 +99,15 @@ def finalize():
 def publish():
     state=read(REPORT/'state.json');assert state['status']=='SELECTIONS_VALIDATED' and state['score_ready']
     z=read(REPORT/'combined-selections.json');assert z['day']==TARGET and not z['issues']
+    alt=read(REPORT/'combined-14d-selections.json');assert alt['day']==TARGET and alt['model']=='Combined 14D'
+    assert len(alt['races'])==len(z['races']) and {r['race_id'] for r in alt['races']}=={r['race_id'] for r in z['races']}
+    baseraces={r['race_id']:r for r in z['races']}
+    for r in alt['races']:
+        b=baseraces[r['race_id']];assert {h['horse_id'] for h in r['runners']}=={h['horse_id'] for h in b['runners']}
+        assert [int(h['rank']) for h in r['runners']]==list(range(1,len(r['runners'])+1)) and r['selection']['horse']==r['runners'][0]['horse']
+        assert r['comparison_baseline']['rank1']==b['runners'][0]['horse'] and r['comparison_baseline']['rank2']==b['runners'][1]['horse']
+        assert D.datetime.fromisoformat(r['race_time'].replace('Z','+00:00'))>now()
+        assert abs(sum(h['estimated_win_probability'] for h in r['runners'])-1)<1e-8
     # Final runner-level fingerprint check after fresh collection, before writing any live data.
     fp=read(W/'card-fingerprints.json');latest=read(DATA/'racecards.json')
     assert fingerprint(latest)==fp,'Declarations changed during scoring; next iteration scores changed fields only'
@@ -138,10 +150,14 @@ def publish():
             app['races']=sorted([r for r in app['races'] if r.get('date')!=TARGET]+z['races'],key=lambda r:(r.get('date',''),r.get('race_time','')))
             app.update(day=TARGET,generated_at=z['generated_at'],trial_source='Stage239',model_parity_verified=False)
             dump(dest/LIVE,app);dump(dest/FEED,z)
-            done={'schema':'stage239-completion-v1','target':TARGET,'status':'PUBLISHED_TRIAL','card_fingerprints':fp,'hpr_ledger_sha256':restored['ledger_sha256'],'trial_feed_sha256':sha(dest/FEED),'run_id':os.environ['GITHUB_RUN_ID'],'races':len(z['races']),'runners':sum(r['field_size'] for r in z['races']),'published_at':now().isoformat()}
+            # Independently version the challenger, retaining its earlier prediction dates.
+            previous_alt=read(dest/ALT,{'version':1,'races':[]});assert isinstance(previous_alt.get('races'),list)
+            altapp={**alt,'races':sorted([r for r in previous_alt['races'] if r.get('date')!=TARGET]+alt['races'],key=lambda r:(r.get('date',''),r.get('race_time','')))}
+            dump(dest/ALT,altapp)
+            done={'schema':'stage239-completion-v1','target':TARGET,'status':'PUBLISHED_TRIAL','card_fingerprints':fp,'hpr_ledger_sha256':restored['ledger_sha256'],'trial_feed_sha256':sha(dest/FEED),'combined_14d_feed_sha256':sha(dest/ALT),'combined_14d_races':len(alt['races']),'combined_14d_pending_race_ids':alt['pending_race_ids'],'run_id':os.environ['GITHUB_RUN_ID'],'races':len(z['races']),'runners':sum(r['field_size'] for r in z['races']),'published_at':now().isoformat()}
             dump(dest/MARK,done)
             git('config','user.name','github-actions[bot]',cwd=dest);git('config','user.email','41898282+github-actions[bot]@users.noreply.github.com',cwd=dest)
-            git('add','--','data/hpr/shards',*files,str(LIVE),str(FEED),str(MARK),cwd=dest)
+            git('add','--','data/hpr/shards',*files,str(LIVE),str(FEED),str(ALT),str(MARK),cwd=dest)
             if S.run(['git','diff','--cached','--quiet'],cwd=dest).returncode:
                 git('commit','-m','Stage239: verified Tuesday trial inputs and combined selections',cwd=dest)
                 if S.run(['git','push','origin','HEAD:main'],cwd=dest).returncode!=0:continue
@@ -150,6 +166,8 @@ def publish():
             check=json.loads(git('show','origin/main:'+str(FEED),cwd=dest));mark=json.loads(git('show','origin/main:'+str(MARK),cwd=dest))
             livefeed=json.loads(git('show','origin/main:'+str(LIVE),cwd=dest))
             assert check==z and mark==done and [r for r in livefeed['races'] if r.get('date')==TARGET]==z['races']
+            altcheck=json.loads(git('show','origin/main:'+str(ALT),cwd=dest))
+            assert [r for r in altcheck['races'] if r.get('date')==TARGET]==alt['races'] and sha(dest/ALT)==mark['combined_14d_feed_sha256']
             state.update(status='PUBLISHED_TRIAL',published_commit=git('rev-parse','origin/main',cwd=dest),published_hpr_rows=restored['total_rows'])
             dump(REPORT/'state.json',state);dump(REPORT/'publication.json',done)
             print('STAGE239_PUBLISHED',json.dumps(done),flush=True);return
