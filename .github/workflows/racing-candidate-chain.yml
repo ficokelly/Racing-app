@@ -24,7 +24,7 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           python - <<'PY'
-          import json,subprocess,pathlib,os
+          import json,subprocess,pathlib,os,re
           def api(path,*args):
               return json.loads(subprocess.check_output(['gh','api',path,*args],text=True) or '{}')
           p=pathlib.Path('data/racing-chain-plan.json')
@@ -33,15 +33,23 @@ jobs:
           plan=json.loads(p.read_text())
           assert plan['schema']=='racing-chain-v1'
           for stage in plan['stages']:
-              assert stage['candidate_only'] is True and stage['workflow'].endswith('.yml')
+              assert stage['candidate_only'] is True and re.fullmatch(r'[A-Za-z0-9_-]+\.yml',stage['workflow'])
+              assert re.fullmatch(r'[0-9a-f]{40}',stage['head_sha'])
               dep=api(f"repos/{os.environ['REPO']}/actions/runs/{stage['dependency_run']}")
               if dep['status']!='completed' or dep['conclusion']!='success':
                   print('BLOCKED dependency',stage['dependency_run']);break
               if not stage.get('evidence_gate_verified'):
                   print('BLOCKED evidence gate');break
               runs=api(f"repos/{os.environ['REPO']}/actions/workflows/{stage['workflow']}/runs?per_page=100")['workflow_runs']
-              if any(x['created_at']>=dep['created_at'] for x in runs):
-                  print('Already dispatched',stage['workflow']);continue
+              matching=[x for x in runs if x['head_sha']==stage['head_sha'] and x['created_at']>=dep['created_at']]
+              if matching:
+                  latest=max(matching,key=lambda x:x['id'])
+                  if latest['status']=='completed' and latest['conclusion']=='success':
+                      print('VERIFIED completed',stage['workflow'],latest['id']);continue
+                  print('BLOCKED existing run',latest['id'],latest['status'],latest['conclusion']);break
+              main=api(f"repos/{os.environ['REPO']}/branches/main")['commit']['sha']
+              if main!=stage['head_sha']:
+                  print('BLOCKED revision mismatch',stage['workflow']);break
               subprocess.check_call(['gh','api','-X','POST',f"repos/{os.environ['REPO']}/actions/workflows/{stage['workflow']}/dispatches",'-f','ref=main'])
               print('DISPATCHED',stage['workflow']);break
           PY
