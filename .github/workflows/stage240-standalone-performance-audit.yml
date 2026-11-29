@@ -1,0 +1,353 @@
+name: Stage240 - 14-day standalone performance audit
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage240-standalone-performance-audit.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage240-standalone-research
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Recover historical predictions and settle independently
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/stage240.py" <<'PY'
+          import csv, json, re, datetime as dt, pathlib as P, collections as C, subprocess as S, tempfile, concurrent.futures as F, math, unicodedata
+          OUT=P.Path('reports/stage240'); OUT.mkdir(parents=True,exist_ok=True)
+          START='2026-11-16'; END='2026-11-29'
+          DAYS=[(dt.date.fromisoformat(START)+dt.timedelta(days=i)).isoformat() for i in range(14)]
+          UTC=dt.timezone.utc
+          REPO='ficokelly/Racing-app'
+          ISSUES=[]; picks={}; metadata={}; inventory=[]
+          def load(p): return json.loads(P.Path(p).read_text())
+          def norm(s): return re.sub('[^a-z0-9]','',unicodedata.normalize('NFKD',str(s or '')).encode('ascii','ignore').decode().lower())
+          def horse(s): return norm(re.sub(r'\s*\([A-Za-z]{2,3}\)\s*$','',str(s or '')))
+          def course(s):
+           n=norm(re.sub(r'\s*\((?:AW|GB|IRE|UK)\)\s*$','',str(s or ''),flags=re.I))
+           return {'kemptonpark':'kempton','chelmsfordcity':'chelmsford','bangor':'bangorondee','dundalkaw':'dundalk','dundalkawire':'dundalk'}.get(n,n)
+          def ts(s):
+           try:
+            t=dt.datetime.fromisoformat(str(s).replace('Z','+00:00'))
+            return t.astimezone(UTC) if t.tzinfo else None
+           except (ValueError,TypeError): return None
+          def key(r):
+           t=r.get('race_time') or r.get('off_dt') or r.get('time_utc') or r.get('off_utc') or r.get('time')
+           if not t and '|' in str(r.get('race_id','')): t=r['race_id'].split('|')[-1]
+           z=ts(t); clock=z.strftime('%H:%M') if z else str(t or '')[:5]
+           d=str(r.get('date') or r.get('day') or (z.date().isoformat() if z else ''))
+           c=course(r.get('course') or r.get('meeting'))
+           return (d,c,clock) if d in DAYS and c and re.fullmatch(r'\d\d:\d\d',clock) else None
+          def off(k): return ts(k[0]+'T'+k[2]+':00+00:00')
+          def run(a,timeout=180):
+           p=S.run(a,capture_output=True,text=True,timeout=timeout)
+           if p.returncode: raise RuntimeError(p.stderr[-500:])
+           return p.stdout
+          def git_versions(path):
+           return [(s.split()[0],dt.datetime.fromtimestamp(int(s.split()[1]),UTC)) for s in run(['git','log','--since=2026-11-14','--until=2026-11-30T00:00:00Z','--format=%H %ct','--',str(path)]).splitlines() if s]
+          def git_json(sha,path):
+           try: return json.loads(run(['git','show',sha+':'+str(path)]))
+           except Exception: return {}
+          def csvrows(p):
+           with p.open(encoding='utf-8-sig',newline='') as f: return list(csv.DictReader(f))
+          def write(name,rows):
+           fields=list(dict.fromkeys(k for r in rows for k in r)) or ['no_rows']
+           with (OUT/(name+'.csv')).open('w',newline='') as f:
+            w=csv.DictWriter(f,fieldnames=fields);w.writeheader();w.writerows(rows)
+          def meta(r,priority):
+           k=key(r)
+           if not k:return
+           raw=str(r.get('route') or r.get('race_type') or '')
+           title=str(r.get('race_name') or r.get('race_title') or r.get('name') or '')
+           cr=str(r.get('course') or r.get('meeting') or '')
+           d=str(r.get('discipline') or r.get('surface') or r.get('surface_class') or '')
+           if not title and len(raw.split())>3:title=raw
+           old=metadata.setdefault(k,{})
+           for field,value in [('raw',raw),('title',title),('course',cr),('discipline',d)]:
+            if value and norm(value) not in ('unknown','unclassified','none'):
+             strength=priority+(20 if field=='raw' and re.fullmatch(r'(?:AW|TURF|FLAT|HURDLE|CHASE|NH)_[A-Z0-9_]+',value) else 0)
+             if field not in old or strength>old[field][0]:old[field]=(strength,value)
+          def rank(v):
+           try:return int(float(v))
+           except (ValueError,TypeError):return 0
+          def add(r,m,h,n,stamp,src,scope='standalone',version=''):
+           k=key(r)
+           if not k or not m or not h or n not in (1,2) or not stamp or stamp>=off(k):return
+           if str(r.get('result_known','')).lower() in ('true','1','yes') or str(r.get('pre_off_valid','')).lower()=='false':return
+           meta(r,5 if scope=='route_only' else 3)
+           m=str(m).strip()
+           if not m:return
+           # Keep source snapshots intact: Rank 2 must be from the same publication.
+           idx=(k,m,scope,stamp.isoformat(),src,str(version or ''))
+           x=picks.setdefault(idx,{})
+           if n in x and horse(x[n])!=horse(h):
+            x['conflict']=True
+           else:x[n]=h
+          def addrace(r,m,stamp,src,scope='standalone'):
+           meta(r,5)
+           sel=r.get('selection') or {}
+           if sel.get('pre_off_valid') is False:return
+           for h in r.get('runners',[]):
+            add(r,m,h.get('horse'),rank(h.get('rank')),stamp,src,scope,r.get('model_version'))
+          def addrows(rows,pub,src,scope='standalone',default_model=None):
+           for r in rows:
+            if not key(r):continue
+            meta(r,6 if scope=='route_only' else 4)
+            m=r.get('model') or r.get('model_id') or r.get('model_name') or r.get('strategy') or default_model
+            if not m:continue
+            times=[ts(r.get(f)) for f in ('prediction_asof','decision_utc','scored_at','cards_asof','published_at','verified_at','asof_utc')]
+            stamp=max([pub]+[x for x in times if x]) if pub else next((x for x in times if x),None)
+            if r.get('rank1'):
+             add(r,m,r['rank1'],1,stamp,src,scope,r.get('model_version'))
+             add(r,m,r.get('rank2'),2,stamp,src,scope,r.get('model_version'))
+            else:add(r,m,r.get('horse') or r.get('horse_name'),rank(r.get('rank')),stamp,src,scope,r.get('model_version'))
+          # Named prospective workflows only; never use historical simulation/replay artifacts as live predictions.
+          FILES={
+           'stage107-model-g-paper':['stage107-paper-all-rankings.csv'],
+           'stage108-model-g2-paper':['stage108-paper-all-rankings.csv','stage108-paper-all-horses.csv'],
+           'stage109-g3-paper':['stage109-paper-all-horses.csv'],
+           'stage111-g4-paper':['stage111-paper-all-horses.csv'],
+           'stage111b-g4-paper-fix':['stage111-paper-all-horses.csv'],
+           'stage128-g5-paper':['stage128-g5-all-horses.csv','stage128-g5-rank1.csv'],
+           'stage141-today-or-weight-paper':['stage141-today-all-runners.csv','stage141-today-rank1-rank2.csv'],
+           'stage146-today-2026-11-16':['stage146-today-all-runners.csv','stage146-today-rank1-rank2.csv'],
+           'stage147-daily-143-146':['stage146-today-all-runners.csv','stage146-today-rank1-rank2.csv'],
+           'stage147-all-models-before-10':['stage147-all-models-rank1-rank2.csv'],
+           'stage148-daily-ab':['stage148-ab-rank1-rank2.csv'],
+           'stage150-d142-long-form-today':['stage150-d142-all-runners.csv','stage150-d142-rank1.csv'],
+           'stage151-d142-core-form-or-weight-today':['stage151-d142-core-form-weight-all-runners.csv','stage151-d142-core-form-weight-rank1.csv'],
+           'stage152-best-roi-specialists-today':['stage152-strongest-roi-specialists-all-runners.csv','stage152-strongest-roi-specialists-rank1.csv'],
+           'stage105-e-hpr-roi-today':['stage105-rank1-allowed-races.csv'],
+           'stage105c-e-hpr-roi-1040':['stage105-rank1-allowed-races.csv'],
+           'stage190-provisional-v5-paper':[],
+           'stage153-roi-combined':['strategy-roi-combined.json'],
+           'stage196-interim-combined-engine':['interim-combined.csv','all-runners.csv'],
+           'stage196e-early-e75':['interim-combined.csv','all-runners.csv'],
+           'stage196f-combined-candidate':['interim-combined.csv','all-runners.csv'],
+           'stage196f-route-first-combined':['interim-combined.csv','all-runners.csv'],
+           'stage206-audited-route-first':['interim-combined.csv','all-runners.csv'],
+           'stage215-combined-g5-coverage':['interim-combined.csv','all-runners.csv'],
+           'stage215b-combined-g5-coverage':['interim-combined.csv','all-runners.csv'],
+           'stage215c-g5-only-recovery':['interim-combined.csv','all-runners.csv'],
+           'stage231-correct-combined-candidate':['interim-combined.csv','all-runners.csv'],
+           'stage236e-sunday-combined':['interim-combined.csv','all-runners.csv'],
+           'stage238g-monday-combined':['interim-combined.csv','all-runners.csv'],
+           'stage199-z-dundalk-frozen':[],
+          }
+          EXPECTED={'A','B','C','D','Z','D(c)','G','G2_FROZEN','G3_LEARNED','G4_SPECIALIST','G5_STRENGTH_QUARTERLY','G5_NETWORK_QUARTERLY','G5_COMBINED_QUARTERLY','G5_ADAPTIVE_QUARTERLY','D137_HPR_ABILITY_OR_WEIGHT','STAGE143_TYPE_EVIDENCE','STAGE143_TYPE_INTERACTIONS','STAGE146_A_RETRAINED_TRENDS','STAGE146_B_RETRAINED_TRENDS','D142_LONG_FORM_HPR','D142_LONG_CORE_FORM_OR_WEIGHT','D2_ENHANCED','E_75_25','B2'}
+          def list_runs(w):
+           try:
+            text=run(['gh','api','--paginate',f'repos/{REPO}/actions/workflows/{w}.yml/runs?created=2026-11-14..2026-11-29&per_page=100','--jq','.workflow_runs[] | [.id,.conclusion,.created_at] | @tsv'])
+            # Include failed runs only if their published prospective ranking artifact is intact.
+            return [(w,*l.split('\t')) for l in text.splitlines() if l.strip()]
+           except Exception as e:ISSUES.append({'workflow':w,'error':str(e)});return []
+          def fetch_art(item):
+           w,rid,conclusion,created=item
+           records=[];events=[]
+           try:
+            z=json.loads(run(['gh','api',f'repos/{REPO}/actions/runs/{rid}/artifacts?per_page=100']))
+            for a in z.get('artifacts',[]):
+             name=a['name'];pub=ts(a['created_at'])
+             if a.get('expired') or not pub or pub.date().isoformat()>END:continue
+             # Only known prospective artifact families. Exclude training/database archives.
+             if not re.search(r'(paper|prospective|today|daily|selection|combined|overlay|morning|dundalk|e75|fancied|specialist)',name,re.I):continue
+             if re.search(r'(training|database|source|historical|replay|simulation)',name,re.I):continue
+             with tempfile.TemporaryDirectory() as td:
+              try:
+               run(['gh','run','download',rid,'--repo',REPO,'--name',name,'--dir',td],timeout=180)
+               candidates=[p for p in P.Path(td).rglob('*') if p.is_file()]
+               selected=[p for p in candidates if p.name in FILES[w]]
+               if not FILES[w]:
+                selected=[p for p in candidates if p.suffix=='.csv' and re.search(r'(all.horses|all.rankings|all.runners|rank1.rank2)',p.name,re.I)]
+               for p in selected:
+                src=f'artifact:{rid}:{a["id"]}:{p.name}'
+                if p.suffix=='.csv':records.append((w,p.name,pub,src,csvrows(p)))
+                else:records.append((w,p.name,pub,src,load(p)))
+               events.append({'workflow':w,'run':rid,'artifact':name,'files':';'.join(p.name for p in selected),'published_at':pub.isoformat(),'conclusion':conclusion,'error':'' if selected else 'no approved rankings file'})
+              except Exception as e:events.append({'workflow':w,'run':rid,'artifact':name,'error':str(e)})
+           except Exception as e:events.append({'workflow':w,'run':rid,'error':str(e)})
+           return records,events
+          # Current final outcome archive is settlement only, never an input to predictions.
+          results={}
+          for d in DAYS:
+           p=P.Path('data/racing-results')/(d+'.json')
+           if not p.exists():ISSUES.append({'results':d,'error':'missing'});continue
+           for r in load(p).get('results',[]):
+            k=key(r)
+            if k and str(r.get('status','')).lower()=='final' and any(str(x.get('position'))=='1' for x in r.get('runners',[])):
+             if k in results and results[k]!=r:ISSUES.append({'race':str(k),'error':'duplicate final result key'});continue
+             results[k]=r;meta(r,1)
+          for d in DAYS:
+           p=P.Path('data/model-performance')/(d+'.json')
+           if p.exists():
+            for m,rs in load(p).get('models',{}).items():
+             for r in rs:
+              meta(r,2)
+              if r.get('pre_off_valid') is True:addrace(r,m,ts(r.get('snapshot_at')),'archive:'+d)
+           p=P.Path('data/daily-models')/d/'selections.csv'
+           if p.exists():addrows(csvrows(p),None,'daily-models:'+d)
+          # Recover exact timestamped Git snapshots for independently published rankings and combined.
+          for path,m,scope in [('data/strategy-dc-probabilities.json','D(c)','standalone'),('data/strategy-z-probabilities.json','Z','standalone'),('data/strategy-roi-combined.json','Combined published','combined'),('data/strategy-probabilities.json','A','standalone'),('data/strategy-c-probabilities.json','C','standalone')]:
+           try:
+            for sha,commit in git_versions(path):
+             j=git_json(sha,path)
+             for r in j.get('races',[]):
+              k=key(r)
+              if not k or commit>=off(k):continue
+              stamp=ts((r.get('selection') or {}).get('published_at') or r.get('published_at') or r.get('snapshot_at') or j.get('generated_at'))
+              if stamp:stamp=max(stamp,commit)
+              else:stamp=commit
+              addrace(r,m,stamp,'git:'+sha[:12]+':'+path,scope)
+           except Exception as e:ISSUES.append({'path':path,'error':str(e)})
+          # Metadata from dated cards and D(c) titles. Classification only; never used to select a horse.
+          for path in ('data/racecards-archive.json','data/racecards.json','data/strategy-dc-results.json'):
+           try:
+            j=load(path)
+            for r in j.get('runners',[])+j.get('races',[])+j.get('selections',[]):meta(r,2)
+           except Exception as e:ISSUES.append({'metadata':path,'error':str(e)})
+          with F.ThreadPoolExecutor(max_workers=5) as ex: items=[x for batch in ex.map(list_runs,FILES) for x in batch]
+          print('STAGE240_SOURCE_RUNS',len(items),flush=True)
+          with F.ThreadPoolExecutor(max_workers=6) as ex:
+           for i,(records,events) in enumerate(ex.map(fetch_art,items),1):
+            inventory+=events
+            for w,name,pub,src,rs in records:
+             if name=='strategy-roi-combined.json':
+              for r in rs.get('races',[]):
+               stamp=ts((r.get('selection') or {}).get('published_at') or r.get('published_at'))
+               addrace(r,'Combined candidate',max(pub,stamp) if stamp else pub,src,'candidate')
+             elif name=='interim-combined.csv':
+              for r in rs:
+               if r.get('status')!='PAPER_SELECTION':continue
+               meta(r,8);x=dict(r,model='Combined candidate')
+               addrows([x],pub,src,'candidate')
+             elif name=='all-runners.csv' and ('combined' in w or w.startswith(('stage196','stage206','stage215'))):
+              addrows(rs,pub,src,'route_only')
+             else:
+              # Group rank rows under artifact ID, so a full runner file can supply Rank 2 to its own rank1 export.
+              default='G' if w=='stage107-model-g-paper' else None
+              addrows(rs,pub,src.rsplit(':',1)[0],default_model=default)
+            if i%20==0:print('STAGE240_ARTIFACTS',i,'/',len(items),flush=True)
+          def classify(k):
+           z=metadata.get(k,{})
+           get=lambda f:z.get(f,(0,''))[1]
+           raw=get('raw'); title=get('title').lower(); cr=get('course'); ds=get('discipline').lower()
+           route=raw.upper()
+           if re.fullmatch(r'(AW|TURF|FLAT|HURDLE|CHASE|NH)_[A-Z0-9_]+',route):
+            return ('AW' if route.startswith('AW_') else 'Jumps' if route.startswith(('HURDLE_','CHASE_','NH_')) else 'Flat',route,'exact route')
+           text=(title+' '+raw.lower()).strip()
+           aw=bool(re.search(r'\(aw\)',cr,re.I) or ds in ('aw','all weather','all-weather') or raw.lower()=='aw' or k[1] in ('dundalk','wolverhampton','southwell','chelmsford','newcastle') and ('aw' in ds or 'aw' in raw.lower()))
+           if re.search(r'national hunt flat|nh flat|bumper|pro/am\) flat',text):return 'Jumps','NH_FLAT_OPEN','title'
+           if 'hurdle' in text or 'chase' in text or 'steeple' in text:
+            family='HURDLE' if 'hurdle' in text else 'CHASE'
+            for terms,cat in [(('novice','handicap'),'NOVICE_HANDICAP'),(('juvenile',),'JUVENILE'),(('beginner',),'BEGINNERS'),(('maiden',),'MAIDEN'),(('handicap',),'HANDICAP'),(('novice',),'NOVICE'),(('grade 1',),'GRADE_1'),(('grade 2',),'GRADE_2'),(('grade 3',),'GRADE_3'),(('listed',),'LISTED')]:
+             if all(t in text for t in terms):return 'Jumps',family+'_'+cat,'title'
+            return 'Jumps',family+'_UNCLASSIFIED','family only'
+           if raw.lower()=='jumps' or ds in ('jumps','national hunt'):return 'Jumps','UNCLASSIFIED','discipline only'
+           if aw or raw.lower()=='flat' or ds in ('flat','flat turf','turf') or 'flat' in text:
+            family='AW' if aw else 'TURF'
+            for term,cat in [('nursery','NURSERY'),('handicap','HANDICAP'),('maiden','MAIDEN'),('novice','NOVICE'),('classified','CLASSIFIED'),('claiming','SELLING_CLAIMING'),('selling','SELLING_CLAIMING'),('listed','LISTED_PATTERN'),('group 1','LISTED_PATTERN'),('group 2','LISTED_PATTERN'),('group 3','LISTED_PATTERN')]:
+             if term in text:return ('AW' if aw else 'Flat'),family+'_'+cat,'title'
+            # Flat label alone can conceal NH flat or AW; do not assert turf on a bare source label.
+            return ('AW' if aw else 'Unclassified'),'UNCLASSIFIED','discipline only' if aw else 'ambiguous flat label'
+           return 'Unclassified','UNCLASSIFIED','missing classification'
+          def nr(r):return norm(r.get('status')) in ('scratched','nonrunner','withdrawn','nr','dns','didnotstart')
+          def price(s):
+           if str(s).upper() in ('EVS','EVENS'):return 2.
+           try:
+            a,b=str(s).split('/');v=1+float(a)/float(b)
+           except (ValueError,ZeroDivisionError):
+            try:v=float(s)
+            except (ValueError,TypeError):return None
+           return v if math.isfinite(v) and v>=1 else None
+          def settle(r,p):
+           if not r:return 'no_final_result',None,None,None
+           by=C.defaultdict(list)
+           for h in r['runners']:by[horse(h.get('horse'))].append(h)
+           def find(h):
+            a=by.get(horse(h),[]);return a[0] if len(a)==1 else None
+           h=find(p[1]);prom=False
+           if h is None:return 'unmatched_rank1',None,None,None
+           if nr(h):
+            h=find(p.get(2));prom=True
+            if h is None or nr(h):return 'void_nonrunner',None,None,None
+           w=str(h.get('position'))=='1'
+           terminal=norm(h.get('status'))
+           if not w and h.get('position') is None and terminal not in ('ran','finished','resulted','completed','pu','f','ur','bd','ro','su','rr','pulled up','pulled up','fell','unseatedrider','broughtdown','refused','ranout','dnf','unclassified'):
+            return 'unsettled_status',None,None,None
+           sp=price(h.get('sp')); nw=sum(str(x.get('position'))=='1' for x in r['runners'])
+           if w and sp is None:return 'missing_winner_sp',None,None,None
+           return 'promoted' if prom else 'settled',int(w),sp/nw-1 if w else -1,h.get('horse')
+          # Choose latest complete pre-off publication; prefer rank2 evidence within tied publication.
+          latest={}
+          for (k,m,scope,stamp,src,version),p in picks.items():
+           if 1 not in p or p.get('conflict'):continue
+           i=(k,m,scope)
+           score=(stamp,2 in p,src)
+           if i not in latest or score>latest[i][0]:latest[i]=(score,src,version,p)
+          rows=[]
+          for (k,m,scope),(score,src,version,p) in sorted(latest.items()):
+           d,t,quality=classify(k); status,w,pl,h=settle(results.get(k),p)
+           rows.append(dict(date=k[0],course=k[1],time=k[2],model=m,scope=scope,model_version=version,rank1=p[1],rank2=p.get(2,''),settled_horse=h,status=status,win=w,pl=pl,discipline=d,race_type=t,classification=quality,publication=score[0],source=src))
+          def stats(a):
+           b=[r for r in a if r['win'] is not None];n=len(b);w=sum(r['win'] for r in b);p=sum(r['pl'] for r in b)
+           return dict(predictions=len(a),settled=n,wins=w,losses=n-w,days=len({r['date'] for r in b}),sr_pct=round(100*w/n,4) if n else None,pl_units=round(p,4),roi_pct=round(100*p/n,4) if n else None,promoted=sum(r['status']=='promoted' for r in b),unsettled=len(a)-n)
+          groups=C.defaultdict(list)
+          for r in rows:
+           for dimension,val in [('overall','All'),('discipline',r['discipline']),('race_type',r['race_type']),('daily',r['date'])]:groups[r['scope'],r['model'],dimension,val].append(r)
+          summary=[dict(scope=s,model=m,dimension=d,group=g,**stats(a)) for (s,m,d,g),a in sorted(groups.items())]
+          coverage=[]
+          for m in sorted(EXPECTED|{r['model'] for r in rows}):
+           for scope in sorted({r['scope'] for r in rows if r['model']==m} or {'standalone'}):
+            a=[r for r in rows if r['model']==m and r['scope']==scope]; coverage.append(dict(model=m,scope=scope,available_dates=';'.join(sorted({r['date'] for r in a})),**stats(a)))
+          # Candidate and live published baseline never silently merged.
+          paired=[]
+          for scope in ('combined','candidate'):
+           base={(r['date'],r['course'],r['time']):r for r in rows if r['scope']==scope and r['win'] is not None}
+           for m in sorted({r['model'] for r in rows if r['scope']=='standalone'}):
+            a=[r for r in rows if r['model']==m and r['scope']=='standalone' and r['win'] is not None and (r['date'],r['course'],r['time']) in base]
+            for dim in ('overall','discipline','race_type'):
+             for g in sorted({'All'} if dim=='overall' else {r[dim] for r in a}):
+              x=[r for r in a if dim=='overall' or r[dim]==g];y=[base[r['date'],r['course'],r['time']] for r in x]
+              if x:paired.append(dict(model=m,baseline_scope=scope,dimension=dim,group=g,**{'model_'+k:v for k,v in stats(x).items()},**{'baseline_'+k:v for k,v in stats(y).items()}))
+          write('settlements',rows);write('summary',summary);write('coverage',coverage);write('paired-comparison',paired);write('artifact-inventory',inventory);write('issues',ISSUES)
+          write('race-classification',[dict(date=k[0],course=k[1],time=k[2],discipline=classify(k)[0],race_type=classify(k)[1],classification=classify(k)[2]) for k in sorted(results)])
+          report=dict(start=START,end=END,final_races=len(results),source_runs=len(items),artifact_receipts=len(inventory),issues=len(ISSUES),overall=[r for r in summary if r['dimension']=='overall'],coverage=coverage,note='Read-only; no replay. Standalone, route-only, combined published and candidate scopes separate. Unclassified metadata is not guessed. Latest timestamped pre-off snapshot, rank2 only on confirmed NR. One-unit win SP with dead-heat division. Missing rows excluded.')
+          (OUT/'report.json').write_text(json.dumps(report,indent=2))
+          for r in report['overall']:print('STAGE240_RESULT',json.dumps(r),flush=True)
+          print('STAGE240_COVERAGE',json.dumps({k:v for k,v in report.items() if k not in ('overall','coverage')}),flush=True)
+          with open(OUT/'README.md','w') as f:
+           f.write('# Stage 240: 16–29 November standalone audit\n\n')
+           f.write('| Scope | Model | Bets | Wins | SR % | ROI % | Days |\n|---|---|---:|---:|---:|---:|---:|\n')
+           for r in report['overall']:f.write('| {scope} | {model} | {settled} | {wins} | {sr_pct} | {roi_pct} | {days} |\n'.format(**r))
+           f.write('\nMissing predictions are not losses. See coverage, paired-comparison and artifact-inventory CSVs. Route-only candidates are not standalone evidence.\n')
+          if not rows:raise RuntimeError('No verified pre-off rows recovered')
+          PY
+          python -m py_compile "$RUNNER_TEMP/stage240.py"
+          python -u "$RUNNER_TEMP/stage240.py"
+      - name: Write summary
+        if: always()
+        run: |
+          if [ -f reports/stage240/README.md ]; then cat reports/stage240/README.md >> "$GITHUB_STEP_SUMMARY"; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage240-standalone-performance-${{ github.run_id }}
+          path: reports/stage240/
+          retention-days: 30
+          if-no-files-found: warn
