@@ -1,0 +1,189 @@
+name: Stage238D - Repair three verified refused-to-race outcomes
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage238d-three-refusal-repairs.yml']
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: stage238d-three-refusal-repairs
+  cancel-in-progress: false
+jobs:
+  recover:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      SOURCE_RUN: '46287534311'
+      TARGET_DAY: '2026-11-30'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7'
+      - name: Verify completed upstream and encrypted snapshot manifest
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_RUN" =~ ^[0-9]+$ ]]
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          mkdir -p stage231-work/{sealed,restored,evidence} stage231-report
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" | jq -e --arg repo "$GITHUB_REPOSITORY" '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .head_repository.full_name==$repo and .path==".github/workflows/stage237u-sunday-history-ingestion.yml" and .head_sha=="e4b2750ddd6c415a2f6d0966105c37173dfc2ab0"' >/dev/null
+          gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name "stage237u-sunday-history-$SOURCE_RUN" --dir stage231-work/evidence
+          python - <<'PY'
+          import json,pathlib as P,os,re,subprocess
+          w=P.Path('stage231-work');e=w/'evidence';repo=os.environ['GITHUB_REPOSITORY']
+          m=json.loads((e/'manifest.json').read_text());r=json.loads((e/'backup-receipt.json').read_text())
+          assert m['schema']=='stage237u-candidate-v1' and m['status']=='MONDAY_SUNDAY_HISTORY_INGESTED_CANDIDATE_NOT_DEPLOYED' and m['model_parity_verified'] is False and set(m['views'])=={'shared','g5-stage167'} and m['production_changed'] is False
+          assert r['status']=='ENCRYPTED_DRAFT_BACKUP_SAVED' and r['tag'].startswith('stage237u-history-'+os.environ['SOURCE_RUN']+'-')
+          rel=json.loads(subprocess.check_output(['gh','api',f'repos/{repo}/releases/{int(r["release_id"])}'],text=True))
+          assert rel['draft'] is True and rel['tag_name']==r['tag']
+          assets={a['name']:a for a in rel['assets']}
+          assert {k:v['size'] for k,v in assets.items()}==r['encrypted_assets']
+          assert 'SHA256SUMS' in assets and len(assets)>1
+          for name,a in assets.items():
+              assert name=='SHA256SUMS' or re.fullmatch(r'history\.tar\.gz\.gpg\.part-[0-9]{3}',name)
+              with (w/'sealed'/name).open('wb') as f:subprocess.run(['gh','api',f'repos/{repo}/releases/assets/{int(a["id"])}','-H','Accept: application/octet-stream'],stdout=f,check=True)
+              assert (w/'sealed'/name).stat().st_size==a['size']
+          PY
+          (cd stage231-work/sealed && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage231-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          cat stage231-work/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage231-work/restored
+          python - <<'PY'
+          import hashlib,json,pathlib as P,datetime as D,sqlite3,os
+          from zoneinfo import ZoneInfo
+          w=P.Path('stage231-work');m=json.loads((w/'evidence/manifest.json').read_text())
+          assert json.loads((w/'restored/manifest.json').read_text())==m
+          target=os.environ['TARGET_DAY']; today=D.datetime.now(ZoneInfo('Europe/Dublin')).date(); assert D.date.fromisoformat(target) in (today,today+D.timedelta(days=1))
+          assert m['target_exclusive']==target,'Unexpected declaration day'
+          for view,v in m['views'].items():
+              for file,k in [('candidate.sqlite','database_sha256'),('candidate-reference.csv','reference_sha256')]:
+                  p=w/'restored'/view/file
+                  with p.open('rb') as f:assert hashlib.file_digest(f,'sha256').hexdigest()==v[k]
+              with sqlite3.connect((w/'restored'/view/'candidate.sqlite').resolve().as_uri()+'?mode=ro',uri=True) as c:
+                  assert c.execute('pragma quick_check').fetchall()==[('ok',)]
+                  assert c.execute('select max(race_date),count(*) from historical_races').fetchone()==(v['through'],v['races'])
+                  assert v['through']<m['target_exclusive']
+          print('Both encrypted history views restored and verified')
+          PY
+          rm -rf stage231-work/sealed
+      - name: Correct only three externally verified non-finishing outcomes in both views
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib,json,pathlib as P,sqlite3
+          from scripts.stage201_recent_history import state,norm,course
+          root=P.Path('stage231-work/restored');out=P.Path('stage231-report')
+          manifest=json.loads((root/'manifest.json').read_text())
+          assert all(v['verified_races']==22 and v['matched_starters']==212 and v['unresolved_eligible_form']==0 for v in manifest['sunday_ingestion'].values())
+          # Full independently corroborated race fields, in official finishing order.
+          specs=[
+            ('kaggle-deltaromeo-ukie:2026-03-14:southwell_aw:913562','Storm Asset',
+             ['Yakhabar','Beaune','Regal Glory','Yurinov','Newfire','Mrs Meader','Rosco Rogers','Moon Over The Sea','Pyrrhic Dancer'],
+             ['https://www.racingpost.com/results/394/southwell-aw/2026-03-14/913562/','https://www.irishracing.com/punchestown/raceresults/Sat-14th-Mar-2026/Southwell/1730']),
+            ('kaggle-deltaromeo-ukie:2026-05-09:leicester:916249','Versatile',
+             ['Myna','Gert Lush','Oasis Sunrise','Clipsham Noble','Luminous Approach','City Escape','Mooretown Lad','Eager Puccini','Fillyfudge','Pure Theory'],
+             ['https://myracing.com/results/917665/2026-05-09/leicester/go-west-plays-leicester-races-4th-july-handicap/','https://www.irishracing.com/raceresults/Sat-9th-May-2026/Leicester/1955']),
+            ('kaggle-deltaromeo-ukie:2026-07-14:ffos_las:927640','Prophet Squeeze',
+             ['Homeland','Praise Indeed','Gert Lush','Havana Tobouggaloo','Madame Passant','Hammal','Racing Demon','Ibiza Lights'],
+             ['https://www.racingpost.com/results/1212/ffos-las/2026-07-14/923075/','https://www.irishracing.com/raceresults/Tue-14th-Jul-2026/FfosLas/1640'])
+          ]
+          summary={}
+          for view in ('shared','g5-stage167'):
+              db=root/view/'candidate.sqlite';ref=root/view/'candidate-reference.csv'
+              changes=[]
+              with sqlite3.connect(db) as c:
+                  c.execute('pragma foreign_keys=ON')
+                  before=(c.execute('select count(*) from historical_races').fetchone()[0],c.execute('select count(*) from historical_runs').fetchone()[0],c.execute('select max(race_date) from historical_races').fetchone()[0])
+                  for rid,horse,finish,sources in specs:
+                      rows=c.execute('select runner_key,horse_name,finish_pos,outcome from historical_runs where race_id=?',(rid,)).fetchall()
+                      assert rows, (view,rid)
+                      field={norm(h):(key,p,o) for key,h,p,o in rows if state({'position':p,'status':o})[0]!='NR'}
+                      assert len(field)==len(finish)+1 and set(field)=={norm(h) for h in finish+[horse]},(view,rid,field)
+                      for i,h in enumerate(finish,1):
+                          _,p,o=field[norm(h)]
+                          assert state({'position':p,'status':o})==('FINISHED',i),(view,rid,h,p,o)
+                      key,p,o=field[norm(horse)]
+                      assert p is None and state({'position':p,'status':o})[0] in ('UNKNOWN','REF'),(view,rid,horse,p,o)
+                      if state({'position':p,'status':o})[0]=='UNKNOWN':
+                          assert c.execute("update historical_runs set outcome='REF' where race_id=? and runner_key=? and finish_pos is null",(rid,key)).rowcount==1
+                          changes.append({'race_id':rid,'horse':horse,'before':o,'after':'REF','sources':sources})
+                      else:
+                          changes.append({'race_id':rid,'horse':horse,'before':o,'after':'REF','sources':sources,'already_correct':True})
+                      assert state({'position':None,'status':c.execute('select outcome from historical_runs where race_id=? and runner_key=?',(rid,key)).fetchone()[0]})==('REF',None)
+                  after=(c.execute('select count(*) from historical_races').fetchone()[0],c.execute('select count(*) from historical_runs').fetchone()[0],c.execute('select max(race_date) from historical_races').fetchone()[0])
+                  assert before==after and c.execute('pragma quick_check').fetchall()==[('ok',)] and not c.execute('pragma foreign_key_check').fetchone()
+                  c.commit()
+              with db.open('rb') as f:manifest['views'][view]['database_sha256']=hashlib.file_digest(f,'sha256').hexdigest()
+              with ref.open('rb') as f:assert manifest['views'][view]['reference_sha256']==hashlib.file_digest(f,'sha256').hexdigest()
+              summary[view]={'verified_fields':3,'changes':changes,'counts_unchanged':True}
+              print('EXACT_REFUSAL_REPAIRS',view,json.dumps(summary[view]),flush=True)
+              for suffix in ('scope-review','gaps'):
+                  p=P.Path('stage231-work/evidence')/(view+'-'+suffix+'.json')
+                  if p.is_file():(out/p.name).write_bytes(p.read_bytes())
+          manifest.update(schema='stage238d-candidate-v1',status='MONDAY_THREE_REFUSALS_REPAIRED_CANDIDATE_NOT_DEPLOYED',upstream_run=46287534311,refusal_repairs=summary,production_changed=False,model_parity_verified=False,scoring_authorized=False)
+          for p in (out/'manifest.json',root/'manifest.json'):p.write_text(json.dumps(manifest,indent=2)+'\n')
+          root.rename(P.Path('stage231-work/payload'))
+          PY
+      - name: Encrypt and verify backup before retention (no plaintext publication)
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          root=stage231-work
+          mkdir -p "$root/sealed"
+          export GNUPGHOME="$RUNNER_TEMP/stage231-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          # Compress exactly once. No decrypted archive is uploaded.
+          tar -C "$root/payload" -cf - . | gzip -1 > "$root/bundle.tar.gz"
+          expected=$(sha256sum "$root/bundle.tar.gz" | cut -d' ' -f1)
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --cipher-algo AES256 --s2k-mode 3 --s2k-digest-algo SHA512 --compress-algo none --output "$root/bundle.tar.gz.gpg" --symmetric "$root/bundle.tar.gz" 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          restored=$(gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$root/bundle.tar.gz.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE" | sha256sum | cut -d' ' -f1)
+          test "$expected" = "$restored"
+          # Keep release assets safely below GitHub's 2 GiB per-file limit.
+          split -b 900M -d -a 3 "$root/bundle.tar.gz.gpg" "$root/sealed/history.tar.gz.gpg.part-"
+          (cd "$root/sealed" && sha256sum history.tar.gz.gpg.part-* > SHA256SUMS)
+          rm -f "$root/bundle.tar.gz" "$root/bundle.tar.gz.gpg"
+      - name: Store encrypted backup in a non-public draft release
+        run: |
+          set -euo pipefail
+          tag="stage238d-history-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          # Draft release is not published. Every database byte is encrypted even in the draft.
+          gh release create "$tag" stage231-work/sealed/history.tar.gz.gpg.part-* stage231-work/sealed/SHA256SUMS --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" --title "Encrypted historical backup $tag" --notes 'Internal encrypted database backup. Do not publish this draft. Contains no plaintext data. Not approved for live model use.'
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s --arg t "$tag" '[.[][] | select(.tag_name==$t)] | if length==1 then .[0] else error("Draft release lookup failed") end' > stage231-work/release.json
+          python - <<'PY'
+          import json, pathlib as P, os
+          r=json.loads(P.Path('stage231-work/release.json').read_text())
+          assert r['draft'] is True and not r.get('published_at')
+          files={p.name:p.stat().st_size for p in P.Path('stage231-work/sealed').iterdir() if p.is_file()}
+          assets={a['name']:a['size'] for a in r['assets'] if a['state']=='uploaded'}
+          assert assets==files,(assets,files)
+          receipt={'status':'ENCRYPTED_DRAFT_BACKUP_SAVED','release_id':r['id'],'tag':r['tag_name'],'release_url':r['html_url'],'encrypted_assets':assets,'retention':'Draft release persists until deleted; keep encryption secret backed up separately.','production_changed':False}
+          P.Path('stage231-report/backup-receipt.json').write_text(json.dumps(receipt,indent=2)+'\n')
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+              print('## Stage238D backup saved and encrypted round-trip verified',file=f)
+              print('Draft release: '+r['html_url'],file=f)
+              print('Production workflows, databases, model parameters and selections are unchanged.',file=f)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage238d-three-refusal-repairs-${{ github.run_id }}
+          path: stage231-report/
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Remove private files
+        if: always()
+        run: rm -rf stage231-work "$RUNNER_TEMP/stage231-gnupg"
