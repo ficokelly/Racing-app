@@ -1,0 +1,55 @@
+name: Stage237Y - Exact trainer jockey identity gap diagnostic
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage237y-person-gap-diagnostic.yml']
+permissions:
+  contents: read
+jobs:
+  diagnose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Identify only unresolved person rows from the existing form builder
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/person-gaps"
+          python - <<'PY'
+          import collections as C, datetime as D, json, os, pathlib as P
+          from scripts import stage32_form_rebuild as F
+          asof=D.date(2026,11,29);audit=C.Counter()
+          cache=F.cache_index(F.load_json(F.CACHE_FILE))
+          for path in (P.Path('data/racecards-archive.json'),P.Path('data/racecards.json')):
+              if path.exists():F.combine_person_cache(cache,F.load_json(path),path.name,audit)
+          rows,dates=F.get_best_rows(asof,cache,audit)
+          gaps=[r for r in rows if not r.get('trainer') or not r.get('jockey')]
+          exact=[]
+          for g in gaps:
+              archive=F.load_json(F.RESULTS_DIR/(g['date']+'.json'))
+              candidates=[]
+              for race in archive.get('results',[]):
+                  if F.course_key(race.get('course'))!=g['form_course']:continue
+                  off=race.get('off_dt') or race.get('race_time') or race.get('off')
+                  for h in race.get('runners',[]):
+                      if F.horse_key(h.get('horse'))!=g['form_horse'] or not F.is_starter(h):continue
+                      key=F.runner_key(g['date'],race['course'],off,h['horse'])
+                      candidates.append({'key':key,'course':race['course'],'off':off,'horse':h['horse'],'position':h.get('position'),'status':h.get('status'),'trainer':h.get('trainer'),'jockey':h.get('jockey'),'declared_identity':cache.get(key),'result_source':race.get('source'),'external_verification':race.get('external_verification')})
+              exact.append({'missing_trainer':not g.get('trainer'),'missing_jockey':not g.get('jockey'),'date':g['date'],'candidates':candidates})
+          doc={'date':asof.isoformat(),'gap_rows':len(exact),'sunday_gap_rows':sum(x['date']==asof.isoformat() for x in exact),'details':exact}
+          out=P.Path(os.environ['RUNNER_TEMP'])/'person-gaps'/'gaps.json'
+          out.write_text(json.dumps(doc,indent=2))
+          print('PERSON_GAP_DIAGNOSTIC',json.dumps(doc),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage237y-person-gap-diagnostic-${{ github.run_id }}
+          path: ${{ runner.temp }}/person-gaps/
+          retention-days: 7
