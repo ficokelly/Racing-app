@@ -1,0 +1,239 @@
+name: Stage237A - Monday incremental history recovery and coverage
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage237a-monday-recovery.yml']
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: stage237a-monday-recovery
+  cancel-in-progress: false
+jobs:
+  recover:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      SOURCE_RUN: '46188876859'
+      TARGET_DAY: '2026-11-30'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7'
+      - name: Verify completed upstream and encrypted snapshot manifest
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_RUN" =~ ^[0-9]+$ ]]
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          mkdir -p stage231-work/{sealed,restored,evidence} stage231-report
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" | jq -e --arg repo "$GITHUB_REPOSITORY" '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .head_repository.full_name==$repo and .path==".github/workflows/stage233b-external-form-recovery.yml"' >/dev/null
+          gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name "stage233b-external-recovery-$SOURCE_RUN" --dir stage231-work/evidence
+          python - <<'PY'
+          import json,pathlib as P,os,re,subprocess
+          w=P.Path('stage231-work');e=w/'evidence';repo=os.environ['GITHUB_REPOSITORY']
+          m=json.loads((e/'manifest.json').read_text());r=json.loads((e/'backup-receipt.json').read_text())
+          assert m['schema']=='stage233b-candidate-v1' and m['status']=='EXTERNAL_REPAIR_CANDIDATE_NOT_DEPLOYED' and m['model_parity_verified'] is False and set(m['views'])=={'shared','g5-stage167'} and m['production_changed'] is False
+          assert r['status']=='ENCRYPTED_DRAFT_BACKUP_SAVED' and r['tag'].startswith('stage233b-history-'+os.environ['SOURCE_RUN']+'-')
+          rel=json.loads(subprocess.check_output(['gh','api',f'repos/{repo}/releases/{int(r["release_id"])}'],text=True))
+          assert rel['draft'] is True and rel['tag_name']==r['tag']
+          assets={a['name']:a for a in rel['assets']}
+          assert {k:v['size'] for k,v in assets.items()}==r['encrypted_assets']
+          assert 'SHA256SUMS' in assets and len(assets)>1
+          for name,a in assets.items():
+              assert name=='SHA256SUMS' or re.fullmatch(r'history\.tar\.gz\.gpg\.part-[0-9]{3}',name)
+              with (w/'sealed'/name).open('wb') as f:subprocess.run(['gh','api',f'repos/{repo}/releases/assets/{int(a["id"])}','-H','Accept: application/octet-stream'],stdout=f,check=True)
+              assert (w/'sealed'/name).stat().st_size==a['size']
+          PY
+          (cd stage231-work/sealed && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage231-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          cat stage231-work/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage231-work/restored
+          python - <<'PY'
+          import hashlib,json,pathlib as P,datetime as D,sqlite3,os
+          from zoneinfo import ZoneInfo
+          w=P.Path('stage231-work');m=json.loads((w/'evidence/manifest.json').read_text())
+          assert json.loads((w/'restored/manifest.json').read_text())==m
+          target=os.environ['TARGET_DAY']; today=D.datetime.now(ZoneInfo('Europe/Dublin')).date(); assert D.date.fromisoformat(target) in (today,today+D.timedelta(days=1))
+          assert m['target_exclusive']=='2026-11-29' and m['target_exclusive']<target,'Unexpected baseline snapshot'
+          for view,v in m['views'].items():
+              for file,k in [('candidate.sqlite','database_sha256'),('candidate-reference.csv','reference_sha256')]:
+                  p=w/'restored'/view/file
+                  with p.open('rb') as f:assert hashlib.file_digest(f,'sha256').hexdigest()==v[k]
+              with sqlite3.connect((w/'restored'/view/'candidate.sqlite').resolve().as_uri()+'?mode=ro',uri=True) as c:
+                  assert c.execute('pragma quick_check').fetchall()==[('ok',)]
+                  assert c.execute('select max(race_date),count(*) from historical_races').fetchone()==(v['through'],v['races'])
+                  assert v['through']<m['target_exclusive']
+          print('Both encrypted history views restored and verified')
+          PY
+          rm -rf stage231-work/sealed
+      - name: Install verified repaired G5 candidate and check published HPR ledger
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          gh api repos/$GITHUB_REPOSITORY/actions/runs/46242507561 | jq -e '.status=="completed" and .conclusion=="success" and .head_sha=="d036a382cd26f1e046b767f3fd1d77fd34fb8d75"' >/dev/null
+          gh api repos/$GITHUB_REPOSITORY/actions/runs/46243275832 | jq -e '.status=="completed" and .conclusion=="success"' >/dev/null
+          gh api repos/$GITHUB_REPOSITORY/actions/runs/46248037714 | jq -e '.status=="completed" and .conclusion=="success" and .head_sha=="cc6628c361d87d1b5e71dc87bea86411a1fa4e83"' >/dev/null
+          gh api repos/$GITHUB_REPOSITORY/actions/artifacts/15302358754 | jq -e '.expired==false and .workflow_run.id==46242507561 and .digest=="sha256:86279aeac5698e2177f82abfc6aa0695f9a5f1f1dc611f4a3e8cc44088c32d26"' >/dev/null
+          mkdir -p stage231-work/g5
+          gh run download 46242507561 -R "$GITHUB_REPOSITORY" -n stage235y-candidate-46242507561 -D stage231-work/g5
+          mkdir -p stage231-work/g5/stage233b-report
+          ln -s ../repaired.sqlite.gpg stage231-work/g5/stage233b-report/repaired.sqlite.gpg
+          (cd stage231-work/g5 && sha256sum --check --strict SHA256SUMS)
+          gpg --batch --pinentry-mode loopback --passphrase-fd 3 --decrypt stage231-work/g5/repaired.sqlite.gpg > stage231-work/g5/repaired.sqlite 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          python - <<'PY'
+          import json,sqlite3,csv,pathlib as P,os
+          p=P.Path('stage231-work/g5'); root=P.Path('stage231-work/restored')
+          report=json.loads((p/'repair.json').read_text())
+          assert report['candidate_only'] and not report['production_changed'] and report['inserted_runs']==39 and not report['unresolved_conflicts']
+          repaired=p/'repaired.sqlite'; old=root/'g5-stage167/candidate.sqlite'
+          with sqlite3.connect(repaired) as c:
+              assert c.execute('pragma quick_check').fetchall()==[('ok',)]
+              assert c.execute('select max(race_date) from historical_races').fetchone()[0]<os.environ['TARGET_DAY']
+              c.execute('attach database ? as original',(str(old.resolve()),))
+              assert c.execute('select count(*) from main.historical_runs').fetchone()[0]-c.execute('select count(*) from original.historical_runs').fetchone()[0]==39
+              assert not c.execute('select race_id,runner_key from original.historical_runs except select race_id,runner_key from main.historical_runs limit 1').fetchone()
+              added={r[0] for r in c.execute('select id from main.historical_races except select id from original.historical_races')}
+          ref=root/'g5-stage167/candidate-reference.csv'
+          with ref.open(encoding='utf-8-sig',newline='') as f:
+              rd=csv.DictReader(f); fields=rd.fieldnames; rows=list(rd)
+          assert 'stage2_race_id' in fields
+          seen={r['stage2_race_id'] for r in rows}
+          missing=added-seen
+          with (root/'shared/candidate-reference.csv').open(encoding='utf-8-sig',newline='') as f:
+              rd=csv.DictReader(f); assert rd.fieldnames==fields
+              extra=[r for r in rd if r['stage2_race_id'] in missing]
+          assert {r['stage2_race_id'] for r in extra}==missing
+          with ref.open('w',encoding='utf-8',newline='') as f:
+              wr=csv.DictWriter(f,fieldnames=fields);wr.writeheader();wr.writerows(rows+extra)
+          repaired.replace(old)
+          ledger=json.loads(P.Path('data/hpr/shards/manifest.json').read_text())
+          assert ledger['total_rows']==136128 and ledger['ledger_sha256']=='37d3d4097eda9528724a4a78238915b5bdf6d9b660b4775402e39eb5cb5a8fcf'
+          print('VERIFIED_INPUTS shared repaired candidate, G5 +39, HPR 136128; residual form gaps disclosed, no production history change')
+          PY
+          rm -rf stage231-work/g5
+      - name: Refresh Monday declarations
+        env:
+          RACING_API_USERNAME: ${{ secrets.RACING_API_USERNAME }}
+          RACING_API_PASSWORD: ${{ secrets.RACING_API_PASSWORD }}
+        run: python collect-racecards.py
+      - name: Reconcile verified Rules results and audit Monday form
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import collections as C, csv, hashlib, json, os, pathlib as P, sqlite3
+          from scripts import stage201_recent_history as V
+          from scripts.stage203_identity_recovery import scan, classify
+          from rhp_runner_eligibility import active_runner
+          target=os.environ['TARGET_DAY']
+          root=P.Path('stage231-work/restored')
+          out=P.Path('stage231-report')
+          out.mkdir(exist_ok=True)
+          cards=json.loads(P.Path('data/racecards.json').read_text())
+          active=[r for r in cards['runners'] if r.get('date')==target and active_runner(r)]
+          assert active and len({r['horse_id'] for r in active})==len(active),'No unique Monday declarations'
+          db=root/'shared/candidate.sqlite'
+          ref=root/'shared/candidate-reference.csv'
+          def counts(db):
+              with sqlite3.connect(db) as c:
+                  return {'races':c.execute('select count(*) from historical_races').fetchone()[0],'runners':c.execute('select count(*) from historical_runs').fetchone()[0],'through':c.execute('select max(race_date) from historical_races').fetchone()[0]}
+          before=counts(db)
+          reports=V.build(P.Path('data'),target)
+          for p in (P.Path('data')/V.LEDGER).glob('????-??-??.json'):
+              obj=json.loads(p.read_text())
+              def allowed(x):
+                  meta=x.get('race_metadata',{})
+                  s=' '.join(str(meta.get(k,'')).lower() for k in ('race_name','type','surface'))
+                  return not any(t in s for t in ('point-to-point','point to point','point to-point','point-to point','ptp'))
+              obj['races']=[x for x in obj.get('races',[]) if allowed(x)]
+              p.write_text(json.dumps(obj,sort_keys=True,separators=(',',':'),ensure_ascii=False)+'\n')
+          changes=V.append(db,ref,target)
+          after=counts(db)
+          again=V.append(db,ref,target)
+          assert counts(db)==after and not any(x['status']=='ADDED' for x in again)
+          assert after['races']==before['races']+sum(x['status']=='ADDED' for x in changes)
+          assert after['runners']==before['runners']+sum(x['starters'] for x in changes if x['status']=='ADDED')
+          views={}
+          for view in ('shared','g5-stage167'):
+              d=root/view/'candidate.sqlite'; r=root/view/'candidate-reference.csv'
+              with sqlite3.connect(d) as c:
+                  assert c.execute('pragma quick_check').fetchall()==[('ok',)]
+                  assert not c.execute('pragma foreign_key_check').fetchone()
+              info=counts(d);assert info['through']<target
+              for f,k in ((d,'database_sha256'),(r,'reference_sha256')):
+                  with f.open('rb') as h:info[k]=hashlib.file_digest(h,'sha256').hexdigest()
+              hits,others=scan(d,active,target)
+              review=classify(active,hits,others,target)
+              gaps=[x for x in review if x['last_run_matched'] is False or x['known_no_history']]
+              (out/(view+'-gaps.json')).write_text(json.dumps(gaps,indent=2))
+              info['form_flags']=len(gaps)
+              views[view]=info
+          manifest={'schema':'stage237a-candidate-v1','status':'MONDAY_RECOVERY_CANDIDATE_NOT_DEPLOYED','target_exclusive':target,'baseline_target':'2026-11-29','baseline_run':46188876859,'g5_repair_run':46242507561,'views':views,'active_runners':len(active),'races':len({r['race_id'] for r in active}),'shared_before':before,'shared_after':after,'append_counts':dict(C.Counter(x['status'] for x in changes)),'build_counts':dict(C.Counter(x['status'] for x in reports)),'idempotence':'PASS','model_parity_verified':False,'production_changed':False,'limitations':['Sunday results only as available and verified at execution time','G5 repaired baseline preserved independently; further G5 updates require separate reconciliation','Form flags are candidates for targeted validation, not confirmed missing Rules starts']}
+          (out/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
+          (root/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
+          root.rename(P.Path('stage231-work/payload'))
+          print(json.dumps(manifest,indent=2))
+          PY
+      - name: Encrypt and verify backup before retention (no plaintext publication)
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          root=stage231-work
+          mkdir -p "$root/sealed"
+          export GNUPGHOME="$RUNNER_TEMP/stage231-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          # Compress exactly once. No decrypted archive is uploaded.
+          tar -C "$root/payload" -cf - . | gzip -1 > "$root/bundle.tar.gz"
+          expected=$(sha256sum "$root/bundle.tar.gz" | cut -d' ' -f1)
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --cipher-algo AES256 --s2k-mode 3 --s2k-digest-algo SHA512 --compress-algo none --output "$root/bundle.tar.gz.gpg" --symmetric "$root/bundle.tar.gz" 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          restored=$(gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$root/bundle.tar.gz.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE" | sha256sum | cut -d' ' -f1)
+          test "$expected" = "$restored"
+          # Keep release assets safely below GitHub's 2 GiB per-file limit.
+          split -b 900M -d -a 3 "$root/bundle.tar.gz.gpg" "$root/sealed/history.tar.gz.gpg.part-"
+          (cd "$root/sealed" && sha256sum history.tar.gz.gpg.part-* > SHA256SUMS)
+          rm -f "$root/bundle.tar.gz" "$root/bundle.tar.gz.gpg"
+      - name: Store encrypted backup in a non-public draft release
+        run: |
+          set -euo pipefail
+          tag="stage237a-history-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          # Draft release is not published. Every database byte is encrypted even in the draft.
+          gh release create "$tag" stage231-work/sealed/history.tar.gz.gpg.part-* stage231-work/sealed/SHA256SUMS --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" --title "Encrypted historical backup $tag" --notes 'Internal encrypted database backup. Do not publish this draft. Contains no plaintext data. Not approved for live model use.'
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s --arg t "$tag" '[.[][] | select(.tag_name==$t)] | if length==1 then .[0] else error("Draft release lookup failed") end' > stage231-work/release.json
+          python - <<'PY'
+          import json, pathlib as P, os
+          r=json.loads(P.Path('stage231-work/release.json').read_text())
+          assert r['draft'] is True and not r.get('published_at')
+          files={p.name:p.stat().st_size for p in P.Path('stage231-work/sealed').iterdir() if p.is_file()}
+          assets={a['name']:a['size'] for a in r['assets'] if a['state']=='uploaded'}
+          assert assets==files,(assets,files)
+          receipt={'status':'ENCRYPTED_DRAFT_BACKUP_SAVED','release_id':r['id'],'tag':r['tag_name'],'release_url':r['html_url'],'encrypted_assets':assets,'retention':'Draft release persists until deleted; keep encryption secret backed up separately.','production_changed':False}
+          P.Path('stage231-report/backup-receipt.json').write_text(json.dumps(receipt,indent=2)+'\n')
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+              print('## Stage237A backup saved and encrypted round-trip verified',file=f)
+              print('Draft release: '+r['html_url'],file=f)
+              print('Production workflows, databases, model parameters and selections are unchanged.',file=f)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage237a-monday-recovery-${{ github.run_id }}
+          path: stage231-report/
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Remove private files
+        if: always()
+        run: rm -rf stage231-work "$RUNNER_TEMP/stage231-gnupg"
