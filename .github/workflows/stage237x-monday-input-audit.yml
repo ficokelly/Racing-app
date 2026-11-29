@@ -1,0 +1,191 @@
+name: Stage237X - Monday HPR coverage and Sunday person form
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage237x-monday-input-audit.yml']
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: stage237x-monday-input-audit
+  cancel-in-progress: false
+jobs:
+  recover:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      SOURCE_RUN: '46287534311'
+      ASKED_DATE: '2026-11-30'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 requests kagglehub==0.4.3 kagglesdk==0.1.38 'PyYAML>=6,<7'
+      - name: Verify completed upstream and encrypted snapshot manifest
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_RUN" =~ ^[0-9]+$ ]]
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          mkdir -p stage233b-work/{sealed,restored,evidence} stage233b-report
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" | jq -e --arg repo "$GITHUB_REPOSITORY" '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .head_repository.full_name==$repo and .path==".github/workflows/stage237u-sunday-history-ingestion.yml" and .head_sha=="e4b2750ddd6c415a2f6d0966105c37173dfc2ab0"' >/dev/null
+          gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name "stage237u-sunday-history-$SOURCE_RUN" --dir stage233b-work/evidence
+          python - <<'PY'
+          import json,pathlib as P,os,re,subprocess
+          w=P.Path('stage233b-work');e=w/'evidence';repo=os.environ['GITHUB_REPOSITORY']
+          m=json.loads((e/'manifest.json').read_text());r=json.loads((e/'backup-receipt.json').read_text())
+          assert m['schema']=='stage237u-candidate-v1' and m['status']=='MONDAY_SUNDAY_HISTORY_INGESTED_CANDIDATE_NOT_DEPLOYED' and m['model_parity_verified'] is False and set(m['views'])=={'shared','g5-stage167'} and m['production_changed'] is False
+          assert r['status']=='ENCRYPTED_DRAFT_BACKUP_SAVED' and r['tag'].startswith('stage237u-history-'+os.environ['SOURCE_RUN']+'-')
+          rel=json.loads(subprocess.check_output(['gh','api',f'repos/{repo}/releases/{int(r["release_id"])}'],text=True))
+          assert rel['draft'] is True and rel['tag_name']==r['tag']
+          assets={a['name']:a for a in rel['assets']}
+          assert {k:v['size'] for k,v in assets.items()}==r['encrypted_assets']
+          assert 'SHA256SUMS' in assets and len(assets)>1
+          for name,a in assets.items():
+              assert name=='SHA256SUMS' or re.fullmatch(r'history\.tar\.gz\.gpg\.part-[0-9]{3}',name)
+              with (w/'sealed'/name).open('wb') as f:subprocess.run(['gh','api',f'repos/{repo}/releases/assets/{int(a["id"])}','-H','Accept: application/octet-stream'],stdout=f,check=True)
+              assert (w/'sealed'/name).stat().st_size==a['size']
+          PY
+          (cd stage233b-work/sealed && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage233b-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          cat stage233b-work/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage233b-work/restored
+          python - <<'PY'
+          import hashlib,json,pathlib as P,datetime as D,sqlite3,os
+          from zoneinfo import ZoneInfo
+          w=P.Path('stage233b-work');m=json.loads((w/'evidence/manifest.json').read_text())
+          assert json.loads((w/'restored/manifest.json').read_text())==m
+          target=os.environ['ASKED_DATE']; today=D.datetime.now(ZoneInfo('Europe/Dublin')).date(); assert D.date.fromisoformat(target) in (today,today+D.timedelta(days=1))
+          assert m['target_exclusive']==target,'Snapshot is for a different declaration day; do not relabel'
+          for view,v in m['views'].items():
+              for file,k in [('candidate.sqlite','database_sha256'),('candidate-reference.csv','reference_sha256')]:
+                  p=w/'restored'/view/file
+                  with p.open('rb') as f:assert hashlib.file_digest(f,'sha256').hexdigest()==v[k]
+              with sqlite3.connect((w/'restored'/view/'candidate.sqlite').resolve().as_uri()+'?mode=ro',uri=True) as c:
+                  assert c.execute('pragma quick_check').fetchall()==[('ok',)]
+                  assert c.execute('select max(race_date),count(*) from historical_races').fetchone()==(v['through'],v['races'])
+                  assert v['through']<target
+          print('Both encrypted history views restored and verified')
+          PY
+          rm -rf stage233b-work/sealed
+      - name: Verify frozen HPR engine
+        run: python scripts/stage86_hpr_engine.py --mode self-test
+      - name: Audit Monday runners against published HPR and both history views
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/46289130023" | jq -e '.status=="completed" and .conclusion=="success" and .head_sha=="c2af5981cd6db9398582039e066d17e5ba4191fa"' >/dev/null
+          gh run download 46288335065 --repo "$GITHUB_REPOSITORY" --name stage237v-hpr-candidate-46288335065 --dir stage233b-work/replay
+          python scripts/stage87_hpr_storage.py restore --dir data/hpr/shards --db stage233b-work/hpr.sqlite
+          python - <<'PY'
+          import collections as C,csv,hashlib,json,os,pathlib as P,sqlite3
+          import stage86_hpr_engine as H
+          from scripts.stage203_identity_recovery import scan,classify
+          from scripts.stage201_recent_history import state,course
+          from rhp_runner_eligibility import active_runner
+          w=P.Path('stage233b-work');out=P.Path('stage233b-report');day=os.environ['ASKED_DATE']
+          m=json.loads((w/'evidence/manifest.json').read_text())
+          assert all(v['verified_races']==22 and v['matched_starters']==212 and v['unresolved_eligible_form']==0 for v in m['sunday_ingestion'].values())
+          cards=[r for r in json.loads(P.Path('data/racecards.json').read_text())['runners'] if r.get('date')==day and active_runner(r)]
+          assert cards and len({r['horse_id'] for r in cards})==len(cards)
+          live=json.loads(P.Path('data/hpr/shards/manifest.json').read_text())
+          assert live['total_rows']==138002 and live['ledger_sha256']=='70dd77483a28aacb809a9f017377516db589d1e9eddfd12ab265293b4a1f69b8'
+          def digest(x):return hashlib.sha256(json.dumps(x,sort_keys=True,separators=(',',':'),default=str).encode()).hexdigest()
+          with (w/'replay/affected-careers.csv').open() as f:replay={r['horse_key_hash']:r for r in csv.DictReader(f)}
+          views={}
+          for view in ('shared','g5-stage167'):
+              db=w/'restored'/view/'candidate.sqlite';hits,others=scan(db,cards,day);form={r['horse_id']:r for r in classify(cards,hits,others,day)}
+              prior={r['horse_id']:r for r in json.loads((w/'evidence'/(view+'-scope-review.json')).read_text())}
+              details=[]
+              with sqlite3.connect(db) as hist,sqlite3.connect(w/'hpr.sqlite') as hpr:
+                  assert not hpr.execute('select 1 from hpr_ratings where race_date>=? limit 1',(day,)).fetchone()
+                  for card in cards:
+                      hid=card['horse_id'];k=H.identity(card);f=form[hid];events=hits[hid]
+                      index=C.defaultdict(list)
+                      for e in events:
+                          row=hist.execute('select finish_pos,outcome from historical_runs where race_id=? and runner_key=?',(e['race_id'],e['runner_key'])).fetchone()
+                          index[e['date'],course(e['course'])].append(state({'position':row[0],'status':row[1]}))
+                      ratings=[json.loads(r[0]) for r in hpr.execute('select a.payload from hpr_ratings a where a.horse_key=? and a.model_version=? and a.race_date<? and a.revision=(select max(b.revision) from hpr_ratings b where b.horse_key=a.horse_key and b.race_key=a.race_key and b.model_version=a.model_version)',(k,H.VERSION,day))]
+                      slots=C.Counter((r['date'],course(r.get('course'))) for r in ratings)
+                      verified=[r for r in ratings if slots[r['date'],course(r.get('course'))]==1 and index[r['date'],course(r.get('course'))]==[state({'position':r.get('position'),'status':r.get('status')})]]
+                      latest=max((r['date'] for r in verified),default=None)
+                      excluded=prior.get(hid,{});ptp=excluded.get('latest_start_scope')=='POINT_TO_POINT_EXCLUDED' and all(f.get(x)==excluded.get(x) for x in ('horse','expected','starts','latest'))
+                      rr=replay.get(digest(k),{})
+                      if not events:status='NO_RULES_HISTORY_PTP' if ptp else ('POSSIBLE_DEBUT' if f['possible_debut'] else 'MISSING_FORM')
+                      elif not latest:status='MISSING_VERIFIED_HPR'
+                      elif latest!=f['latest']:status='LATEST_RULES_RUN_HPR_GAP'
+                      else:status='LATEST_RULES_RUN_HPR_VERIFIED'
+                      details.append({'horse':card['horse'],'horse_id':hid,'course':card['course'],'time':card['race_time'],'history_starts':f['starts'],'latest_rules_run':f['latest'],'latest_verified_hpr':latest,'verified_hpr_events':len(verified),'ledger_events':len(ratings),'replay_status':rr.get('status','NOT_IN_REPLAY_REPORT'),'status':status,'trainer':card.get('trainer'),'jockey':card.get('jockey')})
+              stats=dict(C.Counter(r['status'] for r in details));held=[r for r in details if r['replay_status'].startswith('QUARANTINE')]
+              gaps=[r for r in details if r['status'] in ('MISSING_FORM','MISSING_VERIFIED_HPR','LATEST_RULES_RUN_HPR_GAP')]
+              result={'active':len(cards),'status_counts':stats,'quarantined_monday':len(held),'targeted_hpr_gaps':len(gaps),'missing_trainer_declarations':sum(not r['trainer'] for r in details),'missing_jockey_declarations':sum(not r['jockey'] for r in details)}
+              (out/(view+'-monday-hpr.json')).write_text(json.dumps({'summary':result,'gaps':gaps,'quarantined':held,'runners':details},indent=2))
+              views[view]=result
+              print('MONDAY_HPR_COVERAGE',view,json.dumps(result),flush=True)
+          (out/'summary.json').write_text(json.dumps({'target':day,'views':views,'hpr_ledger':live['ledger_sha256'],'scoring_triggered':False},indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage237x-monday-hpr-audit-${{ github.run_id }}
+          path: stage233b-report/
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Clean private candidate files
+        if: always()
+        run: rm -rf stage233b-work "$RUNNER_TEMP/stage233b-gnupg"
+  person-form:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Refresh and validate trainer jockey form through Sunday
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/person-report"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          for attempt in 1 2 3; do
+            git fetch origin main
+            git reset --hard origin/main
+            python scripts/stage32_form_rebuild.py --as-of 2026-11-29 --no-wrapper
+            python - <<'PY'
+          import json,pathlib as P,os
+          z=json.loads(P.Path('data/strike-rates.json').read_text());a=json.loads(P.Path('reports/stage32/form-rebuild-audit.json').read_text())
+          p=z['periods']['1'];assert z['as_of']==a['as_of']=='2026-11-29'
+          summary={'as_of':z['as_of'],'sunday_runners':p['runners'],'sunday_identity_gaps':p['identity_gaps'],'fourteen_day_identity_gaps':z['periods']['14']['identity_gaps'],'effective_coverage':z['periods']['14'].get('effective_form_coverage')}
+          P.Path(os.environ['RUNNER_TEMP'],'person-report','summary.json').write_text(json.dumps(summary,indent=2))
+          print('PERSON_FORM_VALIDATION',json.dumps(summary),flush=True)
+          assert p['runners']==212 and p['identity_gaps']=={'trainer':0,'jockey':0},'SUNDAY_PERSON_FORM_INCOMPLETE'
+          PY
+            git add -- data/strike-rates.json data/form-identity-cache.json reports/stage32/form-rebuild-audit.json
+            if git diff --cached --quiet; then echo 'Verified person form already current'; exit 0; fi
+            git commit -m 'Stage237X: refresh validated Sunday trainer and jockey form'
+            if git push origin HEAD:main; then exit 0; fi
+            sleep "$((attempt*3))"
+          done
+          exit 1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage237x-person-form-${{ github.run_id }}
+          path: ${{ runner.temp }}/person-report/
+          if-no-files-found: warn
+          retention-days: 30
