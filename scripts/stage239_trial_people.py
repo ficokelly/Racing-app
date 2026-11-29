@@ -23,6 +23,48 @@ def main():
         k=e['key'];assert k.startswith(e['date']+'|') and e['date']<TARGET
         assert e.get('trainer') and e.get('jockey') and e.get('horse') and 'position' in e
         reviewed[k]=e
+    # Reconcile the verified final names in BOTH database candidates. A horse's
+    # actual trainer/rider may differ from its declaration. Use exact dated
+    # result, full field signature and the unique matching historical record.
+    changes=[];held=[]
+    archive=read(DATA/'racing-results'/(PREV+'.json'),{})
+    actual_races=[r for r in archive.get('results',[]) if r.get('status')=='final']
+    # Previous approved Stage210 weekend corrections also remain eligible.
+    old_records=Old.records()
+    all_reviewed={**old_records,**reviewed}
+    for date in sorted({k[:10] for k in all_reviewed if k[:10]<TARGET}):
+        if date==PREV:continue
+        actual_races.extend(r for r in read(DATA/'racing-results'/(date+'.json'),{}).get('results',[]) if r.get('status')=='final')
+    for view in VIEWS:
+        with sqlite3.connect(DB/view/'candidate.sqlite') as c:
+            for race in actual_races:
+                day=race.get('date')
+                if not day or day>=TARGET:continue
+                sig={V.n(h['horse']):S.state(h) for h in race['runners'] if S.state(h)[0]!='NR'}
+                targets=[]
+                for h in race['runners']:
+                    key=F.runner_key(day,race['course'],race.get('off_dt') or race.get('off'),h['horse'])
+                    e=all_reviewed.get(key)
+                    if e and str(h.get('position')).upper()==str(e['position']).upper() and (not e.get('outcome') or e['outcome']==S.state(h)[0]):
+                        targets.append((h,e))
+                if not targets:continue
+                exact=[]
+                for rid,co in c.execute('select id,course from historical_races where race_date=?',(day,)):
+                    if venue(co)!=venue(race['course']):continue
+                    rows=c.execute('select runner_key,horse_name,finish_pos,outcome,trainer,jockey from historical_runs where race_id=?',(rid,)).fetchall()
+                    active=[x for x in rows if S.state({'position':x[2],'status':x[3]})[0]!='NR']
+                    if len({V.n(x[1]) for x in active})==len(active) and {V.n(x[1]):S.state({'position':x[2],'status':x[3]}) for x in active}==sig:exact.append((rid,{V.n(x[1]):x for x in active}))
+                if len(exact)!=1:
+                    held.append({'view':view,'date':day,'course':race['course'],'reason':'NO_UNIQUE_VERIFIED_PERSON_FIELD','horses':[h['horse'] for h,e in targets]});continue
+                rid,by=exact[0]
+                for h,e in targets:
+                    x=by[V.n(h['horse'])]
+                    if (x[4],x[5])!=(e['trainer'],e['jockey']):
+                        c.execute('update historical_runs set trainer=?,jockey=? where race_id=? and runner_key=?',(e['trainer'],e['jockey'],rid,x[0]))
+                        changes.append({'view':view,'date':day,'race_id':rid,'horse':h['horse'],'trainer':e['trainer'],'jockey':e['jockey']})
+            assert c.execute('pragma quick_check').fetchone()[0]=='ok' and not c.execute('pragma foreign_key_check').fetchone()
+            c.commit()
+    dump(REPORT/'person-history-corrections.json',{'changes':changes,'held':held})
     old_apply=Old.apply
     def apply(key,race,runner,ref,person_key):
         row,ref0,done=old_apply(key,race,runner,ref,person_key)
@@ -71,7 +113,7 @@ def main():
         for missing in record.get('missing_or_ambiguous_races',[]):
             race_requests.append({'date':day,'reason':'MISSING_OR_AMBIGUOUS_DECLARED_RACE','key':missing})
     people_ok=one['runners']==expected and one['identity_gaps']==fourteen['identity_gaps']=={'trainer':0,'jockey':0}
-    summary={'target':TARGET,'as_of':PREV,'monday_expected':expected,'monday_counted':one['runners'],'monday_gaps':one['identity_gaps'],'fourteen_day_gaps':fourteen['identity_gaps'],'effective_coverage':eff,'coverage_requests':race_requests,'people_ready':people_ok,'actual_person_evidence_records':len(reviewed)}
+    summary={'target':TARGET,'as_of':PREV,'monday_expected':expected,'monday_counted':one['runners'],'monday_gaps':one['identity_gaps'],'fourteen_day_gaps':fourteen['identity_gaps'],'effective_coverage':eff,'coverage_requests':race_requests,'people_ready':people_ok,'actual_person_evidence_records':len(reviewed),'history_person_changes':len(changes),'history_person_held':held}
     dump(REPORT/'person-summary.json',summary);dump(REPORT/'person-review-requests.json',gaps);dump(REPORT/'person-race-coverage-requests.json',race_requests)
     # The controller combines independently validated HPR and person summaries.
     # Do not mutate the shared FORM_READY state here.
