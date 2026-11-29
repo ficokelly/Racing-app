@@ -57,7 +57,17 @@ def card_snapshot():
     z=read(DATA/'racecards.json',{});rows=z.get('runners',[])
     stamp=D.datetime.fromisoformat(z['collected_at'].replace('Z','+00:00'))
     assert 0<=(now()-stamp).total_seconds()<3600,'STALE_CARD'
-    target=grouped(rows,TARGET);previous=grouped(rows,PREV)
+    target=grouped(rows,TARGET)
+    # A card may disappear after its race; retain the complete Monday declaration census.
+    archive=read(DATA/'racecards-archive.json',{}).get('runners',[])
+    retained=read(DB/'trial-monday-cards.json',[]) if DB.is_dir() else []
+    monday={}
+    for row in [*retained,*archive,*rows]:
+        if row.get('date')==PREV and row.get('race_id') and row.get('horse_id'):monday[(row['race_id'],row['horse_id'])]=row
+    clocks={r['race_id']:r['race_time'] for r in rows if r.get('date')==PREV and r.get('race_id') and r.get('race_time')}
+    monday=[{**r,'race_time':clocks.get(r['race_id'],r['race_time'])} for r in monday.values()]
+    previous=grouped(monday,PREV)
+    if DB.is_dir():dump(DB/'trial-monday-cards.json',monday)
     active=[r for g in target.values() for r in g if active_runner(r)]
     errors=[]
     if not target or not active:errors.append('AWAITING_TUESDAY_CARDS')
@@ -269,6 +279,7 @@ def mirror(source_db,source_ref,db,ref,gaps,active):
 def recover_fields(active,review_by_view,external,ev):
     dates={r['expected'] for g in review_by_view.values() for r in review_gaps(g) if r.get('expected') and r['expected']<TARGET}
     dates|={e['date'] for e in ev.get('fields',[]) if e['date']<TARGET}
+    dates|={d for d in read(DB/'trial-state.json',{}).get('hpr_retry_dates',[]) if BASE>=d}
     out=[];requests=[]
     if not dates:return out,requests
     source=None
@@ -310,14 +321,15 @@ def recover_fields(active,review_by_view,external,ev):
     return out,requests
 def monday_results(previous,external,ev):
     archived=read(DATA/'racing-results'/(PREV+'.json'),{'date':PREV,'results':[]})
-    known=archived.get('results',[]); reviewed=[external_field(e) for e in ev.get('fields',[]) if e['date']==PREV]
+    known=[*archived.get('results',[]),*read(DB/'trial-verified-monday.json',{}).get('results',[])]; reviewed=[external_field(e) for e in ev.get('fields',[]) if e['date']==PREV]
     candidates=[*known,*external.get(PREV,[]),*reviewed]
-    final=[];held=[];outcomes={}
+    final=[];held=[];outcomes={};used=set()
     for k,g in sorted(previous.items()):
         names={V.n(r['horse']):r for r in g}
         opts=[];cancel=[]
         for r in candidates:
-            if cardkey(r)!=k:continue
+            rk=cardkey(r)
+            if rk[:2]!=k[:2] or rk[2] is None or abs(rk[2]-k[2])>12:continue
             if r.get('status')=='abandoned' and (r in known or r.get('external_verification')):cancel.append(r);continue
             if r.get('status')!='final' or not (S.trusted(r) or r in reviewed):continue
             rr=r.get('runners',[]);by={V.n(h['horse']):h for h in rr}
@@ -336,9 +348,12 @@ def monday_results(previous,external,ev):
             # For the existing ingestion helper, a manually reviewed full field has explicit provenance.
             if r in reviewed or r.get('source')=='Stage239 externally reviewed result':
                 r['result_classification_source']='stage71_archive_only_validated'
+            sig=(venue(r['course']),off(r),digest(sorted(states(r['runners']).items())))
+            if sig in used:held.append({'key':k,'reason':'SAME_RESULT_MATCHED_TWICE'});continue
+            used.add(sig)
             final.append(r);by={V.n(h['horse']):h for h in r['runners']}
             for n,p in names.items():outcomes[p['horse_id']]=S.state(by[n])[0] if n in by else 'NR'
-        elif cancel or any(e['date']==PREV and venue(e['course'])==k[1] and e['time']==str(k[2]) for e in ev.get('abandoned',[])):
+        elif cancel or any(e['date']==PREV and venue(e['course'])==k[1] and off({'off':e['time']})==k[2] for e in ev.get('abandoned',[])):
             for p in g:outcomes[p['horse_id']]='ABANDONED'
         else:held.append({'key':k,'reason':'AWAITING_VERIFIED_COMPLETE_FINAL_OR_ABANDONMENT','horses':[r['horse'] for r in g]})
     return final,held,outcomes
@@ -378,6 +393,7 @@ def run():
     last_off=max(D.datetime.fromisoformat(r['race_time'].replace('Z','+00:00')) for g in previous.values() for r in g)
     after_last=now()>last_off
     if after_last:dates.add(PREV)
+    dates|={d for d in old.get('hpr_retry_dates',[]) if d<TARGET}
     ext,ext_errors=fetch_external(dates,cache)
     finals,held,outcomes=monday_results(previous,ext,ev) if after_last else ([],[{'reason':'MONDAY_RACING_IN_PROGRESS','last_off':last_off.isoformat()}],{})
     all_final=after_last and not held
@@ -419,11 +435,13 @@ def run():
         for r in rr:requests.append({'view':v,'horse':r['horse'],'horse_id':r['horse_id'],'date':r['expected'],'reason':r['status'],'unmatched_same_name_events':r['unmatched_same_name_events'],'action':'Verify exact dated Rules field or scope, pedigree and aliases; provide reviewed structured evidence','links':['https://www.racingpost.com/results/'+str(r['expected'])+'/','https://www.sportinglife.com/racing/results/'+str(r['expected'])]})
     state.update(status='FORM_READY' if all_final and all(x['complete'] for x in monday.values()) and not any(gaps.values()) and all(x['status'] in ('RAN_MONDAY','VERIFIED_MONDAY_NONSTARTER') for x in ov) else 'AWAITING_RESULTS' if not all_final else 'TARGETED_RECOVERY_REQUIRED',overlap=ov,monday_final_races=len(finals),monday_pending=held,monday=monday,form_gaps={v:len(g) for v,g in gaps.items()},form_status={v:dict(C.Counter(r['status'] for r in rr)) for v,rr in review.items()},actions=actions,external_errors=ext_errors)
     state['history_changed']=any(initial[v]!=(sha(DB/v/'candidate.sqlite'),sha(DB/v/'candidate-reference.csv')) for v in VIEWS)
+    state['hpr_retry_dates']=old.get('hpr_retry_dates',[])
     dump(REPORT/'review-requests.json',requests);dump(REPORT/'state.json',state);dump(DB/'trial-state.json',state)
     # Score the actual latest verified Tuesday identities; retain raw declarations for audit.
     dump(W/'effective-cards.json',{**z,'runners':[r for r in z['runners'] if r['date']!=TARGET]+effective})
     if all_final:
         dump(W/'verified-monday.json',{'date':PREV,'results':finals})
+        dump(DB/'trial-verified-monday.json',{'date':PREV,'results':finals})
     print('STAGE239_STATE',json.dumps({k:v for k,v in state.items() if k not in ('actions','overlap','monday_pending','monday')},default=str),flush=True)
 if __name__=='__main__':
     p=argparse.ArgumentParser();p.add_argument('--self-test',action='store_true');args=p.parse_args()
