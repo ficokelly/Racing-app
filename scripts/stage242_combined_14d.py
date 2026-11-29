@@ -44,7 +44,9 @@ def fallback(base,requested,reason=None):
     return r
 def validate_rank(base,ranked,model,rt,bundle,sim,source):
     from scripts.stage225_probability_layer import estimate
+    from scripts.stage243_commentary import driver,direct_drivers
     rr=sorted(ranked,key=lambda h:int(float(h['rank'])))
+    direct_drivers(rr,model,rt)
     ref={horse(h['horse']):h for h in base['runners']}
     assert len(ref)==len(base['runners'])==len(rr)>=2
     assert {horse(h['horse']) for h in rr}==set(ref)
@@ -63,6 +65,10 @@ def validate_rank(base,ranked,model,rt,bundle,sim,source):
     for i,h in enumerate(est):
         original=ref[horse(h['horse'])]
         new=dict(original,rank=i+1,source_model=model,research_score=scores[i])
+        # Never inherit a different model's explanation for a changed route.
+        for k in ('model_drivers','commentary','commentary_method','form_evidence'):new.pop(k,None)
+        evidence=driver(h)
+        if evidence:new['model_drivers']=evidence
         new.update({k:h[k] for k in ('estimated_win_probability','estimated_win_pct','probability_basis','calibration_races')})
         runners.append(new)
     assert abs(sum(h['estimated_win_probability'] for h in runners)-1)<1e-8
@@ -229,6 +235,9 @@ def finish(base,rows,issues,conf,day):
         if r['alternate_status']=='FALLBACK':r['nap_nb']=None
     rows.sort(key=lambda r:r['race_time']);pending=[r['race_id'] for r in rows if r['alternate_status']=='FALLBACK']
     out={'version':1,'model':'Combined 14D','day':day,'generated_at':now().isoformat(),'status':'PARTIAL_FALLBACK' if pending else 'VERIFIED_RANKINGS','races':rows,'issues':issues,'pending_race_ids':pending,'route_map_version':conf['source_run'],'retrospective':conf['retrospective'],'routing_policy':conf['selection_policy'],'model_parity_verified':False}
+    from scripts.stage243_commentary import enrich
+    cards=read(WORK/'effective-cards.json') or read(DATA/'racecards.json')
+    enrich(out,cards,WORK/'restored/shared/candidate.sqlite',WORK/'restored/g5-stage167/candidate.sqlite')
     dump(REPORT/'combined-14d-selections.json',out)
     print('STAGE242_COVERAGE',json.dumps({'date':day,'races':len(rows),'applied':sum(r['alternate_status']=='APPLIED' for r in rows),'unchanged':sum(r['alternate_status']=='UNCHANGED' for r in rows),'fallback':len(pending),'issues':issues}),flush=True)
 def fail_closed():
