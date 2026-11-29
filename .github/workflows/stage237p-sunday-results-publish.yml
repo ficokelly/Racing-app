@@ -1,0 +1,165 @@
+name: Stage237P - Sunday final results scoped publication
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage237p-sunday-results-publish.yml']
+permissions:
+  contents: write
+concurrency:
+  group: rhp-stage162-results-and-racecards
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      TARGET_DAY: '2026-11-29'
+      PYTHONPATH: .
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Fetch complete date-scoped final result evidence
+        env:
+          PUNTERSEDGE_API_KEY: ${{ secrets.PUNTERSEDGE_API_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/stage237p"
+          python - <<'PY'
+          import datetime as D, importlib.util, json, os, pathlib as P
+          from scripts.stage213_collection import fetch_pages,sydney_dates
+          s=importlib.util.spec_from_file_location('collector','collect-puntersedge-results.py')
+          c=importlib.util.module_from_spec(s);s.loader.exec_module(c)
+          day=os.environ['TARGET_DAY'];d=D.date.fromisoformat(day);root=P.Path(os.environ['RUNNER_TEMP'])/'stage237p'
+          results={};queries=[]
+          for q in sydney_dates(d):
+              raw,remaining,pages=fetch_pages(os.environ['PUNTERSEDGE_API_KEY'],date=str(q));queries.append({'date':str(q),'pages':pages,'rows':len(raw)})
+              for race in raw:
+                  v=c.normalize(race)
+                  if not v or v['date']!=day:continue
+                  if not (race.get('field_status')=='complete' or (race.get('availability') or {}).get('full_field')=='available'):continue
+                  v['source']='verified PuntersEdge final results'
+                  v['external_race_id']=race.get('race_id')
+                  by={c.name_key(x.get('name')):x for x in race.get('runners',[]) if x.get('name')}
+                  for h in v['runners']:
+                      rawh=by.get(c.name_key(h['horse']),{})
+                      for k in ('trainer','jockey','horse_id','sire','dam'):
+                          if isinstance(rawh.get(k),str) and rawh[k].strip():h[k]=rawh[k]
+                  slot='|'.join(c.race_key(v));prev=results.get(slot)
+                  if prev and prev!=v:raise RuntimeError('Conflicting date query results: '+slot)
+                  results[slot]=v
+          (root/'fetched.json').write_text(json.dumps(list(results.values())))
+          (root/'queries.json').write_text(json.dumps(queries,indent=2))
+          print('STAGE237P_FETCHED',len(results))
+          PY
+      - name: Prepare date-only publisher
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/stage237p/publish.py" <<'PY'
+          import collections as C, datetime as D, importlib.util, json, os, pathlib as P, re
+          from scripts.rhp_runner_eligibility import eligibility
+          root=P.Path(os.environ['RUNNER_TEMP'])/'stage237p';day=os.environ['TARGET_DAY']
+          s=importlib.util.spec_from_file_location('collector','collect-puntersedge-results.py');c=importlib.util.module_from_spec(s);s.loader.exec_module(c)
+          def read(p,default):return json.loads(p.read_text()) if p.exists() else default
+          def write(p,x):
+              p.parent.mkdir(parents=True,exist_ok=True)
+              tmp=p.with_suffix('.tmp');tmp.write_text(json.dumps(x,ensure_ascii=False,indent=2)+'\n');tmp.replace(p)
+          def status(h):
+              st=re.sub('[^a-z]','',str(h.get('status') or '').lower());p=h.get('position')
+              if st in ('nr','nonrunner','withdrawn','scratched','dns','reserve','didnotstart'):return ('NR',None)
+              if str(p).isdigit() and int(p)>0:return ('FINISHED',int(p))
+              terminal={'pu':'PU','pulledup':'PU','f':'F','fell':'F','ur':'UR','unseatedrider':'UR','bd':'BD','broughtdown':'BD','ro':'RO','ranout':'RO','r':'REF','refused':'REF','ref':'REF','su':'SU','slippedup':'SU','dq':'DQ','disqualified':'DQ'}
+              return (terminal.get(st,'UNKNOWN'),None)
+          def names(r):
+              h=r.get('runners') or [];by={c.name_key(x['horse']):x for x in h if x.get('horse')}
+              return by if len(by)==len(h) else {}
+          def slot(r):return c.race_key(r)
+          cards=read(P.Path('data/racecards.json'),{})['runners'];expected=C.defaultdict(dict);abandoned=set()
+          for h in cards:
+              if h.get('date')!=day:continue
+              t=c.dtparse(h.get('race_time'));assert t
+              k=slot({'course':h['course'],'date':day,'off_dt':t.isoformat()})
+              if str(h.get('race_status','')).lower() in ('abandoned','cancelled','canceled','void'):abandoned.add(k);continue
+              expected[k][c.name_key(h['horse'])]=eligibility({**h,'race_status':'declared'})
+          assert len(expected)==22 and len(abandoned)==6 and not (expected.keys() & abandoned)
+          p=P.Path('data/race-results.json');rolling=read(p,{'races':[]});old_roll=rolling['races']
+          archive_path=P.Path('data/racing-results')/(day+'.json')
+          archive=read(archive_path,{'date':day,'results':[]});old_archive=archive['results']
+          assert len({slot(r) for r in old_archive})==len(old_archive)
+          old={slot(r):r for r in old_archive};idx={slot(r):r for r in old_roll}
+          fetched={slot(r):r for r in read(root/'fetched.json',[])}
+          report=[];chosen={}
+          for k,decl in sorted(expected.items()):
+              r=fetched.get(k)
+              if not r:
+                  report.append({'race':k,'status':'HELD_NO_COMPLETE_PROVIDER_FIELD'});continue
+              n=names(r);states={h:status(v) for h,v in n.items()}
+              missing={h for h,z in decl.items() if z=='ACTIVE' and h not in n}
+              extra=set(n)-set(decl)
+              conflict={h for h,z in states.items() if z[0]!='NR' and decl.get(h) in ('NON_RUNNER','RESERVE')}
+              pos=sorted(x[1] for x in states.values() if x[1] is not None)
+              if not n or missing or extra or conflict or any(z[0]=='UNKNOWN' for z in states.values()) or not pos or not all(p==1+sum(q<p for q in pos) for p in set(pos)):
+                  report.append({'race':k,'status':'HELD_FIELD_OR_OUTCOME_MISMATCH','missing':sorted(missing),'extra':sorted(extra),'conflict':sorted(conflict),'unknown':sorted(h for h,z in states.items() if z[0]=='UNKNOWN')});continue
+              held=False
+              for prev in (idx.get(k),old.get(k)):
+                  if not prev:continue
+                  prior=names(prev)
+                  if not prior or any(h not in n or status(z)!=states[h] for h,z in prior.items() if status(z)[0] not in ('NR','UNKNOWN')):
+                      report.append({'race':k,'status':'HELD_EXISTING_FINAL_CONFLICT'});held=True;break
+                  n2={h:dict(z) for h,z in prior.items()}
+                  for h,z in n.items():
+                      if h not in n2:n2[h]=z
+                      elif status(n2[h])[0]=='UNKNOWN':n2[h]={**n2[h],**z}
+                      else:
+                          for f,val in z.items():
+                              if n2[h].get(f) in (None,'') and val not in (None,''):n2[h][f]=val
+                  r={**r,**prev,'runners':list(n2.values())}
+              if held:continue
+              chosen[k]=r;report.append({'race':k,'status':'VERIFIED_FINAL','starters':sum(z[0]!='NR' for z in states.values())})
+          for k,r in chosen.items():idx[k]=r;old[k]=r
+          now=D.datetime.now(D.timezone.utc).isoformat()
+          if chosen:
+              merged=sorted(idx.values(),key=lambda x:(x.get('off_dt',''),x.get('course','')),reverse=True)
+              if merged!=old_roll:write(p,{**rolling,'races':merged,'updated_at':now})
+              aa=sorted(old.values(),key=slot)
+              if aa!=old_archive:write(archive_path,{**archive,'date':day,'results':aa,'collected_at':now,'source':'Date-scoped verified PuntersEdge final results'})
+          verified=len(chosen)
+          summary={'date':day,'expected_races':len(expected),'abandoned':len(abandoned),'verified_complete_fields':verified,'ready_for_history':verified==len(expected),'races':report,'queries':read(root/'queries.json',[]),'scoring_triggered':False}
+          write(root/'report.json',summary);print('STAGE237P_RESULTS',json.dumps(summary),flush=True)
+          PY
+      - name: Publish date-scoped merge on latest main with bounded retries
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          for attempt in 1 2 3 4 5; do
+            git fetch origin main
+            git reset --hard origin/main
+            python "$RUNNER_TEMP/stage237p/publish.py"
+            git add -- "data/racing-results/$TARGET_DAY.json" data/race-results.json
+            if git diff --cached --quiet; then exit 0; fi
+            git commit -m "Stage237P: merge verified $TARGET_DAY final results without stale overwrite"
+            if git push origin HEAD:main; then exit 0; fi
+            sleep "$((attempt*2))"
+          done
+          echo '::error::Scoped publication failed after five attempts'
+          exit 1
+      - name: Require complete verified Sunday coverage before downstream updates
+        run: |
+          python - <<'PY'
+          import json,os,pathlib as P
+          r=json.loads((P.Path(os.environ['RUNNER_TEMP'])/'stage237p/report.json').read_text())
+          assert r['ready_for_history'], 'Incomplete or conflicting final fields; do not advance to HPR or scoring'
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage237p-results-verification-${{ github.run_id }}
+          path: ${{ runner.temp }}/stage237p/report.json
+          if-no-files-found: warn
+          retention-days: 30
