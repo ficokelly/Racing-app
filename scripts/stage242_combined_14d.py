@@ -245,5 +245,98 @@ def selftest():
     m=re.search(r"(?m)^([ ]*)cat > stage196-work/engine.py <<'PY'\n([\s\S]*?)^\1PY[ ]*$",engine)
     assert m;patch_specialist(textwrap.dedent(m.group(2)))
     print('STAGE242_ROUTE_SELFTEST_PASS')
+
+def monday_cards(doc,day):
+    """Fingerprint exactly the active, relevant declarations, not live odds."""
+    fields=C.defaultdict(list)
+    keys=('race_id','race_time','course','race_name','type','surface','distance_f','going','race_class','horse_id','horse','sire','dam','trainer','trainer_id','jockey','jockey_id','age','sex','lbs','draw','ofr','form','last_run','headgear')
+    for r in doc['runners']:
+        if r.get('date')==day and active(r):fields[r['race_id']].append({k:r.get(k) for k in keys})
+    return {k:sorted(v,key=lambda h:str(h['horse_id'])) for k,v in fields.items()}
+def monday():
+    """Monday deployment: reuse the already-scored Stage241 specialist fields and
+    validated original app ranks; independently score only the A/D/D(c) target fields."""
+    day='2026-11-30';conf=read(CONF);bundle=read(DATA/'stage225-calibration-parameters.json')
+    assert bundle['parity']['status']=='PASS' and bundle['history_through']<day
+    report=REPORT/'challenger';report.mkdir(parents=True,exist_ok=True)
+    live=read(DATA/'strategy-roi-combined.json')
+    base={'day':day,'races':[r for r in live['races'] if r.get('date')==day]}
+    assert base['races'] and all(stamp(r['race_time'])>now() for r in base['races'])
+    assert len({r['race_id'] for r in base['races']})==len(base['races'])
+    verified=read(WORK/'baseline'/'corrected-combined-preview.json')
+    orig={key(r):r for r in verified['races']}
+    doc=read(DATA/'racecards.json');fp=monday_cards(doc,day)
+    assert set(fp)=={r['race_id'] for r in base['races']}
+    for r in base['races']:
+        q=orig[key(r)]
+        assert r['source_model']==q['source_model'] and r['race_type']==q['race_type']
+        assert [(h['horse_id'],h['rank']) for h in r['runners']]==[(h['horse_id'],h['rank']) for h in q['runners']]
+        assert {h['horse_id'] for h in r['runners']}=={h['horse_id'] for h in fp[r['race_id']]}
+        assert stamp(r.get('published_at') or r['selection']['published_at'])<stamp(r['race_time'])
+    dump(REPORT/'monday-card-fingerprints.json',fp)
+    dump(REPORT/'monday-original.json',base)
+    overrides=conf['overrides'];todo=C.defaultdict(list);rows=[];issues=[];ranked={}
+    for b in base['races']:
+        sim=overrides.get(b['race_type'])
+        if sim:todo[sim['family']].append(b)
+        else:rows.append(fallback(b,None))
+    sp=WORK/'specialists'
+    if (sp/'interim-combined.csv').is_file() and (sp/'all-runners.csv').is_file():
+        by=C.defaultdict(list)
+        for h in csv.DictReader((sp/'all-runners.csv').open()):by[key(h),h['model']].append(h)
+        for r in csv.DictReader((sp/'interim-combined.csv').open()):
+            if r['status']=='PAPER_SELECTION' and stamp(r['verified_at'])<stamp(orig[key(r)]['race_time']):ranked[key(r),r['model']]=by[key(r),r['model']]
+    else:issues.append({'family':'specialists','error':'Stage241 has no usable complete-field artifact'})
+    saved=(DATA/'racecards.json').read_bytes()
+    try:
+        for family in ('D','Dc','A'):
+            if not todo.get(family):continue
+            try:
+                for k,v in run_direct(family,todo[family],doc,day,WORK/'restored/shared/candidate.sqlite',report/family).items():
+                    ranked[k,overrides[todo[family][0]['race_type']]['model']]=v
+            except Exception as e:issues.append({'family':family,'error':str(e)})
+    finally:(DATA/'racecards.json').write_bytes(saved)
+    for family,rs in todo.items():
+        for r in rs:
+            sim=overrides[r['race_type']];rr=ranked.get((key(r),sim['model']))
+            try:
+                if not rr:raise ValueError('No verified fresh complete-field ranking')
+                rows.append(validate_rank(r,rr,sim['model'],r['race_type'],bundle,sim,'monday:'+family))
+            except Exception as e:
+                issues.append({'race_id':r['race_id'],'course':r['course'],'time':r['time'],'model':sim['model'],'error':str(e)})
+                rows.append(fallback(r,sim,str(e)))
+    finish(base,rows,issues,conf,day)
+def monday_publish():
+    day='2026-11-30';z=read(REPORT/'combined-14d-selections.json');base=read(REPORT/'monday-original.json')
+    assert z['day']==day and z['races'] and len(z['races'])==len(base['races'])
+    assert all(stamp(r['race_time'])>now() for r in z['races'])
+    assert monday_cards(read(DATA/'racecards.json'),day)==read(REPORT/'monday-card-fingerprints.json'),'Declarations changed during Monday scoring; refuse stale publication'
+    def git(*args,cwd=ROOT):return S.check_output(['git',*args],cwd=cwd,text=True).strip()
+    for attempt in range(3):
+        git('fetch','origin','main');head=git('rev-parse','origin/main')
+        dest=P.Path(os.environ['RUNNER_TEMP'])/('stage242-monday-publish-'+str(attempt))
+        S.run(['git','worktree','add','--detach',str(dest),head],check=True)
+        try:
+            original=read(dest/'data/strategy-roi-combined.json')
+            current={r['race_id']:r for r in original['races'] if r.get('date')==day}
+            assert set(current)=={r['race_id'] for r in base['races']}
+            for r in base['races']:
+                q=current[r['race_id']]
+                assert q['source_model']==r['source_model'] and [(h['horse_id'],h['rank']) for h in q['runners']]==[(h['horse_id'],h['rank']) for h in r['runners']]
+            p=dest/'data/strategy-combined-14d.json';old=read(p,{'races':[]})
+            assert not any(stamp(r['race_time'])<=now() for r in z['races'])
+            out={**z,'races':sorted([r for r in old['races'] if r.get('date')!=day]+z['races'],key=lambda r:(r['date'],r['race_time'])),'publication_run_id':os.environ['GITHUB_RUN_ID'],'specialist_source_run':46312686858}
+            dump(p,out)
+            git('config','user.name','github-actions[bot]',cwd=dest);git('config','user.email','41898282+github-actions[bot]@users.noreply.github.com',cwd=dest)
+            git('add','--','data/strategy-combined-14d.json',cwd=dest)
+            if S.run(['git','diff','--cached','--quiet'],cwd=dest).returncode:
+                git('commit','-m','Stage242: independent Monday Combined 14D forecasts',cwd=dest)
+                if S.run(['git','push','origin','HEAD:main'],cwd=dest).returncode!=0:continue
+            git('fetch','origin','main',cwd=dest);check=json.loads(git('show','origin/main:data/strategy-combined-14d.json',cwd=dest))
+            assert [r for r in check['races'] if r['date']==day]==z['races']
+            print('STAGE242_MONDAY_PUBLISHED',json.dumps({'race_count':len(z['races']),'pending':z['pending_race_ids'],'commit':git('rev-parse','origin/main',cwd=dest)}),flush=True);return
+        finally:S.run(['git','worktree','remove','--force',str(dest)],check=False)
+    raise RuntimeError('Monday challenger publication retries exhausted')
+
 if __name__=='__main__':
-    {'assemble':assemble,'fallback':fail_closed,'self-test':selftest}[sys.argv[1]]()
+    {'assemble':assemble,'fallback':fail_closed,'self-test':selftest,'monday':monday,'monday-publish':monday_publish}[sys.argv[1]]()
