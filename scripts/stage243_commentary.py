@@ -49,14 +49,14 @@ def direct_drivers(rows,model,rt):
 def read_form(db,cards,day):
  from scripts.stage203_identity_recovery import scan,state
  hits,_=scan(db,cards,day)
- output={}
+ output={}; race_lines={}; peer_cache={}
  with sqlite3.connect(P.Path(db).resolve().as_uri()+'?mode=ro',uri=True) as c:
   for card in cards:
    hid=card['horse_id'];events=hits[hid];rows=[]
    for e in events:
     row=c.execute('select r.race_date,r.course,r.race_type,r.surface,r.distance_f,r.going,r.race_class,u.finish_pos,u.outcome,u.official_rating,u.weight_lbs,u.rpr from historical_runs u join historical_races r on r.id=u.race_id where u.race_id=? and u.runner_key=?',(e['race_id'],e['runner_key'])).fetchone()
     if not row or row[0]>=day or state({'position':row[7],'status':row[8]})[0] in ('NR','UNKNOWN'):continue
-    rows.append(dict(zip(('date','course','type','surface','distance_f','going','class','position','outcome','official_rating','weight','rpr'),row)))
+    rows.append(dict(zip(('date','course','type','surface','distance_f','going','class','position','outcome','official_rating','weight','rpr'),row),race_id=e['race_id']))
    rows.sort(key=lambda x:x['date'],reverse=True)
    # Duplicate same-date identity is ambiguous, not a basis for a precise claim.
    days=C.Counter(r['date'] for r in rows);rows=[r for r in rows if days[r['date']]==1]
@@ -70,9 +70,58 @@ def read_form(db,cards,day):
             'going':[r for r in same_type if g and norm(r['going'])==g],
             'race_type':same_type}
    stats={k:{'runs':len(rr),'wins':wins(rr),'top3':placed(rr)} for k,rr in filters.items() if rr}
-   last=recent[0];rating=number(card.get('ofr') or card.get('official_rating'))
+   race_lines[hid]=recent
+   last={k:v for k,v in recent[0].items() if k!='race_id'};rating=number(card.get('ofr') or card.get('official_rating'))
    # Only derived facts used in commentary, not the underlying licensed text.
    output[hid]={'source':'verified pre-target history','as_of':day,'last':last,'recent_count':len(recent),'recent_wins':wins(recent),'recent_top3':placed(recent),'recent_noncompletions':sum(not str(r['position']).isdigit() for r in recent),'records':stats,'days_since_last':(D.date.fromisoformat(day)-D.date.fromisoformat(last['date'])).days,'current_rating':rating}
+  # Only tie today's runners together through verified historical fields.
+  # Restrict to recent completed starts; never infer a tie from similar names.
+  def finish(x):
+   v=number(x)
+   return int(v) if v is not None and v>=1 and v.is_integer() else None
+  def opponents(rid):
+   if rid not in peer_cache:
+    peers={}
+    for sid,name,sire,dam,pos in c.execute('select horse_source_id,horse_name,sire,dam,finish_pos from historical_runs where race_id=?',(rid,)):
+     if sid and name and finish(pos):
+      ident=(str(sid),horse(name))
+      if ident in peers:peers[ident]=None
+      else:peers[ident]=(name,sire,dam,finish(pos))
+    peer_cache[rid]=peers
+   return peer_cache[rid]
+  def compatible(a,b):
+   return all(not x or not y or horse(x)==horse(y) for x,y in zip(a[1:3],b[1:3]))
+  groups=C.defaultdict(list)
+  for card in cards:
+   if card.get('race_id') and card['horse_id'] in race_lines:groups[card['race_id']].append(card)
+  for group in groups.values():
+   for a in group:
+    aid=a['horse_id'];direct=[];indirect=[]
+    for b in group:
+     bid=b['horse_id']
+     if aid==bid:continue
+     head=[];shared_lines=[]
+     for x in race_lines[aid]:
+      px=finish(x['position'])
+      if not px:continue
+      for y in race_lines[bid]:
+       py=finish(y['position'])
+       if not py:continue
+       if x['race_id']==y['race_id']:
+        head.append({'kind':'head_to_head','rival':b['horse'],'date':x['date'],'course':x['course'],'position':px,'rival_position':py})
+       else:
+        xo=opponents(x['race_id']);yo=opponents(y['race_id'])
+        for ident in xo.keys() & yo.keys():
+         u,v=xo[ident],yo[ident]
+         if not u or not v or not compatible(u,v) or ident[0] in (str(aid),str(bid)):continue
+         if px==u[3] or py==v[3]:continue
+         shared_lines.append({'kind':'shared_opponent','rival':b['horse'],'opponent':u[0],'date':x['date'],'course':x['course'],'position':px,'opponent_position':u[3],'rival_date':y['date'],'rival_course':y['course'],'rival_position':py,'rival_opponent_position':v[3]})
+     if head:direct.append(max(head,key=lambda z:z['date']))
+     elif shared_lines:
+      indirect.append(max(shared_lines,key=lambda z:min(z['date'],z['rival_date'])))
+    # Bound publication size; favor actual meetings and most recent links.
+    links=sorted(direct,key=lambda z:z['date'],reverse=True)+sorted(indirect,key=lambda z:min(z['date'],z['rival_date']),reverse=True)
+    if links:output[aid]['form_lines']=links[:2]
  return output
 def enrich(feed,cards,shared=None,g5=None):
  # Evidence-only pass: assert original numerical ranks and probabilities survive.
