@@ -1,0 +1,144 @@
+name: Stage239A - Publish verified Monday combined selections
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage239a-publish-monday-combined.yml']
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: stage153-roi-combined-publication
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONPATH: .:scripts
+      TARGET: '2026-11-30'
+      SOURCE_RUN: '46293903516'
+      RACING_API_USERNAME: ${{ secrets.RACING_API_USERNAME }}
+      RACING_API_PASSWORD: ${{ secrets.RACING_API_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify completed exact scoring run and artifact digest
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .path==".github/workflows/stage238g-monday-combined.yml" and .head_sha=="4ee032ab27383de49dcb4cd5742afd3d8c74cc11"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/15323504810" | jq -e '.expired==false and .workflow_run.id==46293903516 and .digest=="sha256:d561ec4ad72881e12538e684e5a528de7e15e26ac10a02f68142665dc381fe5d"' >/dev/null
+          mkdir -p "$RUNNER_TEMP/candidate" stage239a-report
+          gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name stage238g-monday-combined-46293903516 --dir "$RUNNER_TEMP/candidate"
+      - name: Refresh declarations and publish verified selections without rescoring
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/publish.py" <<'PY'
+          import collections as C,csv,datetime as D,json,math,os,pathlib as P,unicodedata,re
+          from scripts.rhp_runner_eligibility import active_runner
+          from zoneinfo import ZoneInfo
+          root=P.Path(os.environ['RUNNER_TEMP'])/'candidate';out=P.Path('stage239a-report');out.mkdir(exist_ok=True)
+          def read(p):return json.loads(P.Path(p).read_text())
+          def dump(p,z):P.Path(p).write_text(json.dumps(z,indent=2,ensure_ascii=False)+'\n')
+          def stamp(v):return D.datetime.fromisoformat(v.replace('Z','+00:00')).astimezone(D.timezone.utc)
+          def norm(s):return re.sub('[^a-z0-9]','',unicodedata.normalize('NFKD',str(s or '')).encode('ascii','ignore').decode().lower())
+          day=os.environ['TARGET'];now=D.datetime.now(D.timezone.utc);today=now.astimezone(ZoneInfo('Europe/Dublin')).date()
+          assert D.date.fromisoformat(day) in (today,today+D.timedelta(days=1))
+          c=read(root/'corrected-combined-preview.json');a=read(root/'audit.json');v=read(root/'feed-validation.json');g=read(root/'final-input-validation.json');routes=read(root/'routes.json')
+          assert c['day']==a['day']==v['target']==g['target']==day and not c['issues'] and not v['issues'] and not a['issues']
+          assert a['coverage']=={'PAPER_SELECTION':32} and v['race_count']==32 and v['runner_count']==330
+          assert all(x['targeted_hpr_gaps']==0 and x['quarantined_monday']==0 and x['missing_trainer_declarations']==0 and x['missing_jockey_declarations']==0 for x in g['views'].values())
+          assert g['hpr_ledger']=='862d16decdc3e8d5791419c09bd38cdfff6cadb926637cb60fb9d56d44983605'
+          raw=list(csv.DictReader((root/'all-runners.csv').open()))
+          source={(r['course'],r['time'],int(float(r['rank']))):r for r in raw}
+          assert len(source)==330
+          snap=read('data/racecards.json')
+          assert D.timedelta(0)<=now-stamp(snap['collected_at'])<D.timedelta(minutes=15)
+          declared=C.defaultdict(list)
+          for r in snap['runners']:
+              if r['date']==day and active_runner(r):declared[r['race_id']].append(r)
+          rows=c['races'];assert len(rows)==len({r['race_id'] for r in rows})==32
+          changes=[];published=[];unavailable_scores=0;by_model=C.defaultdict(list)
+          for r in rows:
+              rid=r['race_id'];latest=declared.get(rid,[]);rr=r['runners'];before={h['horse_id'] for h in rr};after={h['horse_id'] for h in latest}
+              assert r['date']==day and r['field_size']==len(rr)==len(before) and len(rr)>=2
+              assert [h['rank'] for h in rr]==list(range(1,len(rr)+1)) and r['selection']['horse']==rr[0]['horse']
+              assert r['source_model']==routes[r['race_type']]['model'] and stamp(r['verified_at'])<stamp(r['race_time'])
+              assert all(math.isfinite(h['estimated_win_probability']) and 0<=h['estimated_win_probability']<=1 for h in rr) and abs(sum(h['estimated_win_probability'] for h in rr)-1)<1e-8
+              if before!=after or len(latest)!=len(rr) or any(stamp(h['race_time'])!=stamp(r['race_time']) for h in latest) or now+D.timedelta(minutes=2)>=stamp(r['race_time']):
+                  changes.append({'race_id':rid,'course':r['course'],'time':r['time'],'removed':sorted(before-after),'added':sorted(after-before),'reason':'FIELD_OR_TIME_CHANGED'})
+                  continue
+              card={h['horse_id']:h for h in latest};scores=[]
+              for h in rr:
+                  sc=source[(r['course'],r['time'],h['rank'])]
+                  assert norm(sc['horse'])==norm(h['horse']) and sc['model']==r['source_model'] and norm(card[h['horse_id']]['horse'])==norm(h['horse'])
+                  raw_score=sc.get('raw_source_probability')
+                  score=float(raw_score) if raw_score not in (None,'') else None
+                  if score is not None:assert math.isfinite(score)
+                  scores.append(score)
+                  x=card[h['horse_id']]
+                  h.update(source_model=r['source_model'],research_score=score,trainer=x.get('trainer'),jockey=x.get('jockey'),official_rating=x.get('ofr'),age=x.get('age'),weight=x.get('lbs'),draw=x.get('draw'))
+              gap=(scores[0]-scores[1])/max(abs(scores[0]),abs(scores[1]),.01) if scores[0] is not None and scores[1] is not None else None
+              if gap is None:unavailable_scores+=1
+              sim=r['historical_simulation'];assert sim['rank']==1
+              r.update(model='Stage196F Combined',publication_run_id=int(os.environ['SOURCE_RUN']),published_at=now.isoformat(),evidence_asof=r['verified_at'],historical_roi_pct=sim['roi_pct'],historical_strike_rate_pct=sim['strike_rate_pct'],historical_races=sim['priced_races'],research_status='provisional_small_sample' if sim['priced_races']<10 else 'validated_historical_route',confidence_evidence={'relative_gap':round(gap,4) if gap is not None else None,'field_size':len(rr)},nap_nb=None,nap_nb_status='RAW_SCORE_UNAVAILABLE' if gap is None else 'ASSESSED')
+              r['selection'].update(kind='RECORDED_PRE_OFF',published_at=now.isoformat(),pre_off_valid=True)
+              if gap is not None and gap>=.13 and len(rr)>=5 and sim['priced_races']>=10:by_model[r['source_model']].append((gap,r))
+              published.append(r)
+          extra=sorted(set(declared)-{r['race_id'] for r in rows})
+          for group in by_model.values():
+              group.sort(key=lambda x:(-x[0],x[1]['race_time'],x[1]['course']))
+              group[0][1]['nap_nb']='NAP'
+              if len(group)>1 and group[1][0]>=.10:group[1][1]['nap_nb']='NB'
+          dump(out/'field-review.json',{'target':day,'changed':changes,'new_race_ids':extra,'matching_races':len(published),'matching_runners':sum(r['field_size'] for r in published),'score_gap_unavailable':unavailable_scores})
+          assert published,'No exact unchanged field for publication'
+          p=P.Path('data/strategy-roi-combined.json');feed=read(p);prior=feed.get('stage196f_publications',{}).get(day)
+          if prior and int(prior.get('run_id',0))>int(os.environ['SOURCE_RUN']):raise RuntimeError('Newer verified Stage196F publication already exists')
+          old=[r for r in feed['races'] if r.get('date')!=day]
+          feed['races']=sorted(old+published,key=lambda r:(r.get('date',''),r.get('race_time','')))
+          publication={'run_id':int(os.environ['SOURCE_RUN']),'published_at':now.isoformat(),'races':len(published),'runners':sum(r['field_size'] for r in published),'source':'Stage238G verified combined artifact','changed_fields_held':len(changes),'new_fields_held':len(extra),'score_gap_unavailable':unavailable_scores,'model_parity_verified':False}
+          feed.setdefault('stage196f_publications',{})[day]=publication
+          feed.update(day=day,generated_at=now.isoformat())
+          dump(p,feed);dump(out/'publication.json',publication)
+          print('STAGE239A_READY',json.dumps(publication),flush=True)
+          PY
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          for attempt in 1 2 3; do
+            git fetch origin main
+            git reset --hard origin/main
+            python collect-racecards.py
+            python "$RUNNER_TEMP/publish.py"
+            python scripts/stage153_roi_combined.py settle --output data/strategy-roi-combined.json --results data/race-results.json --settled data/strategy-roi-combined-results.json
+            git add data/strategy-roi-combined.json data/strategy-roi-combined-results.json
+            if ! git diff --cached --quiet; then
+              git commit -m 'Stage239A: persist verified 30 November combined selections in live app'
+              if ! git push origin HEAD:main; then sleep 5; continue; fi
+            fi
+            git fetch origin main
+            git show origin/main:data/strategy-roi-combined.json > "$RUNNER_TEMP/published-feed.json"
+            python - <<'PY'
+          import json,os,pathlib as P
+          x=json.loads((P.Path(os.environ['RUNNER_TEMP'])/'published-feed.json').read_text())
+          p=json.loads(P.Path('stage239a-report/publication.json').read_text())
+          assert x['stage196f_publications']['2026-11-30']==p
+          rows=[r for r in x['races'] if r.get('date')=='2026-11-30']
+          assert len(rows)==p['races'] and sum(len(r['runners']) for r in rows)==p['runners']
+          print('STAGE239A_PUBLISHED',json.dumps({**p,'naps':sum(r.get('nap_nb')=='NAP' for r in rows),'next_bests':sum(r.get('nap_nb')=='NB' for r in rows)}),flush=True)
+          PY
+            exit 0
+          done
+          exit 1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage239a-app-publication-${{ github.run_id }}
+          path: stage239a-report/
+          if-no-files-found: warn
+          retention-days: 30
