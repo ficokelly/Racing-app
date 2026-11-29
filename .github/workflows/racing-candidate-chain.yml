@@ -1,0 +1,46 @@
+name: Racing candidate dependency chain
+on:
+  workflow_run:
+    workflows: ["Stage235R - HPR input validation without form recovery", "Racing candidate dependency chain"]
+    types: [completed]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: write
+concurrency:
+  group: racing-candidate-chain
+  cancel-in-progress: false
+jobs:
+  advance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Advance only an explicitly validated dependency
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          python - <<'PY'
+          import json,subprocess,pathlib,os
+          def api(path,*args):
+              return json.loads(subprocess.check_output(['gh','api',path,*args],text=True) or '{}')
+          p=pathlib.Path('data/racing-chain-plan.json')
+          if not p.exists():
+              print('BLOCKED: no validated chain plan; hourly supervisor must construct next candidate stage');raise SystemExit(0)
+          plan=json.loads(p.read_text())
+          assert plan['schema']=='racing-chain-v1'
+          for stage in plan['stages']:
+              assert stage['candidate_only'] is True and stage['workflow'].endswith('.yml')
+              dep=api(f"repos/{os.environ['REPO']}/actions/runs/{stage['dependency_run']}")
+              if dep['status']!='completed' or dep['conclusion']!='success':
+                  print('BLOCKED dependency',stage['dependency_run']);break
+              if not stage.get('evidence_gate_verified'):
+                  print('BLOCKED evidence gate');break
+              runs=api(f"repos/{os.environ['REPO']}/actions/workflows/{stage['workflow']}/runs?per_page=100")['workflow_runs']
+              if any(x['head_sha']==stage['head_sha'] and x['event']=='workflow_dispatch' for x in runs):
+                  print('Already dispatched',stage['workflow']);continue
+              branch=api(f"repos/{os.environ['REPO']}/branches/main")
+              assert branch['commit']['sha']==stage['head_sha']
+              subprocess.check_call(['gh','api','-X','POST',f"repos/{os.environ['REPO']}/actions/workflows/{stage['workflow']}/dispatches",'-f','ref=main'])
+              print('DISPATCHED',stage['workflow']);break
+          PY
