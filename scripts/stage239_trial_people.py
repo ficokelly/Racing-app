@@ -5,7 +5,7 @@ from scripts.stage239_trial_recovery import DATA,W,DB,REPORT,VIEWS,PREV,TARGET,r
 from scripts import stage32_form_rebuild as F,stage210_verified_persons as Old
 def main():
     status=read(REPORT/'state.json',{})
-    assert status['status']=='HPR_READY' and all(v['complete'] for v in status['monday'].values())
+    assert status['status']=='FORM_READY' and all(v['complete'] for v in status['monday'].values())
     ev=evidence();doc=read(W/'verified-monday.json');archive_path=DATA/'racing-results'/(PREV+'.json')
     prior=read(archive_path,{'date':PREV,'results':[]})
     # Retain abandoned/superseded audit entries, but replace only verified final fields.
@@ -73,7 +73,7 @@ def main():
     people_ok=one['runners']==expected and one['identity_gaps']==fourteen['identity_gaps']=={'trainer':0,'jockey':0}
     summary={'target':TARGET,'as_of':PREV,'monday_expected':expected,'monday_counted':one['runners'],'monday_gaps':one['identity_gaps'],'fourteen_day_gaps':fourteen['identity_gaps'],'effective_coverage':eff,'coverage_requests':race_requests,'people_ready':people_ok,'actual_person_evidence_records':len(reviewed)}
     dump(REPORT/'person-summary.json',summary);dump(REPORT/'person-review-requests.json',gaps);dump(REPORT/'person-race-coverage-requests.json',race_requests)
-    status.update(people=summary,status='READY_FOR_SCORING' if people_ok else 'PERSON_RECOVERY_REQUIRED',score_ready=people_ok)
-    dump(REPORT/'state.json',status)
+    # The controller combines independently validated HPR and person summaries.
+    # Do not mutate the shared FORM_READY state here.
     print('STAGE239_PERSON',json.dumps(summary),flush=True)
 if __name__=='__main__':main()
