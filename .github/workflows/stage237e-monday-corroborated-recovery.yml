@@ -1,0 +1,283 @@
+name: Stage237E - Monday corroborated full-field recovery
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage237e-monday-corroborated-recovery.yml']
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: stage237e-monday-corroborated-recovery
+  cancel-in-progress: false
+jobs:
+  recover:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      SOURCE_RUN: '46263078678'
+      TARGET_DAY: '2026-11-30'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7'
+      - name: Verify completed upstream and encrypted snapshot manifest
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_RUN" =~ ^[0-9]+$ ]]
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          mkdir -p stage231-work/{sealed,restored,evidence} stage231-report
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" | jq -e --arg repo "$GITHUB_REPOSITORY" '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .head_repository.full_name==$repo and .path==".github/workflows/stage237d-g5-exact-reconciliation.yml" and .head_sha=="01da0c69254bf10aadceea5b9c09888883e79076"' >/dev/null
+          gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name "stage237d-g5-reconciliation-$SOURCE_RUN" --dir stage231-work/evidence
+          python - <<'PY'
+          import json,pathlib as P,os,re,subprocess
+          w=P.Path('stage231-work');e=w/'evidence';repo=os.environ['GITHUB_REPOSITORY']
+          m=json.loads((e/'manifest.json').read_text());r=json.loads((e/'backup-receipt.json').read_text())
+          assert m['schema']=='stage237d-candidate-v1' and m['status']=='MONDAY_G5_RECONCILED_CANDIDATE_NOT_DEPLOYED' and m['model_parity_verified'] is False and set(m['views'])=={'shared','g5-stage167'} and m['production_changed'] is False
+          assert r['status']=='ENCRYPTED_DRAFT_BACKUP_SAVED' and r['tag'].startswith('stage237d-history-'+os.environ['SOURCE_RUN']+'-')
+          rel=json.loads(subprocess.check_output(['gh','api',f'repos/{repo}/releases/{int(r["release_id"])}'],text=True))
+          assert rel['draft'] is True and rel['tag_name']==r['tag']
+          assets={a['name']:a for a in rel['assets']}
+          assert {k:v['size'] for k,v in assets.items()}==r['encrypted_assets']
+          assert 'SHA256SUMS' in assets and len(assets)>1
+          for name,a in assets.items():
+              assert name=='SHA256SUMS' or re.fullmatch(r'history\.tar\.gz\.gpg\.part-[0-9]{3}',name)
+              with (w/'sealed'/name).open('wb') as f:subprocess.run(['gh','api',f'repos/{repo}/releases/assets/{int(a["id"])}','-H','Accept: application/octet-stream'],stdout=f,check=True)
+              assert (w/'sealed'/name).stat().st_size==a['size']
+          PY
+          (cd stage231-work/sealed && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage231-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          cat stage231-work/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage231-work/restored
+          python - <<'PY'
+          import hashlib,json,pathlib as P,datetime as D,sqlite3,os
+          from zoneinfo import ZoneInfo
+          w=P.Path('stage231-work');m=json.loads((w/'evidence/manifest.json').read_text())
+          assert json.loads((w/'restored/manifest.json').read_text())==m
+          target=os.environ['TARGET_DAY']; today=D.datetime.now(ZoneInfo('Europe/Dublin')).date(); assert D.date.fromisoformat(target) in (today,today+D.timedelta(days=1))
+          assert m['target_exclusive']==target,'Unexpected declaration day'
+          for view,v in m['views'].items():
+              for file,k in [('candidate.sqlite','database_sha256'),('candidate-reference.csv','reference_sha256')]:
+                  p=w/'restored'/view/file
+                  with p.open('rb') as f:assert hashlib.file_digest(f,'sha256').hexdigest()==v[k]
+              with sqlite3.connect((w/'restored'/view/'candidate.sqlite').resolve().as_uri()+'?mode=ro',uri=True) as c:
+                  assert c.execute('pragma quick_check').fetchall()==[('ok',)]
+                  assert c.execute('select max(race_date),count(*) from historical_races').fetchone()==(v['through'],v['races'])
+                  assert v['through']<m['target_exclusive']
+          print('Both encrypted history views restored and verified')
+          PY
+          rm -rf stage231-work/sealed
+      - name: Refresh Monday declarations
+        env:
+          RACING_API_USERNAME: ${{ secrets.RACING_API_USERNAME }}
+          RACING_API_PASSWORD: ${{ secrets.RACING_API_PASSWORD }}
+        run: python collect-racecards.py
+      - name: Reconcile corroborated domestic race fields from pinned sources and existing verified snapshots
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import collections as C, csv, hashlib, json, os, pathlib as P, sqlite3
+          import kagglehub
+          from scripts import stage203c_consolidated_history as V, stage203_identity_recovery as E, stage201_recent_history as S, stage203d_archive_recovery as A
+          from rhp_runner_eligibility import active_runner
+          import stage4_match_all_recurring_races as R
+          w=P.Path('stage231-work');root=w/'restored';out=P.Path('stage231-report');day=os.environ['TARGET_DAY']
+          evidence=json.loads("[[\"2026-10-22\",\"Carlisle\",\"Hurdle\",\"Turf\",\"https://racingbrief.com/results/2026-10-22/carlisle\",[\"Half Track\"],\"Lady Phoebe|Billable Grant|Half Track|Rickety Gate|Gonnino|U S Marshall|Coventry|Am Still Here|La Lolita|Final Straw|Jetovango|Shoeshine Boy|Chicago Storm\"],[\"2026-11-02\",\"Chelmsford\",\"Flat\",\"AW\",\"https://racingbrief.com/results/2026-11-02/chelmsford-aw/7-45\",[\"Fresh Fade\"],\"Shades Of May|Intervention|Yachtsman|Dark Mandate|Orange Emperor|Chloe's Courage|Fresh Fade|Shaw Park|Shush A Minute|Candy Warhol|Obsidian Dream|Hever Beauty|Enpassant\"],[\"2026-11-05\",\"Chelmsford\",\"Flat\",\"AW\",\"https://racingbrief.com/results/2026-11-05/chelmsford-aw/6-15\",[\"Preferred\",\"Tactical Plan\"],\"Dark Side Thunder|General Assembly|Pull The Rug|Tactical Plan|Poetic Grace|Travel Agent|Preferred|Koffee And Kale|Far Too Fizzy|Woolridge\"],[\"2026-10-12\",\"Kempton\",\"Flat\",\"AW\",\"https://racingbrief.com/results/2026-10-12/kempton-aw/4-12\",[\"The Sergeon\",\"Red Tail\"],\"Showcasing Glory|Shellyandback|Pien De Dane|The Sergeon|Al Alami|Boy Basilica|Red Tail|Comeonfeelthenoise|Penselwood|Radical Bay|Little Copper\"],[\"2026-10-14\",\"Nottingham\",\"Flat\",\"Turf\",\"https://racingbrief.com/results/2026-10-14/nottingham/1-54\",[\"Adamlyi\"],\"Adamlyi|Nascondino|Lone Warrior|Trustintimes|Medaali|Ovage|Mile End Road|Emerald Spirit|Ensor Mews|Intsaar|Journalism\"],[\"2026-11-05\",\"Chelmsford\",\"Flat\",\"AW\",\"https://racingbrief.com/results/2026-11-05\",[\"Havana Touch\",\"Musashi\"],\"Havana Touch|Bajan Bandit|Sea Founder|The Hare Rail|Kalamunda|This Farh|Nakaaha|Hitched|Golden Pharaoh|Musashi|Mighty Vega\"],[\"2026-11-16\",\"Wolverhampton\",\"Flat\",\"AW\",\"https://racingbrief.com/results/2026-11-16\",[\"Ever Since\"],\"Leading Role|Masai Land|Bayside Waltz|Afif|Ever Since|Dj Harry|Steel Nation|Penselwood|Port Eleonora\"],[\"2026-11-16\",\"Plumpton\",\"Chase\",\"Turf\",\"https://racingbrief.com/results/2026-11-16\",[\"Reteti\"],\"Clap Of Thunder|Crest Of Stars|Ionian|Reteti|Siam Park|Icare Grandchamp\"],[\"2026-11-02\",\"Chelmsford\",\"Flat\",\"AW\",\"https://racingbrief.com/results/2026-11-02\",[\"Gemmari\"],\"Charging Thunder|Brosna Town|Gemmari|Mother Dear|Big Bear Hug|Lady Ridgewood\"],[\"2026-11-02\",\"Chelmsford\",\"Flat\",\"AW\",\"https://racingbrief.com/results/2026-11-02\",[\"Terry O\",\"Cosmocrat\"],\"Anna Belardo|Terry O|Hell Of An Angel|Rocsane|Reichenbach Falls|Reece's Call|Denver Sluice|Cosmocrat|Terroir|Hosta|Quai Louis|Sassaturra\"],[\"2026-10-19\",\"Bath\",\"Flat\",\"Turf\",\"https://racingbrief.com/results/2026-10-19\",[\"Squiffy\"],\"Eye Of The Water|Haaf A Diamond|Freedom Bay|Havana Mojito|Squiffy|Guinness Lad|Baynoona|Amathus|Redhot Whisper|Blue Hero\"],[\"2026-11-26\",\"Chelmsford\",\"Flat\",\"AW\",\"https://racingbrief.com/results/2026-11-26/chelmsford-aw/6-30\",[\"Overbudget\"],\"Bella Bisbee|Vishaka|Overbudget|Get An Attitude|Forbidden Colours|Coxy's Star\"],[\"2026-10-17\",\"Southwell\",\"Flat\",\"AW\",\"https://racingbrief.com/results/2026-10-17/southwell-aw/7-30\",[\"Banter Inn Court\"],\"Oxbridge|Inglewood|Commander Keith|Time To Climb|Silent Sadhu|Edge of Desire|Perryston|Ricky's Rocket|Sayidah Dubawi|Heart of Glass|Banter Inn Court|Sarasota Blue Blue\"]]")
+          rows=[r for r in json.loads(P.Path('data/racecards.json').read_text())['runners'] if r.get('date')==day and active_runner(r)]
+          assert rows and len({r['horse_id'] for r in rows})==len(rows)
+          byname={V.n(r['horse']):r for r in rows}
+          dates={e[0] for e in evidence};groups={};meta={}
+          try:
+              src=P.Path(kagglehub.dataset_download('deltaromeo/horse-racing-results-ukireland-2015-2025/versions/134'))
+              groups,meta=V.load_source(src,dates);source_status='V134_LOADED'
+          except Exception as e:
+              print('PINNED_SOURCE_UNAVAILABLE',type(e).__name__);source_status='UNAVAILABLE'
+          arch=V.archives(P.Path('data'),dates)
+          blank=lambda x:x is None or x==''
+          def surface(s):
+              x=V.n(s).lower()
+              return {'allweather':'aw','artificial':'aw','polytrack':'aw','tapeta':'aw','grass':'turf'}.get(x,x)
+          def rtype(s):
+              x=V.n(s).lower()
+              return {'steeplechase':'chase'}.get(x,x)
+          def samecourse(a,b):
+              x,y=A.keycourse(a),A.keycourse(b)
+              return x==y or (V.n(a).lower().startswith(V.n(b).lower()) and V.n(b).lower() in ('chelmsford','kempton','southwell','wolverhampton'))
+          def valid(d,ev,cards):
+              race,runs,title,raw=d;date,course,typ,surf,url,names,order=ev
+              if not (race[1]==date and samecourse(race[2],course) and R.region(race[2]) in ('GB','IRELAND') and rtype(race[3])==rtype(typ) and surface(race[4])==surface(surf) and race[5] and 0<race[5]<50 and race[6] and title and 'pointtopoint' not in V.n(title).lower()):return False
+              act=[x for x in runs if V.st(x)[0]!='NR']
+              exp={V.n(h):('FINISHED',i+1) for i,h in enumerate(order.split('|'))}
+              if len(act)!=len(exp) or {V.n(x[3]):V.st(x) for x in act}!=exp:return False
+              if len({x[1] for x in runs})!=len(runs) or len({x[2] for x in act})!=len(act) or any(not all(x[i] for i in (2,9,10,17,18)) for x in act):return False
+              return all(any(E.exact(card,V.aid(x)) for x in act) for card in cards)
+          reports={};manifest=json.loads((root/'manifest.json').read_text())
+          for view in ('shared','g5-stage167'):
+              db=root/view/'candidate.sqlite';ref=root/view/'candidate-reference.csv'
+              h,o=E.scan(db,rows,day);before={x['horse_id']:x for x in E.classify(rows,h,o,day)}
+              fields,refids=V.refs(ref)
+              with ref.open(encoding='utf-8-sig',newline='') as f:refs={x['stage2_race_id']:x for x in csv.DictReader(f)}
+              shared=root/'shared/candidate.sqlite';sr=root/'shared/candidate-reference.csv'
+              with sr.open(encoding='utf-8-sig',newline='') as f:srefs={x['stage2_race_id']:x for x in csv.DictReader(f)}
+              decisions=[];add=[];approved={};filled=0;added_runs=0;newraces=0
+              with sqlite3.connect(db) as c:
+                  c.execute('pragma foreign_keys=on')
+                  for ev in evidence:
+                      date,course,typ,surf,url,names,order=ev
+                      targets=[byname[V.n(n)] for n in names if V.n(n) in byname and E.expected(byname[V.n(n)],day)==date]
+                      if not targets or all(before[r['horse_id']]['last_run_matched'] is True for r in targets) and view=='shared':continue
+                      if all(before[r['horse_id']]['last_run_matched'] is True for r in targets) and view=='g5-stage167':continue
+                      rec={'horses':[r['horse'] for r in targets],'date':date,'course':course,'url':url,'status':'HELD'}
+                      exp={V.n(n):('FINISHED',i+1) for i,n in enumerate(order.split('|'))}
+                      options={}
+                      def accept(race,runs,title,raw,source):
+                          race=list(race);runs=[list(x) for x in runs if V.st(x)[0]!='NR']
+                          if blank(race[4]):race[4]=surf
+                          if blank(race[3]):race[3]=typ
+                          data=(race,sorted(runs,key=lambda x:x[1]),title,raw)
+                          if valid(data,ev,targets):options[race[0]]=(data,source)
+                      # Prefer complete existing fields, not copies of partial rows.
+                      with sqlite3.connect(shared.resolve().as_uri()+'?mode=ro',uri=True) as sc:
+                          for rr in sc.execute('select * from historical_races where race_date=?',(date,)):
+                              if not samecourse(rr[2],course):continue
+                              rf=srefs.get(rr[0],{})
+                              accept(rr,list(sc.execute('select * from historical_runs where race_id=? order by runner_key',(rr[0],))),rf.get('race_name'),rf.get('source_race_id'),'VERIFIED_SHARED')
+                      if not options:
+                          for rid,variants in groups.items():
+                              m=meta[rid][0]
+                              if m[1]!=date or not samecourse(m[2],course):continue
+                              by=A.source_field(groups,rid)
+                              if set(by)!=set(exp) or not A.known_agrees(by,exp):continue
+                              race,md=V.merge_values(meta[rid])
+                              if md:continue
+                              runs=[];bad=False
+                              for name,vv in by.items():
+                                  x,df=V.merge_values(vv,ignore=(7,8))
+                                  if df:bad=True;break
+                                  if V.st(x)!=exp[name] and V.st(x)[0]!='UNKNOWN':bad=True;break
+                                  x[7],x[8]=exp[name][1],exp[name][0]
+                                  for card in targets:
+                                      if V.n(card['horse'])==name and E.exact(card,V.aid(x)):
+                                          for i,k in ((2,'horse_id'),(17,'sire'),(18,'dam')):
+                                              if blank(x[i]):x[i]=card.get(k)
+                                  if x[2] and str(x[1]).startswith('name:'):x[1]='id:'+str(x[2])
+                                  runs.append(x)
+                              if not bad:accept(race[:9],runs,race[9],race[10],'PINNED_SOURCE_PLUS_PUBLIC_FIELD')
+                      if not options:
+                          for r,af in arch.get(date,[]):
+                              if not samecourse(r.get('course'),course) or {k:S.state(v) for k,v in af.items()}!=exp:continue
+                              d,why=V.build_archive(r,af,{})
+                              if d:accept(*d,'VERIFIED_ARCHIVE_PLUS_PUBLIC_FIELD')
+                      if len(options)!=1:
+                          decisions.append(rec|{'reason':'NO_UNIQUE_COMPLETE_EXACT_FIELD','candidates':len(options)});continue
+                      rid,(data,source_name)=next(iter(options.items()));race,runs,title,raw=data
+                      old=c.execute('select * from historical_races where id=?',(rid,)).fetchone()
+                      existing=[list(x) for x in c.execute('select * from historical_runs where race_id=?',(rid,))]
+                      lookup={x[1]:x for x in runs}
+                      other=c.execute('select u.horse_name,u.horse_source_id from historical_runs u join historical_races r on r.id=u.race_id where r.race_date=? and r.id<>?',(date,rid)).fetchall()
+                      if {V.n(x[0]) for x in other}&{V.n(x[3]) for x in runs} or {x[1] for x in other if x[1]}&{x[2] for x in runs if x[2]}:
+                          decisions.append(rec|{'reason':'DIFFERENT_EVENT_OVERLAP_HELD'});continue
+                      def comp(a,b):return all(blank(x) or blank(y) or x==y for x,y in zip(a,b))
+                      if old and (not comp(old,race) or any(x[1] not in lookup or not comp(x,lookup[x[1]]) or not E.exact(V.aid(x),V.aid(lookup[x[1]])) for x in existing)):
+                          decisions.append(rec|{'reason':'NONBLANK_CONFLICT_HELD'});continue
+                      if rid in refs and not old:
+                          decisions.append(rec|{'reason':'ORPHAN_REFERENCE_HELD'});continue
+                      if not old:
+                          status,ar=V.apply_one(c,data,refids)
+                          if status!='ADDED':decisions.append(rec|{'reason':status});continue
+                          add.append(ar);refs[rid]=ar;newraces+=1;added_runs+=len(runs)
+                      else:
+                          rc=[x[1] for x in c.execute('pragma table_info(historical_races)')];uc=[x[1] for x in c.execute('pragma table_info(historical_runs)')]
+                          for i,k in enumerate(rc):
+                              if i and blank(old[i]) and not blank(race[i]):c.execute('update historical_races set "'+k+'"=? where id=?',(race[i],rid));filled+=1
+                          om={x[1]:x for x in existing}
+                          for x in runs:
+                              if x[1] not in om:c.execute('insert into historical_runs values('+','.join('?' for _ in uc)+')',x);added_runs+=1
+                              else:
+                                  for i,k in enumerate(uc):
+                                      if i>1 and blank(om[x[1]][i]) and not blank(x[i]):c.execute('update historical_runs set "'+k+'"=? where race_id=? and runner_key=?',(x[i],rid,x[1]));filled+=1
+                          if rid not in refs:
+                              ar=dict(stage2_race_id=rid,date=date,course=race[2],race_type=race[3],race_name=title,region_scope=R.region(race[2]),source_race_id=raw);add.append(ar);refs[rid]=ar;refids.add(rid)
+                      actual_race=list(c.execute('select * from historical_races where id=?',(rid,)).fetchone())
+                      actual_runs=[list(x) for x in c.execute('select * from historical_runs where race_id=? order by runner_key',(rid,))]
+                      assert valid((actual_race,actual_runs,title,raw),ev,targets)
+                      approved[rid]=V.digest(data);decisions.append(rec|{'status':'VERIFIED_FIELD_RECONCILED','source':source_name,'race_id':rid})
+                  assert c.execute('pragma quick_check').fetchall()==[('ok',)] and not c.execute('pragma foreign_key_check').fetchone()
+                  assert c.execute('select max(race_date) from historical_races').fetchone()[0]<day;c.commit()
+              V.write_refs(ref,fields,add)
+              h,o=E.scan(db,rows,day);after={x['horse_id']:x for x in E.classify(rows,h,o,day)}
+              assert all(after[k]['starts']>=before[k]['starts'] and (before[k]['last_run_matched'] is not True or after[k]['last_run_matched'] is True) for k in after)
+              remaining=[x for x in after.values() if x['last_run_matched'] is False or x['known_no_history']]
+              V.dump(out/(view+'-gaps.json'),remaining);V.dump(out/(view+'-decisions.json'),decisions);V.dump(out/(view+'-approved-hashes.json'),approved)
+              with sqlite3.connect(db) as c:
+                  info={'races':c.execute('select count(*) from historical_races').fetchone()[0],'runners':c.execute('select count(*) from historical_runs').fetchone()[0],'through':c.execute('select max(race_date) from historical_races').fetchone()[0],'form_flags':len(remaining)}
+              for p,k in ((db,'database_sha256'),(ref,'reference_sha256')):
+                  with p.open('rb') as f:info[k]=hashlib.file_digest(f,'sha256').hexdigest()
+              manifest['views'][view]=info
+              reports[view]={'before':sum(x['last_run_matched'] is False or x['known_no_history'] for x in before.values()),'after':len(remaining),'verified_fields':len(approved),'added_races':newraces,'added_runs':added_runs,'filled_fields':filled,'decisions':dict(C.Counter(x['status'] for x in decisions))}
+          manifest.update(schema='stage237e-candidate-v1',status='MONDAY_CORROBORATED_CANDIDATE_NOT_DEPLOYED',upstream_run=46263078678,target_exclusive=day,source_status=source_status,active_runners=len(rows),races=len({r['race_id'] for r in rows}),corroborated_recovery=reports,production_changed=False,model_parity_verified=False)
+          V.dump(root/'manifest.json',manifest);V.dump(out/'manifest.json',manifest);print('MONDAY_CORROBORATED_RECOVERY',json.dumps({'target':day,'source':source_status,'views':reports}),flush=True)
+          root.rename(w/'payload')
+          PY
+      - name: Encrypt and verify backup before retention (no plaintext publication)
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          root=stage231-work
+          mkdir -p "$root/sealed"
+          export GNUPGHOME="$RUNNER_TEMP/stage231-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          # Compress exactly once. No decrypted archive is uploaded.
+          tar -C "$root/payload" -cf - . | gzip -1 > "$root/bundle.tar.gz"
+          expected=$(sha256sum "$root/bundle.tar.gz" | cut -d' ' -f1)
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --cipher-algo AES256 --s2k-mode 3 --s2k-digest-algo SHA512 --compress-algo none --output "$root/bundle.tar.gz.gpg" --symmetric "$root/bundle.tar.gz" 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          restored=$(gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$root/bundle.tar.gz.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE" | sha256sum | cut -d' ' -f1)
+          test "$expected" = "$restored"
+          # Keep release assets safely below GitHub's 2 GiB per-file limit.
+          split -b 900M -d -a 3 "$root/bundle.tar.gz.gpg" "$root/sealed/history.tar.gz.gpg.part-"
+          (cd "$root/sealed" && sha256sum history.tar.gz.gpg.part-* > SHA256SUMS)
+          rm -f "$root/bundle.tar.gz" "$root/bundle.tar.gz.gpg"
+      - name: Store encrypted backup in a non-public draft release
+        run: |
+          set -euo pipefail
+          tag="stage237e-history-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          # Draft release is not published. Every database byte is encrypted even in the draft.
+          gh release create "$tag" stage231-work/sealed/history.tar.gz.gpg.part-* stage231-work/sealed/SHA256SUMS --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" --title "Encrypted historical backup $tag" --notes 'Internal encrypted database backup. Do not publish this draft. Contains no plaintext data. Not approved for live model use.'
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s --arg t "$tag" '[.[][] | select(.tag_name==$t)] | if length==1 then .[0] else error("Draft release lookup failed") end' > stage231-work/release.json
+          python - <<'PY'
+          import json, pathlib as P, os
+          r=json.loads(P.Path('stage231-work/release.json').read_text())
+          assert r['draft'] is True and not r.get('published_at')
+          files={p.name:p.stat().st_size for p in P.Path('stage231-work/sealed').iterdir() if p.is_file()}
+          assets={a['name']:a['size'] for a in r['assets'] if a['state']=='uploaded'}
+          assert assets==files,(assets,files)
+          receipt={'status':'ENCRYPTED_DRAFT_BACKUP_SAVED','release_id':r['id'],'tag':r['tag_name'],'release_url':r['html_url'],'encrypted_assets':assets,'retention':'Draft release persists until deleted; keep encryption secret backed up separately.','production_changed':False}
+          P.Path('stage231-report/backup-receipt.json').write_text(json.dumps(receipt,indent=2)+'\n')
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+              print('## Stage237E backup saved and encrypted round-trip verified',file=f)
+              print('Draft release: '+r['html_url'],file=f)
+              print('Production workflows, databases, model parameters and selections are unchanged.',file=f)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage237e-corroborated-monday-${{ github.run_id }}
+          path: stage231-report/
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Remove private files
+        if: always()
+        run: rm -rf stage231-work "$RUNNER_TEMP/stage231-gnupg"
