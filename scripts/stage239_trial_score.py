@@ -66,7 +66,7 @@ assert all(t in routes for t in assigned.values()),'Unmapped race type' ''')
  return None
 verified_cache={}''')
     # Preserve the exact source metric, not a probability-derived invented confidence gap.
-    replace("raw_source_probability=r.get('win_probability','') if m.startswith('G5_') else '')","raw_source_probability=r.get('win_probability','') if m.startswith('G5_') else '',raw_model_score=stage239_score(r))")
+    replace("raw_source_probability=r.get('win_probability','') if m.startswith('G5_') else '')","raw_source_probability=r.get('win_probability','') if m.startswith('G5_') else '',raw_model_score=stage239_score(r),raw_driver_json=r.get('driver_json',''))")
     # Ensure math is available irrespective of original engine imports.
     s="import math\n"+s
     compile(s,'stage239-engine.py','exec');(work/'engine.py').write_text(s)
@@ -124,6 +124,9 @@ def export():
             c=names[norm(h['horse'])]
             row={'horse':h['horse'],'horse_id':c.get('horse_id'),'rank':int(float(h['rank'])),'source_model':model,'research_score':number(h.get('raw_model_score')),'trainer':c.get('trainer'),'jockey':c.get('jockey'),'official_rating':c.get('ofr'),'age':c.get('age'),'weight':c.get('lbs'),'draw':c.get('draw')}
             row.update({a:h[a] for a in ('estimated_win_probability','estimated_win_pct','probability_basis','calibration_races')})
+            from scripts.stage243_commentary import driver
+            evidence=driver(h)
+            if evidence:row['model_drivers']=evidence
             runners.append(row)
         sim=routes[rt];gap=(scores[0]-scores[1])/max(abs(scores[0]),abs(scores[1]),.01) if valid_scores else None
         row={'date':TARGET,'course':r['course'],'time':r['time'],'race_time':card[0]['race_time'],'race_id':card[0]['race_id'],'race_name':r['race_name'],'race_type':rt,'race_group':'aw' if rt.startswith('AW_') else 'flat' if rt.startswith('TURF_') else 'jumps','source_model':model,'model':'Stage196F route-first','field_size':len(runners),'runners':runners,'selection':{'horse':runners[0]['horse'],'rank':1,'kind':'RECORDED_PRE_OFF','published_at':r['verified_at'],'pre_off_valid':True},'selection_status':'RESEARCH_ONLY','sample_status':'SPARSE' if sim['priced']<10 else 'MIN10','research_status':'provisional_small_sample' if sim['priced']<10 else 'validated_historical_route','probability_estimate_status':'AVAILABLE','probability_calibration_source_run':bundle['source_run'],'historical_simulation':{'start':'2026-10-25','end':'2026-11-23','rank':1,'roi_pct':sim['roi_pct'],'strike_rate_pct':sim['strike_rate_pct'],'priced_races':sim['priced']},'historical_roi_pct':sim['roi_pct'],'historical_strike_rate_pct':sim['strike_rate_pct'],'historical_races':sim['priced'],'confidence_evidence':{'relative_gap':round(gap,4) if gap is not None else None,'field_size':len(runners)},'verified_at':r['verified_at'],'candidate_history':True}
