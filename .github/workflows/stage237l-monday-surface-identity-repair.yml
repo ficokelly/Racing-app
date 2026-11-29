@@ -1,0 +1,262 @@
+name: Stage237L - Monday existing-race surface and identity repair
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage237l-monday-surface-identity-repair.yml']
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: stage237l-monday-surface-identity-repair
+  cancel-in-progress: false
+jobs:
+  recover:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      SOURCE_RUN: '46271652636'
+      TARGET_DAY: '2026-11-30'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7'
+      - name: Verify completed upstream and encrypted snapshot manifest
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_RUN" =~ ^[0-9]+$ ]]
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          mkdir -p stage231-work/{sealed,restored,evidence} stage231-report
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" | jq -e --arg repo "$GITHUB_REPOSITORY" '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .head_repository.full_name==$repo and .path==".github/workflows/stage237k-monday-profile-identity-repair.yml" and .head_sha=="bc87f5fa0bdca4afd37de6e778666b59f4362bca"' >/dev/null
+          gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name "stage237k-profile-identity-repair-$SOURCE_RUN" --dir stage231-work/evidence
+          python - <<'PY'
+          import json,pathlib as P,os,re,subprocess
+          w=P.Path('stage231-work');e=w/'evidence';repo=os.environ['GITHUB_REPOSITORY']
+          m=json.loads((e/'manifest.json').read_text());r=json.loads((e/'backup-receipt.json').read_text())
+          assert m['schema']=='stage237k-candidate-v1' and m['status']=='MONDAY_PROFILE_REPAIRED_CANDIDATE_NOT_DEPLOYED' and m['model_parity_verified'] is False and set(m['views'])=={'shared','g5-stage167'} and m['production_changed'] is False
+          assert r['status']=='ENCRYPTED_DRAFT_BACKUP_SAVED' and r['tag'].startswith('stage237k-history-'+os.environ['SOURCE_RUN']+'-')
+          rel=json.loads(subprocess.check_output(['gh','api',f'repos/{repo}/releases/{int(r["release_id"])}'],text=True))
+          assert rel['draft'] is True and rel['tag_name']==r['tag']
+          assets={a['name']:a for a in rel['assets']}
+          assert {k:v['size'] for k,v in assets.items()}==r['encrypted_assets']
+          assert 'SHA256SUMS' in assets and len(assets)>1
+          for name,a in assets.items():
+              assert name=='SHA256SUMS' or re.fullmatch(r'history\.tar\.gz\.gpg\.part-[0-9]{3}',name)
+              with (w/'sealed'/name).open('wb') as f:subprocess.run(['gh','api',f'repos/{repo}/releases/assets/{int(a["id"])}','-H','Accept: application/octet-stream'],stdout=f,check=True)
+              assert (w/'sealed'/name).stat().st_size==a['size']
+          PY
+          (cd stage231-work/sealed && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage231-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          cat stage231-work/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage231-work/restored
+          python - <<'PY'
+          import hashlib,json,pathlib as P,datetime as D,sqlite3,os
+          from zoneinfo import ZoneInfo
+          w=P.Path('stage231-work');m=json.loads((w/'evidence/manifest.json').read_text())
+          assert json.loads((w/'restored/manifest.json').read_text())==m
+          target=os.environ['TARGET_DAY']; today=D.datetime.now(ZoneInfo('Europe/Dublin')).date(); assert D.date.fromisoformat(target) in (today,today+D.timedelta(days=1))
+          assert m['target_exclusive']==target,'Unexpected declaration day'
+          for view,v in m['views'].items():
+              for file,k in [('candidate.sqlite','database_sha256'),('candidate-reference.csv','reference_sha256')]:
+                  p=w/'restored'/view/file
+                  with p.open('rb') as f:assert hashlib.file_digest(f,'sha256').hexdigest()==v[k]
+              with sqlite3.connect((w/'restored'/view/'candidate.sqlite').resolve().as_uri()+'?mode=ro',uri=True) as c:
+                  assert c.execute('pragma quick_check').fetchall()==[('ok',)]
+                  assert c.execute('select max(race_date),count(*) from historical_races').fetchone()==(v['through'],v['races'])
+                  assert v['through']<m['target_exclusive']
+          print('Both encrypted history views restored and verified')
+          PY
+          rm -rf stage231-work/sealed
+      - name: Refresh Monday declarations
+        env:
+          RACING_API_USERNAME: ${{ secrets.RACING_API_USERNAME }}
+          RACING_API_PASSWORD: ${{ secrets.RACING_API_PASSWORD }}
+        run: python collect-racecards.py
+      - name: Repair verified blank historical surface fields and exact identities
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import collections as C, hashlib, json, os, pathlib as P, sqlite3, re, unicodedata
+          from scripts import stage203j_domestic_recovery as J, stage203c_consolidated_history as V, stage203_identity_recovery as E, stage203d_archive_recovery as A
+          from rhp_runner_eligibility import active_runner
+          import stage4_match_all_recurring_races as R
+          w=P.Path('stage231-work');root=w/'restored';out=P.Path('stage231-report');day=os.environ['TARGET_DAY']
+          profiles=json.loads("[{\"horse\":\"Veer\",\"hid\":\"hrs_36036763\",\"sire\":\"Caravaggio\",\"dam\":\"Spirit Of India\",\"url\":\"https://www.irishracing.com/horse/Veer-GB/686370\",\"confirm\":\"https://www.racingpost.com/profile/horse/5148109/veer/form/\",\"events\":[[\"2025-06-14\",\"Hexham\",3,10,\"Getaway Frankie\"],[\"2025-05-25\",\"Kelso\",3,7,\"Pergamon\"],[\"2025-05-09\",\"Market Rasen\",4,6,\"Howth\"],[\"2024-10-26\",\"Chelmsford\",5,7,\"Sullivan Bay\"],[\"2024-10-03\",\"Chelmsford\",4,6,\"Pfingstberg\"],[\"2024-09-17\",\"Newcastle\",7,9,\"Different Drum\"],[\"2024-08-20\",\"Nottingham\",2,7,\"Lusaka\"],[\"2024-07-29\",\"Southwell\",2,5,\"Sun Dancer Girl\"],[\"2024-05-31\",\"Doncaster\",6,10,\"Monsieur Melee\"],[\"2024-05-16\",\"Lingfield\",6,10,\"Sun Dancer Girl\"],[\"2024-04-10\",\"Kempton\",7,9,\"Jayyash\"],[\"2023-07-22\",\"Haydock\",7,9,\"Paladin\"],[\"2023-07-06\",\"Haydock\",6,8,\"Murashah\"]]},{\"horse\":\"Norah's Legacy\",\"hid\":\"hrs_37987880\",\"sire\":\"Yeats\",\"dam\":\"Lady Chloe\",\"url\":\"https://www.irishracing.com/horse/Norahs-Legacy-IRE/721128\",\"confirm\":\"https://race.watch/horses/norah-s-legacy-37987880\",\"events\":[[\"2025-02-13\",\"Newcastle\",6,13,\"King Of Answers\"],[\"2025-01-16\",\"Newcastle\",4,10,\"The Gray Ghost\"],[\"2025-01-01\",\"Catterick\",2,6,\"It's All About You\"],[\"2024-11-26\",\"Sedgefield\",5,7,\"Old Blue Eyes\"],[\"2024-10-31\",\"Newcastle\",5,8,\"Masterpiece\"]]},{\"horse\":\"Beauld As Brass\",\"hid\":\"hrs_31117828\",\"sire\":\"Brazen Beau\",\"dam\":\"Camelopardalis\",\"url\":\"https://www.irishracing.com/horse/Beauld-As-Brass-GB/634976\",\"confirm\":\"https://www.racingpost.com/profile/horse/4445404/beauld-as-brass/\",\"events\":[[\"2025-08-25\",\"Epsom\",6,8,\"Gordon Grey\"],[\"2025-08-01\",\"Goodwood\",8,12,\"Kyle Of Lochalsh\"],[\"2025-07-18\",\"Haydock\",1,8,\"Beauld As Brass\"],[\"2025-06-07\",\"Epsom\",12,14,\"Small Fry\"],[\"2025-05-16\",\"Newbury\",3,14,\"Burrito\"],[\"2025-05-10\",\"Leicester\",1,5,\"Beauld As Brass\"],[\"2025-05-05\",\"Bath\",1,6,\"Beauld As Brass\"],[\"2025-05-01\",\"Chelmsford\",1,4,\"Beauld As Brass\"],[\"2025-04-23\",\"Lingfield\",1,11,\"Beauld As Brass\"],[\"2024-12-26\",\"Fontwell\",\"PU\",null,\"Kalium\"],[\"2024-12-18\",\"Kempton\",2,13,\"Solanna\"],[\"2024-12-05\",\"Chelmsford\",5,11,\"Port Erin\"],[\"2024-11-20\",\"Kempton\",4,14,\"The Spotlight Kid\"],[\"2024-11-13\",\"Lingfield\",11,12,\"Hitched\"],[\"2024-08-10\",\"Lingfield\",\"REF\",null,\"Raffles Angel\"],[\"2024-07-04\",\"Kempton\",6,10,\"Habooba\"],[\"2024-06-19\",\"Nottingham\",10,10,\"Faustus\"],[\"2024-05-28\",\"Lingfield\",3,10,\"Fai Fai\"],[\"2024-05-09\",\"Brighton\",4,9,\"A Pint Of Bear\"],[\"2023-06-20\",\"Brighton\",3,5,\"I'm Mable\"],[\"2023-05-18\",\"Salisbury\",8,11,\"Zoukster\"],[\"2023-05-03\",\"Brighton\",1,8,\"Beauld As Brass\"],[\"2023-04-05\",\"Kempton\",8,11,\"Full Prime\"],[\"2022-10-19\",\"Kempton\",1,10,\"Beauld As Brass\"],[\"2022-10-04\",\"Brighton\",3,7,\"War Chant\"],[\"2022-09-05\",\"Brighton\",2,9,\"Mister X\"],[\"2022-08-21\",\"Brighton\",3,6,\"Padre Daniele\"],[\"2022-08-02\",\"Kempton\",4,8,\"Amichi\"],[\"2022-07-15\",\"Newbury\",14,14,\"Tarjeeh\"]]},{\"horse\":\"Monrocco Moonlight\",\"hid\":\"hrs_34166776\",\"sire\":\"Kayf Tara\",\"dam\":\"Monrocco\",\"url\":\"https://www.irishracing.com/horse/Monrocco-Moonlight-GB/642305\",\"confirm\":\"https://www.sportinglife.com/racing/profiles/horse/1156269\",\"events\":[[\"2024-08-16\",\"Tramore\",10,15,\"More Coko\"]],\"latest_ptp\":\"2026-05-16\"}]")
+          prior=json.loads((w/'evidence/shared-gaps.json').read_text())
+          assert len(prior)==22 and len({x['horse_id'] for x in prior})==22
+          assert {p['hid'] for p in profiles}<={x['horse_id'] for x in prior}
+          rows=[r for r in json.loads(P.Path('data/racecards.json').read_text())['runners'] if r.get('date')==day and active_runner(r)]
+          cards={r['horse_id']:r for r in rows};assert rows and len(cards)==len(rows)
+          def norm(s):
+              s=re.sub(r'\s*\((GB|IRE|FR|USA|AUS|GER|NZ|JPN)\)\s*$','',str(s or ''),flags=re.I)
+              return re.sub('[^a-z0-9]','',unicodedata.normalize('NFKD',s).encode('ascii','ignore').decode().lower())
+          def course_matches(a,b):
+              a,b=norm(a),norm(b)
+              return a==b or a.startswith(b+'aw') or a.startswith(b+'city') or (b=='epsom' and a=='epsomdowns')
+          # Surface evidence comes from the dated public form: Standard/Standard Slow
+          # are AW; stated grass going is turf. Lingfield has both, so classify by date.
+          aw={
+              'Veer':{'2024-10-26','2024-10-03','2024-09-17','2024-07-29','2024-04-10'},
+              'Beauld As Brass':{'2025-05-01','2025-04-23','2024-12-18','2024-12-05','2024-11-20','2024-11-13','2024-07-04','2023-04-05','2022-10-19','2022-08-02'}
+          }
+          def expected_surface(p,date):return 'AW' if date in aw.get(p['horse'],set()) else 'Turf'
+          def is_rules(r):
+              return R.region(r[2]) in ('GB','IRELAND') and norm(r[3]) in ('flat','hurdle','chase','nhflat','nhf','nationalhuntflat','steeplechase') and norm(r[4]) in ('','turf','aw','allweather')
+          # Verify only the exact existing race IDs found in the prior read-only repair.
+          # The earlier workflow failed because surface was null; this is not a relaxation of result verification.
+          profile_overlap={}
+          for view in ('shared','g5-stage167'):
+              old=json.loads((w/'evidence'/(view+'-decisions.json')).read_text())
+              profile_overlap[view]={(x['horse'],x['date']):{y['race'] for y in x.get('overlaps',[]) if y.get('matching_rows')==1 and y.get('metadata',[None,None])[1] in (None,'')} for x in old}
+          def outcome(x):return J.norm_state(x)
+          
+          def audit(db):
+              h,o=E.scan(db,rows,day);return {x['horse_id']:x for x in E.classify(rows,h,o,day)},h,o
+          manifest=json.loads((root/'manifest.json').read_text());summary={}
+          for view in ('shared','g5-stage167'):
+              db=root/view/'candidate.sqlite';ref=root/view/'candidate-reference.csv'
+              before,_,_=audit(db);decisions=[];entries=[];checks=[];surfaces=[]
+              with sqlite3.connect(db) as c:
+                  c.execute('pragma foreign_keys=on')
+                  for p in profiles:
+                      card=cards.get(p['hid'])
+                      if not card or norm(card['horse'])!=norm(p['horse']) or norm(card.get('sire'))!=norm(p['sire']) or norm(card.get('dam'))!=norm(p['dam']):
+                          decisions.append({'horse':p['horse'],'status':'CARD_IDENTITY_HELD'});continue
+                      # Official profile corroborates each unique date, venue, outcome, winner and starter count.
+                      for date,course,pos,count,winner in p['events']:
+                          record={'horse':p['horse'],'date':date,'course':course}
+                          matches=[];overlap=[]
+                          for race in c.execute('select * from historical_races where race_date=?',(date,)).fetchall():
+                              if race[0] not in profile_overlap[view].get((p['horse'],date),set()) or not course_matches(race[2],course):continue
+                              field=J.query_field(c,race[0])
+                              matching=[x for x in field if norm(x[3])==norm(p['horse']) and V.st(x)[0]!='NR']
+                              if not matching:continue
+                              overlap.append({'race':race[0],'metadata':list(race[3:5]),'matching_rows':len(matching)})
+                              if len(matching)!=1 or not is_rules(race):continue
+                              surf=expected_surface(p,date)
+                              if race[4] and norm(race[4]) not in ({'aw','allweather'} if surf=='AW' else {'turf'}):continue
+                              if surf=='AW' and norm(race[3])!='flat':continue
+                              live=[x for x in field if V.st(x)[0]!='NR']
+                              if len({norm(x[3]) for x in live})!=len(live) or any(V.st(x)[0]=='UNKNOWN' for x in live):continue
+                              if count is not None and len(live)!=count:continue
+                              if {norm(x[3]) for x in live if V.st(x)==('FINISHED',1)}!={norm(winner)}:continue
+                              x=matching[0];wanted=('FINISHED',pos) if isinstance(pos,int) else (pos,None)
+                              if J.norm_state(x)!=wanted:continue
+                              matches.append((race,x))
+                          if len(matches)!=1:
+                              decisions.append(record|{'status':'UNIQUE_EXISTING_FIELD_NOT_VERIFIED','overlaps':overlap});continue
+                          race,x=matches[0]
+                          surf=expected_surface(p,date)
+                          # Require the profile's independently verified unique race/date/venue,
+                          # winner, finish and field size before filling only a blank surface.
+                          # Preserve all existing nonblank race classifications.
+                          if not race[4]:
+                              c.execute("update historical_races set surface=? where id=? and (surface is null or surface='')",(surf,race[0]))
+                              assert c.execute('select surface from historical_races where id=?',(race[0],)).fetchone()[0]==surf
+                              surfaces.append({'horse':p['horse'],'date':date,'race_id':race[0],'surface':surf,'source':p['url'],'original_race_sha256':V.digest(list(race))})
+                          if E.exact(card,V.aid(x)) and E.parent(x[17])==E.parent(card['sire']) and E.parent(x[18])==E.parent(card['dam']):
+                              decisions.append(record|{'status':'ALREADY_MATCHED'});continue
+                          # Never bind an unrelated known horse ID or conflicting two-parent pedigree.
+                          parent_pairs=[(norm(x[i]),norm(card[k])) for i,k in ((17,'sire'),(18,'dam'))]
+                          agreeing=sum(bool(a and a==b) for a,b in parent_pairs)
+                          conflicts=sum(bool(a and a!=b) for a,b in parent_pairs)
+                          anchored=(x[2]==p['hid'] or agreeing==2 or (not x[2] and conflicts==0 and agreeing>=1))
+                          if not anchored:
+                              decisions.append(record|{'status':'IDENTITY_CONFLICT_HELD','race':race[0],'old_id':x[2],'old_sire':x[17],'old_dam':x[18]});continue
+                          if conflicts>1 or (x[2] and x[2]!=p['hid'] and agreeing!=2):
+                              decisions.append(record|{'status':'CONTRADICTORY_IDENTITY_HELD'});continue
+                          y=list(x);y[2]=p['hid'];y[17]=card['sire'];y[18]=card['dam']
+                          e=J.entry({'horse':p['horse'],'date':date,'url':p['url']},'repair',[x,y])
+                          e['identity_sources']=[p['url'],p['confirm']]
+                          entries.append(e);decisions.append(record|{'status':'CANDIDATE','race':race[0],'payload_sha256':e['sha256']})
+                  orig_counts=(c.execute('select count(*) from historical_races').fetchone()[0],c.execute('select count(*) from historical_runs').fetchone()[0])
+                  c.commit()
+              assert len({tuple(e['payload'][0][:2]) for e in entries})==len(entries)
+              applied=J.apply(db,ref,entries,day)
+              again=J.apply(db,ref,[e for e,a in zip(entries,applied) if a['status']=='REPAIRED_EXISTING'],day)
+              assert all(x['status']=='ALREADY_PRESENT' for x in again)
+              after,hits,others=audit(db)
+              assert all(after[k]['starts']>=before[k]['starts'] and (before[k]['last_run_matched'] is not True or after[k]['last_run_matched'] is True) for k in after)
+              remaining=[x for x in after.values() if x['last_run_matched'] is False or x['known_no_history']]
+              previous_scope={x['horse_id']:x for x in json.loads((w/'evidence'/(view+'-scope-review.json')).read_text())}
+              scope=[previous_scope.get(x['horse_id'],{'horse':x['horse'],'horse_id':x['horse_id'],'expected':x['expected'],'latest_start_scope':'UNRESOLVED'}) for x in remaining]
+              for p in profiles:
+                  found=hits.get(p['hid'],[])
+                  expected={e[0] for e in p['events']}
+                  found_days={e['date'] for e in found}
+                  checks.append({'horse':p['horse'],'before':before.get(p['hid'],{}).get('starts'),'after':after.get(p['hid'],{}).get('starts'),'verified_profile_starts':len(expected),'missing_profile_dates':sorted(expected-found_days),'extra_matched_dates':sorted(found_days-expected),'profile_source':p['url']})
+              V.dump(out/(view+'-gaps.json'),remaining);V.dump(out/(view+'-scope-review.json'),scope);V.dump(out/(view+'-profile-review.json'),checks);V.dump(out/(view+'-decisions.json'),decisions);V.dump(out/(view+'-apply.json'),applied);V.dump(out/(view+'-surface-repairs.json'),surfaces)
+              with sqlite3.connect(db) as c:
+                  assert c.execute('pragma quick_check').fetchall()==[('ok',)] and not c.execute('pragma foreign_key_check').fetchone()
+                  info={'races':c.execute('select count(*) from historical_races').fetchone()[0],'runners':c.execute('select count(*) from historical_runs').fetchone()[0],'through':c.execute('select max(race_date) from historical_races').fetchone()[0],'form_flags':len(remaining)}
+                  assert (info['races'],info['runners'])==orig_counts and info['through']<day
+              for p,k in ((db,'database_sha256'),(ref,'reference_sha256')):
+                  with p.open('rb') as f:info[k]=hashlib.file_digest(f,'sha256').hexdigest()
+              manifest['views'][view]=info
+              summary[view]={'raw_flags':len(remaining),'surface_fields_repaired':len(surfaces),'existing_rows_repaired':sum(x['status']=='REPAIRED_EXISTING' for x in applied),'profiles':checks,'decisions':dict(C.Counter(x['status'] for x in decisions))}
+          manifest.update(schema='stage237l-candidate-v1',status='MONDAY_SURFACE_IDENTITY_REPAIRED_CANDIDATE_NOT_DEPLOYED',upstream_run=46271652636,target_exclusive=day,profile_repair=summary,production_changed=False,model_parity_verified=False,scoring_authorized=False)
+          V.dump(root/'manifest.json',manifest);V.dump(out/'manifest.json',manifest);print('MONDAY_SURFACE_IDENTITY_REPAIR',json.dumps(summary),flush=True)
+          root.rename(w/'payload')
+          PY
+      - name: Encrypt and verify backup before retention (no plaintext publication)
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          root=stage231-work
+          mkdir -p "$root/sealed"
+          export GNUPGHOME="$RUNNER_TEMP/stage231-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          # Compress exactly once. No decrypted archive is uploaded.
+          tar -C "$root/payload" -cf - . | gzip -1 > "$root/bundle.tar.gz"
+          expected=$(sha256sum "$root/bundle.tar.gz" | cut -d' ' -f1)
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --cipher-algo AES256 --s2k-mode 3 --s2k-digest-algo SHA512 --compress-algo none --output "$root/bundle.tar.gz.gpg" --symmetric "$root/bundle.tar.gz" 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          restored=$(gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$root/bundle.tar.gz.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE" | sha256sum | cut -d' ' -f1)
+          test "$expected" = "$restored"
+          # Keep release assets safely below GitHub's 2 GiB per-file limit.
+          split -b 900M -d -a 3 "$root/bundle.tar.gz.gpg" "$root/sealed/history.tar.gz.gpg.part-"
+          (cd "$root/sealed" && sha256sum history.tar.gz.gpg.part-* > SHA256SUMS)
+          rm -f "$root/bundle.tar.gz" "$root/bundle.tar.gz.gpg"
+      - name: Store encrypted backup in a non-public draft release
+        run: |
+          set -euo pipefail
+          tag="stage237l-history-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          # Draft release is not published. Every database byte is encrypted even in the draft.
+          gh release create "$tag" stage231-work/sealed/history.tar.gz.gpg.part-* stage231-work/sealed/SHA256SUMS --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" --title "Encrypted historical backup $tag" --notes 'Internal encrypted database backup. Do not publish this draft. Contains no plaintext data. Not approved for live model use.'
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s --arg t "$tag" '[.[][] | select(.tag_name==$t)] | if length==1 then .[0] else error("Draft release lookup failed") end' > stage231-work/release.json
+          python - <<'PY'
+          import json, pathlib as P, os
+          r=json.loads(P.Path('stage231-work/release.json').read_text())
+          assert r['draft'] is True and not r.get('published_at')
+          files={p.name:p.stat().st_size for p in P.Path('stage231-work/sealed').iterdir() if p.is_file()}
+          assets={a['name']:a['size'] for a in r['assets'] if a['state']=='uploaded'}
+          assert assets==files,(assets,files)
+          receipt={'status':'ENCRYPTED_DRAFT_BACKUP_SAVED','release_id':r['id'],'tag':r['tag_name'],'release_url':r['html_url'],'encrypted_assets':assets,'retention':'Draft release persists until deleted; keep encryption secret backed up separately.','production_changed':False}
+          P.Path('stage231-report/backup-receipt.json').write_text(json.dumps(receipt,indent=2)+'\n')
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+              print('## Stage237L backup saved and encrypted round-trip verified',file=f)
+              print('Draft release: '+r['html_url'],file=f)
+              print('Production workflows, databases, model parameters and selections are unchanged.',file=f)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage237l-surface-identity-repair-${{ github.run_id }}
+          path: stage231-report/
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Remove private files
+        if: always()
+        run: rm -rf stage231-work "$RUNNER_TEMP/stage231-gnupg"
