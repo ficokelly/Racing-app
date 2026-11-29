@@ -1,0 +1,50 @@
+name: Stage235Z - Verify repaired G5 candidate
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage235z-verify-repair.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage235z-verify-repair
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify upstream revision and retrieve encrypted candidate
+        run: |
+          set -euo pipefail
+          gh api repos/$GITHUB_REPOSITORY/actions/runs/46242507561 | jq -e '.conclusion=="success" and .head_sha=="d036a382cd26f1e046b767f3fd1d77fd34fb8d75"' >/dev/null
+          mkdir -p private
+          gh run download 46242507561 -R "$GITHUB_REPOSITORY" -n stage235y-candidate-46242507561 -D private
+          (cd private && sha256sum -c SHA256SUMS)
+      - name: Decrypt and verify candidate
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          gpg --batch --pinentry-mode loopback --passphrase-fd 3 --decrypt private/repaired.sqlite.gpg > private/repaired.sqlite 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          python - <<'PY'
+          import sqlite3,json,pathlib
+          p=pathlib.Path('private'); r=json.loads((p/'repair.json').read_text())
+          assert r['candidate_only'] and not r['production_changed'] and r['inserted_runs']==39 and not r['unresolved_conflicts']
+          c=sqlite3.connect((p/'repaired.sqlite').resolve().as_uri()+'?mode=ro',uri=True)
+          assert c.execute('pragma quick_check').fetchall()==[('ok',)]
+          print('VERIFIED_CANDIDATE',r['inserted_runs'],c.execute('select count(*) from historical_runs').fetchone()[0])
+          for name in ('Jaytee','Jeteye'):
+              rows=c.execute('select distinct horse_source_id,horse_name,horse_name_norm from historical_runs where lower(horse_name)=lower(?)',(name,)).fetchall()
+              print('IDENTITY_CANDIDATES',name,json.dumps(rows))
+          print('HPR_TABLES',json.dumps(c.execute("select name from sqlite_master where type='table' and lower(name) like '%hpr%'").fetchall()))
+          PY
+      - name: Clean private files
+        if: always()
+        run: rm -rf private
