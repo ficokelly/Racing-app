@@ -9,13 +9,16 @@ def records():
     doc=json.loads(p.read_text())
     assert doc['schema']=='stage210-dated-final-identities-v1'
     out={x['key']:x for x in doc['records']}
-    assert len(out)==len(doc['records'])==35
+    assert len(out)==len(doc['records'])==48
     return out
 
 def apply(key,race,runner,ref,person_key):
     ev=records().get(key)
     if not ev or race.get('status')!='final' or str(runner.get('position')).upper()!=ev['position']:
         return runner,ref,False
+    if ev.get('status'):
+        from scripts.stage201_recent_history import state
+        if state(runner)[0]!=ev['status']: return runner,ref,False
     # Do not override a contradictory later explicit final result. Do not copy
     # stale declaration IDs for a replaced person. Only a name-confirmed ID survives.
     if any(runner.get(k) and person_key(runner[k])!=person_key(ev[k]) for k in ('trainer','jockey')):
