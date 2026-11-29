@@ -116,6 +116,59 @@ def fetch_external(dates,cache):
                 q['external_verification']={'source':'PuntersEdge documented final full field','source_race_id':r.get('race_id'),'full_field_confirmed':True}
                 out[q['date']].append(q)
     return out,errors
+def fetch_racing_api(dates,active,review):
+    # Authorized provider first; standard-result access can be unavailable on
+    # the current plan. A 401/403 disables that route, never bypasses it.
+    import requests
+    user=os.environ.get('RACING_API_USERNAME');pw=os.environ.get('RACING_API_PASSWORD')
+    found=C.defaultdict(list);errors=[];disabled=set();calls=0
+    if not user or not pw:return found,[{'source':'The Racing API','error':'NO_CREDENTIAL'}]
+    session=requests.Session();session.auth=(user,pw)
+    def get(path,params=None):
+        nonlocal calls
+        family=path.split('/')[2]
+        if family in disabled or calls>=48:return None
+        calls+=1
+        try:
+            q=session.get('https://api.theracingapi.com'+path,params=params,timeout=25)
+            if q.status_code!=200:
+                errors.append({'source':'The Racing API','endpoint':family,'http':q.status_code})
+                if q.status_code in (401,402,403,429):disabled.add(family)
+                return None
+            return q.json()
+        except (requests.RequestException,ValueError) as e:
+            errors.append({'source':'The Racing API','endpoint':family,'error':type(e).__name__});return None
+    def rows(j):
+        if isinstance(j,list):return j
+        if isinstance(j,dict):
+            for k in ('results','races','racecards'):
+                if isinstance(j.get(k),list):return j[k]
+        return []
+    known={r['horse_id']:r for r in active};seen=set()
+    def accept(r):
+        if not isinstance(r,dict) or str(r.get('date') or '')[:10]>=TARGET:return
+        actual=r.get('result') if isinstance(r.get('result'),dict) else r
+        fact,why=E.full_race(actual,known)
+        if not fact:return
+        key=(fact['date'],fact['race_id'])
+        if key in seen:return
+        seen.add(key)
+        q={**actual,'date':fact['date'],'status':'final','source':'The Racing API authenticated final result','result_classification_source':'stage71_archive_only_validated','external_verification':{'source_url':fact['source'],'full_field_confirmed':True}}
+        if off(q) is not None:found[fact['date']].append(q)
+    for d in sorted(dates,reverse=True)[:12]:
+        for skip in range(0,250,50):
+            rr=rows(get('/v1/results',{'start_date':d,'end_date':d,'limit':50,'skip':skip}))
+            for r in rr:accept(r)
+            if len(rr)<50:break
+    needed={g['horse_id'] for review_rows in review.values() for g in review_gaps(review_rows)}
+    for hid in sorted(needed)[:20]:
+        rr=rows(get('/v1/horses/'+hid+'/results',{'end_date':PREV,'limit':50,'skip':0}))
+        for r in rr:
+            rid=r.get('race_id');d=str(r.get('date') or '')[:10]
+            if str(rid).startswith('rac_') and d<TARGET and (d in dates or not E.expected(known[hid],TARGET)):
+                full=get('/v1/results/'+str(rid))
+                if full:accept(full)
+    return found,errors
 def external_field(e):
     # Reviewed field payload has exact explicit result rows, never guessed rankings.
     r=e['result'];assert str(r.get('date'))[:10]==e['date'] and r.get('status')=='final'
@@ -276,10 +329,46 @@ def mirror(source_db,source_ref,db,ref,gaps,active):
             race,runs=f;data=(race,[x for x in runs if V.st(x)[0]!='NR'],m.get('race_name'),m.get('source_race_id'))
             dec.append({'race_id':rid,'status':merge_field(db,ref,data)})
     return dec
-def recover_fields(active,review_by_view,external,ev):
+def repair_existing_verified_field(db,ref,result):
+    # Apply independently verified outcome/metadata repairs only to a unique
+    # exact complete field. This covers HPR blockers even when form is already
+    # present and Kaggle download or provider pedigree is unavailable.
+    d=result['date'];co=result['course'];by={V.n(h['horse']):h for h in result['runners'] if S.state(h)[0]!='NR'}
+    exp={k:S.state(h) for k,h in by.items()}
+    if not rank_complete(exp):return 'HELD_INVALID_REVIEW_FIELD'
+    with sqlite3.connect(db) as c:
+        candidates=[]
+        for rid,cname in c.execute('select id,course from historical_races where race_date=?',(d,)):
+            if venue(cname)!=venue(co):continue
+            race,runs=get_full(c,rid);old={V.n(x[3]):x for x in runs if V.st(x)[0]!='NR'}
+            if len(old)!=len([x for x in runs if V.st(x)[0]!='NR']) or set(old)!=set(by):continue
+            if any(V.st(x)[0]!='UNKNOWN' and V.st(x)!=exp[k] for k,x in old.items()):continue
+            if any(V.conflict(V.aid(x),by[k]) for k,x in old.items()):continue
+            candidates.append((rid,race,old))
+        if not candidates:return 'NO_EXISTING_EXACT_FIELD'
+        if len(candidates)!=1:return 'HELD_AMBIGUOUS_EXISTING_FIELD'
+        rid,race,old=candidates[0];changed=0
+        for k,x in old.items():
+            h=by[k]
+            if V.st(x)[0]=='UNKNOWN':
+                c.execute('update historical_runs set finish_pos=?,outcome=? where race_id=? and runner_key=?',(exp[k][1],exp[k][0],rid,x[1]));changed+=1
+            if E.exact(V.aid(x),E.card(h)):
+                for column,i,field in (('sire',17,'sire'),('dam',18,'dam'),('horse_source_id',2,'horse_id')):
+                    if blank(x[i]) and h.get(field):
+                        c.execute('update historical_runs set '+column+'=? where race_id=? and runner_key=?',(h[field],rid,x[1]));changed+=1
+        metadata=(('race_type',3,result.get('type') or result.get('race_type')),('surface',4,result.get('surface')),('going',6,result.get('going')))
+        cols={r[1] for r in c.execute('pragma table_info(historical_races)')}
+        for column,i,value in metadata:
+            if column in cols and blank(race[i]) and value:
+                c.execute('update historical_races set '+column+'=? where id=?',(value,rid));changed+=1
+        assert c.execute('pragma quick_check').fetchone()[0]=='ok' and not c.execute('pragma foreign_key_check').fetchone()
+        c.commit()
+    return 'REPAIRED_EXACT_EXISTING_FIELD' if changed else 'ALREADY_PRESENT'
+def recover_fields(active,review_by_view,external,ev,cutoff):
     dates={r['expected'] for g in review_by_view.values() for r in review_gaps(g) if r.get('expected') and r['expected']<TARGET}
     dates|={e['date'] for e in ev.get('fields',[]) if e['date']<TARGET}
     dates|={d for d in read(DB/'trial-state.json',{}).get('hpr_retry_dates',[]) if BASE>=d}
+    dates={d for d in dates if d and d<cutoff}
     out=[];requests=[]
     if not dates:return out,requests
     source=None
@@ -291,6 +380,12 @@ def recover_fields(active,review_by_view,external,ev):
         groups,meta={},{};requests.append({'stage':'PINNED_KAGGLE','error':type(e).__name__})
     rich=V.archives(DATA,dates)
     candidates=C.defaultdict(list)
+    # Run exact existing-field repairs independently of pinned-source availability.
+    for d in sorted(dates):
+        for r in [*external.get(d,[]),*(external_field(e) for e in ev.get('fields',[]) if e['date']==d)]:
+            for v in VIEWS:
+                status=repair_existing_verified_field(DB/v/'candidate.sqlite',DB/v/'candidate-reference.csv',r)
+                if status not in ('NO_EXISTING_EXACT_FIELD','ALREADY_PRESENT'):out.append({'view':v,'date':d,'course':r['course'],'status':status})
     for d in dates:
         rows=[*external.get(d,[]),*(r for r,af in rich.get(d,[])),*(external_field(e) for e in ev.get('fields',[]) if e['date']==d)]
         for rid,variants in groups.items():
@@ -368,7 +463,14 @@ def scoped_ingest(final,ev,day):
         if p.stem<day and p.stem!=PREV:shutil.copy2(p,root/'racing-results'/p.name)
     if final is not None:dump(root/'racing-results'/(PREV+'.json'),{'date':PREV,'results':final})
     results=S.build(root,day);dump(REPORT/'recent-ingestion-build.json',results)
-    return {view:S.append(DB/view/'candidate.sqlite',DB/view/'candidate-reference.csv',day,root=root) for view in VIEWS}
+    out={}
+    for view in VIEWS:
+        db=DB/view/'candidate.sqlite';ref=DB/view/'candidate-reference.csv'
+        with sqlite3.connect(db) as c:latest=c.execute('select max(race_date) from historical_races').fetchone()[0]
+        if latest>=day:
+            out[view]=[{'status':'PREVIOUS_FINAL_CHECKPOINT_RETAINED','through':latest}]
+        else:out[view]=S.append(db,ref,day,root=root)
+    return out
 def selftest():
     assert rank_complete({'a':('FINISHED',1),'b':('FINISHED',2),'c':('FINISHED',2),'d':('FINISHED',4),'e':('REF',None)})
     assert not rank_complete({'a':('FINISHED',1),'b':('FINISHED',2),'c':('FINISHED',2),'d':('FINISHED',3)})
@@ -395,6 +497,9 @@ def run():
     if after_last:dates.add(PREV)
     dates|={d for d in old.get('hpr_retry_dates',[]) if d<TARGET}
     ext,ext_errors=fetch_external(dates,cache)
+    official,official_errors=fetch_racing_api(dates,active,pre)
+    for d,rr in official.items():ext[d].extend(rr)
+    ext_errors+=official_errors
     finals,held,outcomes=monday_results(previous,ext,ev) if after_last else ([],[{'reason':'MONDAY_RACING_IN_PROGRESS','last_off':last_off.isoformat()}],{})
     all_final=after_last and not held
     for r in ov:
@@ -402,7 +507,17 @@ def run():
             s=outcomes.get(r['horse_id'])
             r['status']='RAN_MONDAY' if s and s not in ('NR','ABANDONED','UNKNOWN') else 'VERIFIED_MONDAY_NONSTARTER' if s in ('NR','ABANDONED') else 'RESULT_UNRESOLVED'
     # Prevent stale last_run=old value after a verified Monday start from driving recovery.
-    effective=[{**r,'last_run':1} if all_final and outcomes.get(r['horse_id']) not in (None,'NR','ABANDONED','UNKNOWN') else dict(r) for r in active]
+    first=read(DB/'trial-tuesday-initial.json',{})
+    for r in active:first.setdefault(r['horse_id'],{'last_run':r.get('last_run'),'expected':E.expected(r,TARGET)})
+    dump(DB/'trial-tuesday-initial.json',first)
+    effective=[]
+    for r in active:
+        card=dict(r);o=outcomes.get(r['horse_id'])
+        if all_final and o not in (None,'NR','ABANDONED','UNKNOWN'):card['last_run']=1
+        elif all_final and o in ('NR','ABANDONED') and E.expected(r,TARGET)==PREV:
+            prior=first[r['horse_id']]
+            if prior.get('expected') and prior['expected']<PREV:card['last_run']=prior['last_run']
+        effective.append(card)
     # Earlier historical recovery excludes Monday unless full terminal census is verified.
     cutoff=TARGET if all_final else PREV
     ingest=scoped_ingest(finals if all_final else None,ev,cutoff)
@@ -412,7 +527,7 @@ def run():
     for v,o in ((VIEWS[0],VIEWS[1]),(VIEWS[1],VIEWS[0])):
         actions+=mirror(DB/o/'candidate.sqlite',DB/o/'candidate-reference.csv',DB/v/'candidate.sqlite',DB/v/'candidate-reference.csv',review_gaps(review[v]),effective)
     review={v:audit(DB/v/'candidate.sqlite',DB/v/'candidate-reference.csv',effective,ov,all_final,ev)[0] for v in VIEWS}
-    dec,requests=recover_fields(effective,review,ext,ev);actions+=dec
+    dec,requests=recover_fields(effective,review,ext,ev,cutoff);actions+=dec
     review={v:audit(DB/v/'candidate.sqlite',DB/v/'candidate-reference.csv',effective,ov,all_final,ev)[0] for v in VIEWS}
     # Complete exact Monday field and outcome verification in each view.
     expected={(venue(r['course']),V.n(h['horse'])):S.state(h) for r in finals for h in r['runners'] if S.state(h)[0]!='NR'} if all_final else {}
@@ -436,6 +551,7 @@ def run():
     state.update(status='FORM_READY' if all_final and all(x['complete'] for x in monday.values()) and not any(gaps.values()) and all(x['status'] in ('RAN_MONDAY','VERIFIED_MONDAY_NONSTARTER') for x in ov) else 'AWAITING_RESULTS' if not all_final else 'TARGETED_RECOVERY_REQUIRED',overlap=ov,monday_final_races=len(finals),monday_pending=held,monday=monday,form_gaps={v:len(g) for v,g in gaps.items()},form_status={v:dict(C.Counter(r['status'] for r in rr)) for v,rr in review.items()},actions=actions,external_errors=ext_errors)
     state['history_changed']=any(initial[v]!=(sha(DB/v/'candidate.sqlite'),sha(DB/v/'candidate-reference.csv')) for v in VIEWS)
     state['hpr_retry_dates']=old.get('hpr_retry_dates',[])
+    state['card_census_scope']='Fresh paginated provider cards plus retained Monday archive; independent fixture census is not asserted unless reviewed fixture evidence is available.'
     dump(REPORT/'review-requests.json',requests);dump(REPORT/'state.json',state);dump(DB/'trial-state.json',state)
     # Score the actual latest verified Tuesday identities; retain raw declarations for audit.
     dump(W/'effective-cards.json',{**z,'runners':[r for r in z['runners'] if r['date']!=TARGET]+effective})
