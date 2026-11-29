@@ -216,6 +216,6 @@ def main():
     held_other=[{'horse':profiles[k],'invalid_events':bad.get(k,[]),'status':report_byhash.get(digest(k),{}).get('status')} for k in affected-target_keys if report_byhash.get(digest(k),{}).get('status','').startswith('QUARANTINE')]
     summary={'target':TARGET,'status':'HPR_READY' if not requests else 'HPR_RECOVERY_REQUIRED','views':coverage,'affected':len(affected),'old_rows':orig['total_rows'],'old_ledger_sha256':orig['ledger_sha256'],'new_rows':total,'changes':counts,'replay':why,'scan':scan,'non_target_quarantines':held_other,'original_preserved':True,'idempotent':True}
     dump('hpr-summary.json',summary);dump('hpr-review-requests.json',requests);dump('candidate-hpr-revisions.json',proposals)
-    status.update(hpr=summary,status=summary['status']);dump('state.json',status)
+    # Final readiness is decided by the controller after both feature audits.
     print('STAGE239_HPR',json.dumps(summary),flush=True)
 if __name__=='__main__':main()
