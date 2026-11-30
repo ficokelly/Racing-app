@@ -1,0 +1,256 @@
+name: Stage246C - Tuesday six exact existing Rules references
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/stage246c-tuesday-six-reference-repairs.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: stage239-tuesday-2026-12-01
+  cancel-in-progress: false
+jobs:
+  repair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_RUN: '46499502642'
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      TARGET_DAY: '2026-12-01'
+      ASKED_DATE: '2026-12-01'
+      RACING_API_USERNAME: ${{ secrets.RACING_API_USERNAME }}
+      RACING_API_PASSWORD: ${{ secrets.RACING_API_PASSWORD }}
+      PUNTERSEDGE_API_KEY: ${{ secrets.PUNTERSEDGE_API_KEY }}
+    steps:
+      - name: One-day Irish time guard
+        id: date
+        run: |
+          set -euo pipefail
+          if [ "$(TZ=Europe/Dublin date +%F)" = 2026-11-30 ] && [ "$(TZ=Europe/Dublin date +%H)" -ge 09 ]; then
+            echo 'trial=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'trial=false' >> "$GITHUB_OUTPUT"
+            echo 'Trial deliberately disabled outside Monday 30 November 2026 from 09:00 Irish time.'
+          fi
+      - uses: actions/checkout@v4
+        if: steps.date.outputs.trial == 'true'
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        if: steps.date.outputs.trial == 'true'
+        with:
+          python-version: '3.11'
+      - name: Refresh Tuesday cards and install pinned recovery dependencies
+        if: steps.date.outputs.trial == 'true'
+        run: |
+          set -euo pipefail
+          python collect-racecards.py
+          pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7'
+      - name: Restore exact approved Tuesday checkpoint
+        id: restore
+        if: steps.date.outputs.trial == 'true'
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          w=stage239-work
+          mkdir -p "$w"/{sealed,restored,evidence,prior}
+          id="$SOURCE_RUN"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and (.path==".github/workflows/stage239-tuesday-recovery-trial.yml" or .path==".github/workflows/stage246a-tuesday-price-repair.yml" or .path==".github/workflows/stage246b-tuesday-existing-field-repair.yml" or .path==".github/workflows/stage246c-tuesday-six-reference-repairs.yml")' >/dev/null
+          gh run download "$id" --repo "$GITHUB_REPOSITORY" --name "stage239-recovery-$id" --dir "$w/prior"
+          cp "$w/prior/checkpoint-manifest.json" "$w/evidence/manifest.json"
+          cp "$w/prior/checkpoint-receipt.json" "$w/evidence/backup-receipt.json"
+          python - <<'PY'
+          import json,pathlib as P,os,re,subprocess
+          w=P.Path('stage239-work');e=w/'evidence';repo=os.environ['GITHUB_REPOSITORY']
+          m=json.loads((e/'manifest.json').read_text());r=json.loads((e/'backup-receipt.json').read_text())
+          assert set(m['views'])=={'shared','g5-stage167'} and m.get('production_changed') is False
+          if m['schema']=='stage238d-candidate-v1':
+              assert m['target_exclusive']=='2026-11-30' and m['status']=='MONDAY_THREE_REFUSALS_REPAIRED_CANDIDATE_NOT_DEPLOYED'
+              assert all(x['through']=='2026-11-29' for x in m['views'].values())
+              assert r['tag'].startswith('stage238d-history-46292321767-')
+          else:
+              assert m['schema']=='stage239-history-v1' and m['target_exclusive']=='2026-12-01'
+              assert r['tag'].startswith('stage239-trial-2026-12-01-')
+          assert r['status']=='ENCRYPTED_DRAFT_BACKUP_SAVED'
+          rel=json.loads(subprocess.check_output(['gh','api',f'repos/{repo}/releases/{int(r["release_id"])}'],text=True))
+          assert rel['draft'] is True and rel['tag_name']==r['tag'] and not rel.get('published_at')
+          assets={a['name']:a for a in rel['assets']}
+          assert {k:v['size'] for k,v in assets.items()}==r['encrypted_assets']
+          assert 'SHA256SUMS' in assets and len(assets)>1
+          for name,a in assets.items():
+              assert name=='SHA256SUMS' or re.fullmatch(r'history\.tar\.gz\.gpg\.part-[0-9]{3}',name)
+              with (w/'sealed'/name).open('wb') as f:subprocess.run(['gh','api',f'repos/{repo}/releases/assets/{int(a["id"])}','-H','Accept: application/octet-stream'],stdout=f,check=True)
+              assert (w/'sealed'/name).stat().st_size==a['size']
+          (w/'checkpoint-input-receipt.json').write_text(json.dumps(r))
+          PY
+          (cd "$w/sealed" && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage239-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          cat "$w"/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$w/restored"
+          python - <<'PY'
+          import hashlib,json,pathlib as P,sqlite3
+          w=P.Path('stage239-work');m=json.loads((w/'evidence/manifest.json').read_text())
+          assert json.loads((w/'restored/manifest.json').read_text())==m
+          for view,v in m['views'].items():
+              for file,k in [('candidate.sqlite','database_sha256'),('candidate-reference.csv','reference_sha256')]:
+                  p=w/'restored'/view/file
+                  with p.open('rb') as f:assert hashlib.file_digest(f,'sha256').hexdigest()==v[k]
+              with sqlite3.connect((w/'restored'/view/'candidate.sqlite').resolve().as_uri()+'?mode=ro',uri=True) as c:
+                  assert c.execute('pragma quick_check').fetchall()==[('ok',)]
+                  assert c.execute('select max(race_date),count(*) from historical_races').fetchone()==(v['through'],v['races'])
+                  assert v['through']<'2026-12-01'
+          # Latest report can carry retry dates even when the underlying encrypted
+          # history did not change. Only target-matched derived state is copied.
+          p=w/'prior/state.json'
+          if p.is_file():
+              z=json.loads(p.read_text())
+              if z.get('target')=='2026-12-01':
+                  old=w/'restored/trial-state.json';q=json.loads(old.read_text()) if old.is_file() else {}
+                  q['hpr_retry_dates']=z.get('hpr_retry_dates',q.get('hpr_retry_dates',[]));old.write_text(json.dumps(q))
+          print('STAGE239_CHECKPOINT_RESTORED',m['schema'],flush=True)
+          PY
+          rm -rf "$w/sealed"
+      - name: Verify and repair only six existing dated Rules references
+        id: recover
+        if: steps.restore.outcome == 'success'
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import collections as C, csv, sqlite3, json, subprocess
+          from scripts import stage239_trial_recovery as T
+          V,E=T.V,T.E
+          cases=json.loads("[[\"2026-11-04\",\"nottingham\",\"1523\",\"hrs_44975511\",\"946939\",\"GB\",\"flat\",\"Handicap\",\"Venetian Lion|Dhahabi|Hot Cash|Al Jolson|Cogitate|Susie Sioux|Callisto Dream|Physique|Zowal|Wyld Bill|Thunder Roar|Mertoun|Talis Evolvere|Coolree\",[\"https://www.racingpost.com/results/40/nottingham/2026-11-04/930686/\",\"https://www.sportinglife.com/racing/meeting/2026-11-04/nottingham/122380\"]],[\"2026-11-06\",\"aintree\",\"1605\",\"hrs_46108153\",\"947294\",\"GB\",\"hurdle\",\"Gamble Responsibly At BetMGM Handicap Hurdle\",\"Secret Vino|Limier d'Arthel|Knight Templar|Mia Sunshine|Itsinthename|Quaviste|Rewired|Inappropriate|Word For Word|Whiskeywealth\",[\"https://www.racingpost.com/results/32/aintree/2026-11-06/932276/\",\"https://www.sportinglife.com/racing/meeting/2026-11-06/aintree/122418\"]],[\"2026-11-06\",\"fontwell\",\"1435\",\"hrs_24867115\",\"947278\",\"GB\",\"hurdle\",\"Gary Wrights Big 40th Birthday Celebration Handicap Hurdle\",\"Fire Flyer|Motazzen|Lynx De Thaix|So You Know|The Bellhop|Paso Doble|Donnie Azoff|He's A Latchico\",[\"https://www.racingpost.com/results/20/fontwell/2026-11-06/930501/\",\"https://www.sportinglife.com/racing/results/2026-11-06/fontwell/947278/gary-wrights-big-40th-birthday-celebration-handicap-hurdle\"]],[\"2026-11-04\",\"chepstow\",\"1610\",\"hrs_17394540408\",\"946955\",\"GB\",\"nhflat\",\"Dunraven Open National Hunt Flat Race\",\"Don't Panic|Uncle Cc|Magimax|Bears Socks|Barton Pass|I Never Said|Ramblingamblinman|Smoke And Fire|Smooth Landing|Mood Music|Dare Me|Yellow N Red|Magic Metallurgy\",[\"https://www.racingpost.com/results/12/chepstow/2026-11-04/930473/\",\"https://www.sportinglife.com/racing/results/2026-11-04/chepstow/946955/dunraven-open-nh-flat-race-gbb-race\"]],[\"2026-11-03\",\"sedgefield\",\"1319\",\"hrs_55454189\",\"946726\",\"GB\",\"hurdle\",\"Green Howards Museum Richmond Juvenile Hurdle\",\"Jambearee|Flawless Fusion|Moment Of Light|Contemplation|Gwen's Girl|Captain Bruce|Al Qatem|Two Steppin\",[\"https://www.racingpost.com/results/57/sedgefield/2026-11-03/930455/\",\"https://www.racingtv.com/results/2026-11-03/sedgefield/1319\"]],[\"2026-11-04\",\"wexford\",\"1300\",\"hrs_17391510493\",\"946897\",\"IRELAND\",\"hurdle\",\"Racing TV Free Trial For A Month Maiden Hurdle\",\"Palinca|Zara's Dream|Timandi|East Wall|Gregwell|Mrs Wright|Midnight Reign|Trinity Belle|Soleil d'Aure|That's It Girl|Melody d'Arc|Vinted Vinnie|Rossie Girl|A Poets Day Out\",[\"https://www.racingpost.com/results/201/wexford/2026-11-04/932389/\",\"https://www.sportinglife.com/racing/meeting/2026-11-04/wexford/122373\"]]]")
+          ev=T.evidence()
+          z,active,target,previous,errors=T.card_snapshot()
+          assert not errors and previous, errors
+          ov=T.overlap(active,previous)
+          old=T.read(T.W/'prior/state.json')
+          assert old['target']==T.TARGET and not old.get('score_ready')
+          before={v:T.audit(T.DB/v/'candidate.sqlite',T.DB/v/'candidate-reference.csv',active,ov,False,ev)[0] for v in T.VIEWS}
+          cards={r['horse_id']:r for r in active}
+          actions=[];held=[]
+          for day,course,clock,hid,sourceid,region,typ,title,order,sources in cases:
+              rid='STAGE65L|'+day+'|'+course+'|'+clock
+              st={V.n(h):('FINISHED',i) for i,h in enumerate(order.split('|'),1)}
+              assert T.rank_complete(st)
+              if hid not in cards:
+                  held.append({'race_id':rid,'reason':'NOT_ACTIVE_ON_REFRESH'});continue
+              card=cards[hid]
+              if E.expected(card,T.TARGET)!=day or V.n(card['horse']) not in st:
+                  held.append({'race_id':rid,'reason':'DECLARATION_OR_EXPECTED_DATE_CHANGED'});continue
+              # Compare current archive with the actual prior checkpoint's pinned repository tree.
+              def exact(r):
+                  return T.venue(r.get('course'))==T.venue(course) and T.off(r)==int(clock[:2])*60+int(clock[2:]) and T.states(r['runners'])==st and T.S.trusted(r)
+              try:
+                  pinned=json.loads(subprocess.check_output(['git','show','f06563df234f295a20bb5e9fb1169f143cdbcffa:data/racing-results/'+day+'.json'],text=True))
+                  aa=[r for r in T.A.day_arch(T.DATA,day) if exact(r)]
+                  pp=[r for r in pinned['results'] if exact(r)]
+              except Exception as exc:
+                  held.append({'race_id':rid,'reason':'PINNED_ARCHIVE_UNAVAILABLE','detail':type(exc).__name__});continue
+              if len(aa)!=1 or len(pp)!=1 or V.digest(aa[0])!=V.digest(pp[0]):
+                  held.append({'race_id':rid,'reason':'ARCHIVE_FULL_FIELD_OR_HASH_CONFLICT','current_matches':len(aa),'pinned_matches':len(pp)});continue
+              source=aa[0]
+              for v in T.VIEWS:
+                  db=T.DB/v/'candidate.sqlite';ref=T.DB/v/'candidate-reference.csv'
+                  with sqlite3.connect(db) as c:
+                      full=T.get_full(c,rid)
+                      if not full:
+                          held.append({'view':v,'race_id':rid,'reason':'EXACT_EXISTING_RACE_NOT_FOUND'});continue
+                      race,rr=full;by={V.n(x[3]):x for x in rr if V.st(x)[0]!='NR'}
+                      if race[1]!=day or T.venue(race[2])!=T.venue(course) or len(by)!=len([x for x in rr if V.st(x)[0]!='NR']) or {k:V.st(x) for k,x in by.items()}!=st:
+                          held.append({'view':v,'race_id':rid,'reason':'EXISTING_FULL_FIELD_CONFLICT'});continue
+                      if not E.exact(card,V.aid(by[V.n(card['horse'])])):
+                          held.append({'view':v,'race_id':rid,'reason':'TARGET_IDENTITY_CONFLICT'});continue
+                      matches=[r[0] for r in c.execute('select id,course from historical_races where race_date=?',(day,)) if T.venue(r[1])==T.venue(course) and {V.n(x[3]):V.st(x) for x in T.get_full(c,r[0])[1] if V.st(x)[0]!='NR'}==st]
+                      if matches!=[rid]:
+                          held.append({'view':v,'race_id':rid,'reason':'DUPLICATE_OR_AMBIGUOUS_EXISTING_FIELD','matches':matches});continue
+                      allowed={'nhflat':{'nhflat','nationalhuntflat','nhf'},'hurdle':{'hurdle'},'flat':{'flat'}}[typ]
+                      if V.n(race[3]).lower() not in allowed or T.R.region(race[2])!=region:
+                          held.append({'view':v,'race_id':rid,'reason':'RACE_TYPE_OR_REGION_CONFLICT','existing':race[3]});continue
+                      oldref=T.refmap(ref).get(rid)
+                      if oldref and (oldref.get('date') not in ('',None,day) or (oldref.get('course') and T.venue(oldref['course'])!=T.venue(course)) or 'pointtopoint' in V.n(oldref.get('race_name')).lower() or oldref.get('region_scope','').upper() not in ('',region,'UNKNOWN','UNCLASSIFIED')):
+                          held.append({'view':v,'race_id':rid,'reason':'EXISTING_REFERENCE_CONFLICT','reference':oldref});continue
+                      fields,_=V.refs(ref)
+                      entry={'stage2_race_id':rid,'date':day,'course':race[2],'race_type':race[3],'race_name':source.get('race_name') or source.get('race_title') or title,'region_scope':region,'source_race_id':sourceid}
+                      if 'pointtopoint' in V.n(entry['race_name']).lower():
+                          held.append({'view':v,'race_id':rid,'reason':'EXCLUDED_RACE_TYPE'});continue
+                      if not oldref:V.write_refs(ref,fields,[entry])
+                      elif not T.eligible_ref(oldref):
+                          tmp=ref.with_suffix('.tmp')
+                          with ref.open(encoding='utf-8-sig',newline='') as f,tmp.open('w',encoding='utf8',newline='') as o:
+                              rd=csv.DictReader(f);wr=csv.DictWriter(o,fieldnames=rd.fieldnames);wr.writeheader()
+                              for row in rd:
+                                  if row['stage2_race_id']==rid:row['region_scope']=region
+                                  wr.writerow(row)
+                          tmp.replace(ref)
+                      assert T.eligible_ref(T.refmap(ref)[rid])
+                      assert c.execute('pragma quick_check').fetchone()[0]=='ok' and not c.execute('pragma foreign_key_check').fetchone()
+                      actions.append({'view':v,'horse_id':hid,'race_id':rid,'status':'VERIFIED_EXISTING_RULES_REFERENCE','original_reference':oldref,'reference':T.refmap(ref)[rid],'existing_field_sha256':V.digest(full),'archive_sha256':V.digest(source),'sources':sources,'date':day,'verified_by':'external_review'})
+          after={v:T.audit(T.DB/v/'candidate.sqlite',T.DB/v/'candidate-reference.csv',active,ov,False,ev)[0] for v in T.VIEWS}
+          for v,rr in after.items():T.dump(T.REPORT/(v+'-form-review.json'),rr)
+          gaps={v:T.review_gaps(rr) for v,rr in after.items()}
+          remaining=[{'view':v,'horse':r['horse'],'horse_id':r['horse_id'],'date':r['expected'],'reason':r['status']} for v,rr in gaps.items() for r in rr]
+          old.update(status='TARGETED_FORM_REPAIR_CANDIDATE',score_ready=False,card_collected_at=z['collected_at'],active_runners=len(active),races=len(target),overlap=ov,form_gaps={v:len(rr) for v,rr in gaps.items()},form_status={v:dict(C.Counter(r['status'] for r in rr)) for v,rr in after.items()})
+          T.dump(T.REPORT/'state.json',old)
+          T.dump(T.REPORT/'review-requests.json',remaining+held)
+          T.dump(T.REPORT/'targeted-six-reference-repairs.json',{'actions':actions,'held':held,'before':{v:len(T.review_gaps(rr)) for v,rr in before.items()},'after':old['form_gaps'],'target_readback':{v:[r for r in rr if r['horse_id'] in {x[3] for x in cases}] for v,rr in after.items()},'production_changed':False})
+          print('STAGE246C_TARGETED_GAPS',old['form_gaps'],actions,held,flush=True)
+          PY
+      - name: Create or reuse private history checkpoint
+        id: checkpoint
+        if: always() && steps.restore.outcome == 'success' && steps.recover.outcome == 'success'
+        run: python scripts/stage239_trial_publish.py checkpoint
+      - name: Encrypt changed checkpoint and verify round-trip
+        if: always() && steps.checkpoint.outputs.save == 'true'
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          w=stage239-work
+          mkdir -p "$w/sealed"
+          export GNUPGHOME="$RUNNER_TEMP/stage239-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          tar -C "$w/restored" -cf - . | gzip -1 > "$w/history.tar.gz"
+          expected=$(sha256sum "$w/history.tar.gz" | cut -d' ' -f1)
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --cipher-algo AES256 --s2k-mode 3 --s2k-digest-algo SHA512 --compress-algo none --output "$w/history.tar.gz.gpg" --symmetric "$w/history.tar.gz" 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          actual=$(gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$w/history.tar.gz.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE" | sha256sum | cut -d' ' -f1)
+          test "$expected" = "$actual"
+          split -b 900M -d -a 3 "$w/history.tar.gz.gpg" "$w/sealed/history.tar.gz.gpg.part-"
+          (cd "$w/sealed" && sha256sum history.tar.gz.gpg.part-* > SHA256SUMS)
+          rm -f "$w/history.tar.gz" "$w/history.tar.gz.gpg"
+      - name: Store checkpoint in non-public encrypted draft
+        if: always() && steps.checkpoint.outputs.save == 'true'
+        run: |
+          set -euo pipefail
+          tag="stage239-trial-2026-12-01-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" stage239-work/sealed/history.tar.gz.gpg.part-* stage239-work/sealed/SHA256SUMS --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" --title "Encrypted Stage239 trial checkpoint $tag" --notes 'Internal encrypted history checkpoint; never publish this draft. Contains no plaintext licensed datasets.'
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s --arg t "$tag" '[.[][] | select(.tag_name==$t)] | if length==1 then .[0] else error("Draft release lookup failed") end' > stage239-work/release.json
+          python - <<'PY'
+          import json,pathlib as P
+          w=P.Path('stage239-work');r=json.loads((w/'release.json').read_text())
+          assert r['draft'] and not r.get('published_at')
+          files={p.name:p.stat().st_size for p in (w/'sealed').iterdir() if p.is_file()}
+          assert files=={a['name']:a['size'] for a in r['assets'] if a['state']=='uploaded'}
+          receipt={'status':'ENCRYPTED_DRAFT_BACKUP_SAVED','release_id':r['id'],'tag':r['tag_name'],'encrypted_assets':files,'production_changed':False}
+          P.Path('stage239-output/checkpoint-receipt.json').write_text(json.dumps(receipt,indent=2))
+          print('STAGE239_ENCRYPTED_CHECKPOINT_VERIFIED',r['tag_name'],flush=True)
+          PY
+      - name: Persist recovery evidence before expensive scoring
+        if: always() && steps.date.outputs.trial == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage239-recovery-${{ github.run_id }}
+          path: stage239-output/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Remove private restored files
+        if: always()
+        run: rm -rf stage239-work "$RUNNER_TEMP/stage239-gnupg"
