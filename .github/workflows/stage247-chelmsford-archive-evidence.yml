@@ -1,0 +1,102 @@
+name: Stage247Y - Chelmsford archived declaration identity recovery
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/stage247-chelmsford-archive-evidence.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: stage247-chelmsford-archive-readonly
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Validate two exact archived result fields and locate pre-off identities
+        run: |
+          python - <<'PY'
+          import datetime as D, pathlib as P, subprocess, json, hashlib, re, collections
+          from zoneinfo import ZoneInfo
+          day='2026-11-26'
+          target='2026-12-02'
+          def norm(s):return re.sub(r'[^a-z0-9]','',str(s or '').lower())
+          def chelmsford(s):return norm(s) in ('chelmsford','chelmsfordcity','chelmsfordaw','chelmsfordcityaw')
+          def digest(x):return hashlib.sha256(json.dumps(x,sort_keys=True,separators=(',',':'),default=str).encode()).hexdigest()
+          def read(p):return json.loads(P.Path(p).read_text())
+          cases=[
+            ('19:30',['Bad Habits'],['Bad Habits','Oh So Perfect','Tam Lin','Splinterwood','Honey Dale','Rovinia','Fistral Beach','Rogue Federation','Nubough','Amaysmont','Grand Citadel','The Organiser'],['https://www.racingpost.com/results/1083/chelmsford-aw/2026-11-26/931872/','https://www.racingtv.com/results/2026-11-26/chelmsford-city/1930']),
+            ('17:00',['Mehmar','Mariselle'],['Dashing Donkey','Due Date','Mehmar',"He's An Angel",'No Claims Bonus','Mariselle','Candy Warhol','Solid Bond','Sir Rodneyredblood','Society Charm','Shining Guest'],['https://www.racingpost.com/results/1083/chelmsford-aw/2026-11-26/933633/','https://m.attheraces.com/festivals/national/racecard-popup/Chelmsford-City/26-November-2026/1700'])]
+          results=read('data/racing-results/'+day+'.json')['results']
+          current=read('data/racecards.json').get('runners',[])
+          proofs=[]
+          for clock,targets,order,sources in cases:
+              wanted={norm(h):i for i,h in enumerate(order,1)}
+              cutoff=D.datetime.fromisoformat(day+'T'+clock+':00').replace(tzinfo=ZoneInfo('Europe/Dublin'))
+              report={'date':day,'time':clock,'targets':targets,'sources':sources}
+              matches=[]
+              for r in results:
+                  if norm(r.get('course'))!='chelmsfordcity' or r.get('off_dt','')[11:16]!=clock or r.get('status')!='final' or r.get('source')!='verified PuntersEdge final results' or not r.get('external_verification',{}).get('full_field_confirmed'):continue
+                  actual={norm(h['horse']):h.get('position') for h in r['runners'] if h.get('status')!='scratched'}
+                  if actual==wanted and len(actual)==sum(h.get('status')!='scratched' for h in r['runners']):matches.append(r)
+              if len(matches)!=1:
+                  proofs.append({**report,'status':'ARCHIVE_FIELD_MISMATCH','matches':len(matches)});continue
+              report['archive_sha256']=digest(matches[0])
+              report['verified_finishers']=len(wanted)
+              candidates=[]
+              def consider(field,stamp,commit):
+                  try:
+                      if D.datetime.fromisoformat(str(stamp).replace('Z','+00:00'))>=cutoff:return
+                  except (ValueError,TypeError):return
+                  by={norm(h.get('horse')):h for h in field if norm(h.get('horse')) in wanted}
+                  if set(by)!=set(wanted) or len(by)!=sum(norm(h.get('horse')) in wanted for h in field):return
+                  if not all(h.get('horse_id') and h.get('sire') and h.get('dam') and h.get('race_id') for h in by.values()):return
+                  if len({h['horse_id'] for h in by.values()})!=len(by) or len({h['race_id'] for h in by.values()})!=1:return
+                  target_checks={}
+                  for name in targets:
+                      h=by[norm(name)]
+                      latest=[x for x in current if x.get('date')==target and norm(x.get('horse'))==norm(name)]
+                      target_checks[name]=len(latest)==1 and all(norm(h.get(k))==norm(latest[0].get(k)) and bool(latest[0].get(k)) for k in ('horse_id','sire','dam'))
+                  candidates.append({'source_commit':commit,'source_asof':stamp,'field_sha256':digest(field),'identity_sha256':digest(sorted((k,h['horse_id'],norm(h['sire']),norm(h['dam'])) for k,h in by.items())),'target_identity_checks':target_checks,'historical_race_id':next(iter(by.values()))['race_id']})
+              p=P.Path('data/stage178-history-evidence')/(day+'.json')
+              if p.exists():
+                  for e in read(p).get('races',[]):
+                      key=e.get('key',[])
+                      if len(key)==3 and key[0]==day and chelmsford(key[1]) and e.get('source_commit'):
+                          consider(e.get('declared_field',[]),e.get('source_asof'),e['source_commit'])
+              if not candidates:
+                  # Inspect both historical card streams, including their archived snapshots,
+                  # without ever treating a post-off collection as a pre-off declaration.
+                  for path in ('data/racecards-archive.json','data/racecards.json'):
+                      commits=subprocess.check_output(['git','log','-n','250','--format=%H','--before='+cutoff.isoformat(),'--since='+(cutoff-D.timedelta(days=7)).isoformat(),'--',path],text=True).splitlines()
+                      for commit in commits:
+                          try:doc=json.loads(subprocess.check_output(['git','show',commit+':'+path],stderr=subprocess.DEVNULL))
+                          except (subprocess.CalledProcessError,ValueError):continue
+                          by=collections.defaultdict(list)
+                          for h in doc.get('runners',[]):
+                              if h.get('date')==day and chelmsford(h.get('course')) and h.get('race_id'):by[h['race_id']].append(h)
+                          for field in by.values():consider(field,doc.get('collected_at'),commit+':'+path)
+                      if candidates:break
+              sigs={x['identity_sha256'] for x in candidates}
+              if len(sigs)!=1:
+                  report.update(status='NO_UNIQUE_PREOFF_IDENTITY_FIELD',candidate_count=len(candidates))
+              else:
+                  proof=candidates[0];report.update(status='PREOFF_FIELD_VERIFIED' if all(proof['target_identity_checks'].values()) else 'TARGET_CARD_IDENTITY_CHECK_REQUIRED',proof=proof)
+              proofs.append(report)
+          out={'target':target,'mode':'READ_ONLY_NO_CHECKPOINT_MUTATION','production_changed':False,'proofs':proofs}
+          P.Path('stage247y-output').mkdir(exist_ok=True)
+          P.Path('stage247y-output/chelmsford-evidence.json').write_text(json.dumps(out,indent=2))
+          print('STAGE247Y_RESULT',json.dumps(out),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage247y-evidence-${{ github.run_id }}
+          path: stage247y-output/
+          if-no-files-found: error
+          retention-days: 7
