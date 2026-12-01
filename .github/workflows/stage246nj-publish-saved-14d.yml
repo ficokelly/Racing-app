@@ -1,0 +1,146 @@
+name: Stage246NJ - Publish saved Combined 14D paper snapshot
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage246nj-publish-saved-14d.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: stage239-tuesday-2026-12-01
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONPATH: .:scripts
+      RACING_API_USERNAME: ${{ secrets.RACING_API_USERNAME }}
+      RACING_API_PASSWORD: ${{ secrets.RACING_API_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Restore exact completed forecast artifact (no model scoring)
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/46603369897" | jq -e '.status=="completed" and .conclusion=="failure" and .head_branch=="main" and .path==".github/workflows/stage246nh-priority-combined-14d.yml"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/15471769979" | jq -e '.name=="stage239-trial-46603369897" and .expired==false and .digest=="sha256:83e56329d07fcb4a0aac0c72d606c18610a0a87feed00023fd684858f0fcd372"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/15471769979/zip" > /tmp/priority-paper.zip
+          echo "83e56329d07fcb4a0aac0c72d606c18610a0a87feed00023fd684858f0fcd372  /tmp/priority-paper.zip" | sha256sum --check
+          mkdir -p stage246nj-report stage246nj-source
+          unzip -q /tmp/priority-paper.zip -d stage246nj-source
+      - name: Refresh declarations and verify saved snapshot
+        run: |
+          set -euo pipefail
+          python collect-racecards.py
+          python - <<'PY'
+          import json,hashlib,datetime as D,pathlib as P,collections as C,os,math
+          from scripts.rhp_runner_eligibility import active_runner
+          def read(p):return json.loads(P.Path(p).read_text())
+          def dump(p,z):P.Path(p).write_text(json.dumps(z,indent=2,ensure_ascii=False)+'\n')
+          root=P.Path('stage246nj-source/stage239-output');z=read(root/'combined-14d-selections.json');oldfp=read(root/'card-fingerprints.json');s=read(root/'state.json')
+          assert z['day']==s['target']=='2026-12-01' and z['status']=='VERIFIED_RANKINGS' and not z['pending_race_ids'] and not z['issues']
+          assert s['score_ready'] and not any(s['form_gaps'].values()) and all(x['gaps']==0 and x['verified']==x['active'] for x in s['hpr']['views'].values())
+          assert len(z['races'])==len(oldfp)==39 and set(oldfp)=={r['race_id'] for r in z['races']}
+          keys=('race_id','race_time','course','race_name','type','surface','distance_f','going','race_class','pattern','horse','horse_id','sire','dam','trainer','trainer_id','jockey','jockey_id','age','sex','lbs','draw','ofr','form','last_run','headgear','performance_rating','speed_rating','course_wins','distance_wins','course_distance_wins','last_handicap_winning_mark','course_winner','distance_winner')
+          current=read('data/racecards.json');now=D.datetime.now(D.timezone.utc)
+          def stamp(v):return D.datetime.fromisoformat(v.replace('Z','+00:00'))
+          assert 0<=(now-stamp(current['collected_at'])).total_seconds()<300
+          by=C.defaultdict(list)
+          for h in current['runners']:
+              if h.get('date')==z['day'] and active_runner(h):by[str(h['race_id'])].append({k:h.get(k) for k in keys})
+          assert by,'No fresh target-day declarations'
+          def digest(x):return hashlib.sha256(json.dumps(x,sort_keys=True,separators=(',',':'),ensure_ascii=False).encode()).hexdigest()
+          fp={rid:digest(sorted(rows,key=lambda h:str(h['horse_id']))) for rid,rows in by.items()}
+          live=[];archive=[];changes=[]
+          for r in z['races']:
+              rid=r['race_id'];rr=r['runners'];before={h['horse_id'] for h in rr};after={h['horse_id'] for h in by.get(rid,[])}
+              assert len(rr)==len(before)==r['field_size'] and [h['rank'] for h in rr]==list(range(1,len(rr)+1))
+              assert all(math.isfinite(h['estimated_win_probability']) and 0<=h['estimated_win_probability']<=1 for h in rr) and abs(sum(h['estimated_win_probability'] for h in rr)-1)<1e-8
+              assert r['selection']['horse']==rr[0]['horse'] and r['selection']['pre_off_valid'] and stamp(r['selection']['published_at'])<stamp(r['race_time'])
+              assert r['alternate_status'] in ('APPLIED','UNCHANGED')
+              reason=None
+              if rid not in fp:reason='FIELD_NO_LONGER_AVAILABLE'
+              elif fp[rid]!=oldfp[rid]:reason='DECLARATIONS_CHANGED'
+              elif stamp(r['race_time'])<=now:reason='OFF_BEFORE_APP_PUBLICATION'
+              q=dict(r,source_scoring_run='46603369897',source_artifact_id=15471769979,app_published_at=now.isoformat(),declaration_validation='MATCHED' if not reason else reason)
+              if reason:
+                  q['archived_paper_snapshot']=True;archive.append(q)
+                  changes.append({'race_id':rid,'course':r['course'],'time':r['time'],'reason':reason,'removed_horse_ids':sorted(before-after),'added_horse_ids':sorted(after-before)})
+              else:
+                  assert before==after
+                  live.append(q)
+          assert len(live)+len(archive)==39
+          report={'target':z['day'],'source_run':'46603369897','source_artifact_id':15471769979,'snapshot_races':39,'current_verified_races':len(live),'archived_races':len(archive),'new_unscored_race_ids':sorted(set(fp)-set(oldfp)),'changed_fields':changes,'saved_fingerprints':oldfp,'current_fingerprints':fp,'rescored_races':0}
+          dump('stage246nj-report/publication-audit.json',report)
+          dump('stage246nj-report/candidate.json',{**z,'races':live,'saved_stale_races':archive,'publication_status':'FULL_VERIFIED' if not archive else 'SAVED_SNAPSHOT_WITH_DECLARATION_CHANGES','pending_race_ids':[r['race_id'] for r in archive]+report['new_unscored_race_ids'],'publication_run_id':os.environ['GITHUB_RUN_ID'],'comparison_status':'ORIGINAL_PENDING','source_scoring_run':'46603369897','rescored_races':0})
+          print('STAGE246NJ_VALIDATED',json.dumps({k:v for k,v in report.items() if not k.endswith('fingerprints')}),flush=True)
+          PY
+      - name: Atomically publish unchanged rows and clearly labelled saved snapshots
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json,pathlib as P,os,subprocess as S,datetime as D
+          def read(p):return json.loads(P.Path(p).read_text())
+          def dump(p,z):P.Path(p).write_text(json.dumps(z,indent=2,ensure_ascii=False)+'\n')
+          def git(*args,cwd=None):return S.check_output(['git',*args],cwd=cwd,text=True).strip()
+          z=read('stage246nj-report/candidate.json');day=z['day'];path='data/strategy-combined-14d.json';audit=read('stage246nj-report/publication-audit.json')
+          def stamp(v):return D.datetime.fromisoformat(v.replace('Z','+00:00'))
+          # Never make a late publication appear to be a newly available pre-off ranking.
+          for attempt in range(3):
+              git('fetch','origin','main');dest=P.Path(os.environ['RUNNER_TEMP'])/('stage246nj-publish-'+str(attempt))
+              S.run(['git','worktree','add','--detach',str(dest),'origin/main'],check=True)
+              try:
+                  now=D.datetime.now(D.timezone.utc)
+                  late=[r for r in z['races'] if stamp(r['race_time'])<=now]
+                  if late:
+                      for r in late:r.update(archived_paper_snapshot=True,declaration_validation='OFF_BEFORE_APP_PUBLICATION')
+                      z['races']=[r for r in z['races'] if r not in late];z['saved_stale_races']+=late
+                      z['pending_race_ids']+= [r['race_id'] for r in late]
+                      z['publication_status']='SAVED_SNAPSHOT_WITH_DECLARATION_CHANGES'
+                  old=read(dest/path)
+                  # A successful newer publication must not be overwritten by this older snapshot.
+                  assert not any(r['date']==day and str(r.get('app_published_at') or r.get('published_at') or '')>z['generated_at'] and r.get('source_scoring_run')!='46603369897' for r in old.get('races',[])),'Newer target-day forecasts already exist'
+                  out={**z,'races':sorted([r for r in old.get('races',[]) if r['date']!=day]+z['races'],key=lambda r:(r['date'],r['race_time'])),'saved_stale_races':[r for r in old.get('saved_stale_races',[]) if r['date']!=day]+z['saved_stale_races']}
+                  dump(dest/path,out)
+                  # The app shows saved rows separately from currently verified forecasts.
+                  p=dest/'combined-14d.html';s=p.read_text()
+                  if 'saved_stale_races' not in s:
+                      def once(a,b):
+                          global s
+                          assert s.count(a)==1,(a,s.count(a))
+                          s=s.replace(a,b,1)
+                      once('<option value="PENDING">Pending</option>','<option value="PENDING">Pending</option><option value="STALE">Saved snapshot (changed/off)</option>')
+                      once('return [...out.values()].sort((a,b)=>String(a.r.race_time).localeCompare(String(b.r.race_time)))}','for(const r of (alt.saved_stale_races||[]).filter(r=>!d||r.date===d)){if(!out.get(key(r))?.a)out.set(key(r),{r,b:out.get(key(r))?.b,a:challengerSnapshot(r),status:"STALE"})}return [...out.values()].sort((a,b)=>String(a.r.race_time).localeCompare(String(b.r.race_time)))}')
+                      once('const settled=list.map(x=>','const settled=list.filter(x=>x.status!=="STALE").map(x=>')
+                      once('+" pending");metrics(list);','+" pending · "+list.filter(x=>x.status==="STALE").length+" saved snapshots");metrics(list);')
+                      once('x.status==="FALLBACK"?"warn":""','["FALLBACK","STALE"].includes(x.status)?"warn":""')
+                      once('FALLBACK:"Fallback",PENDING:"Pending"','FALLBACK:"Fallback",PENDING:"Pending",STALE:"Saved snapshot — not current"')
+                      once('ranking(cols,"Combined 14D",x.a,settle(r,x.a));card.append(cols);','ranking(cols,x.status==="STALE"?"Combined 14D — saved paper forecast":"Combined 14D",x.a,x.status==="STALE"?null:settle(r,x.a));card.append(cols);if(x.status==="STALE")card.append(el("p","warn","Saved forecast only. Declarations changed or race was off before publication. Not re-scored or verified for the current field."));')
+                      p.write_text(s)
+                  git('config','user.name','github-actions[bot]',cwd=dest);git('config','user.email','41898282+github-actions[bot]@users.noreply.github.com',cwd=dest)
+                  git('add','--',path,'combined-14d.html',cwd=dest)
+                  if S.run(['git','diff','--cached','--quiet'],cwd=dest).returncode:git('commit','-m','Stage246NJ: publish saved 14D paper forecasts without rescoring; separate changed declarations',cwd=dest)
+                  if S.run(['git','push','origin','HEAD:main'],cwd=dest).returncode:continue
+                  git('fetch','origin','main',cwd=dest);check=json.loads(git('show','origin/main:'+path,cwd=dest))
+                  assert check['publication_run_id']==os.environ['GITHUB_RUN_ID']
+                  assert [r for r in check['races'] if r['date']==day]==z['races']
+                  assert [r for r in check['saved_stale_races'] if r['date']==day]==z['saved_stale_races']
+                  assert 'saved_stale_races' in git('show','origin/main:combined-14d.html',cwd=dest)
+                  audit.update(status='PUBLISHED',current_verified_races=len(z['races']),archived_races=len(z['saved_stale_races']),commit=git('rev-parse','origin/main',cwd=dest),publication_run_id=os.environ['GITHUB_RUN_ID'])
+                  dump('stage246nj-report/publication-audit.json',audit)
+                  print('STAGE246NJ_PUBLISHED',json.dumps({k:v for k,v in audit.items() if not k.endswith('fingerprints')}),flush=True);break
+              finally:S.run(['git','worktree','remove','--force',str(dest)],check=False)
+          else:raise RuntimeError('Publication retries exhausted')
+          PY
+      - name: Upload verification report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage246nj-publication-${{ github.run_id }}
+          path: stage246nj-report/
+          if-no-files-found: warn
+          retention-days: 14
