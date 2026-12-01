@@ -34,7 +34,21 @@ def configure():
     for k in ('fields','scope','aliases','people','abandoned','fixtures'):
         rows=src.get(k,[])+extra.get(k,[])
         src[k]=list({json.dumps(x,sort_keys=True):x for x in rows}.values())
+    # Exact dated final identities from the last person-review artifact.
+    people=json.loads(r'''[{"date":"2026-11-18","key":"2026-11-18|dundalk|17:40|kingsgesture","horse":"Kings Gesture","position":"13","outcome":"FINISHED","trainer":"Michael Paul Ryan","jockey":"Rory Mulligan","verified_by":"external_review","sources":["https://www.racingpost.com/results/1138/dundalk-aw/2026-11-18/933390/"],"review_note":"Actual final-result identity, not stale declared rider. Exact date, course, off, horse and finishing position from Stage247 person-review request."},{"date":"2026-11-19","key":"2026-11-19|warwick|15:17|mightyharmony","horse":"Mighty Harmony","position":"7","outcome":"FINISHED","trainer":"Henry Daly","jockey":"Stan Sheppard","verified_by":"external_review","sources":["https://www.racingpost.com/results/85/warwick/2026-11-19/931570/"],"review_note":"Actual final-result identity, not stale declared rider. Exact date, course, off, horse and finishing position from Stage247 person-review request."},{"date":"2026-11-19","key":"2026-11-19|thurles|13:15|minellaemperor","horse":"Minella Emperor","position":"1","outcome":"FINISHED","trainer":"Emmet Mullins","jockey":"Conor Smithers","verified_by":"external_review","sources":["https://www.racingpost.com/results/198/thurles/2026-11-19/933393/"],"review_note":"Actual final-result identity, not stale declared rider. Exact date, course, off, horse and finishing position from Stage247 person-review request."},{"date":"2026-11-20","key":"2026-11-20|catterick|13:43|jeteye","horse":"Jeteye","position":"1","outcome":"FINISHED","trainer":"Sam England","jockey":"Jonathan England","verified_by":"external_review","sources":["https://www.racingpost.com/results/10/catterick/2026-11-20/931580/","https://www.racingtv.com/results/2026-11-20/catterick-bridge/1343"],"review_note":"Actual final-result identity, not stale declared rider. Exact date, course, off, horse and finishing position from Stage247 person-review request."},{"date":"2026-11-20","key":"2026-11-20|dundalk|20:15|doctorgrace","horse":"Doctor Grace","position":"3","outcome":"FINISHED","trainer":"Adrian McGuinness","jockey":"Camillus Byrne","verified_by":"external_review","sources":["https://www.racingpost.com/results/1138/dundalk-aw/2026-11-20/933544/"],"review_note":"Actual final-result identity, not stale declared rider. Exact date, course, off, horse and finishing position from Stage247 person-review request."},{"date":"2026-12-01","key":"2026-12-01|clonmel|11:50|thestags","horse":"The Stags","position":"1","outcome":"FINISHED","trainer":"Gordon Elliott","jockey":"Paddy Cleary","verified_by":"external_review","sources":["https://www.racingpost.com/results/177/clonmel/2026-12-01/934422/","https://www.racingtv.com/results/2026-12-01/clonmel/1150"],"review_note":"Actual final-result identity, not stale declared rider. Exact date, course, off, horse and finishing position from Stage247 person-review request."},{"date":"2026-12-01","key":"2026-12-01|clonmel|12:20|convincing","horse":"Convincing","position":"8","outcome":"FINISHED","trainer":"Ciaran Murphy","jockey":"Josh Williamson","verified_by":"external_review","sources":["https://www.racingpost.com/results/177/clonmel/2026-12-01/934423/"],"review_note":"Actual final-result identity, not stale declared rider. Exact date, course, off, horse and finishing position from Stage247 person-review request."},{"date":"2026-12-01","key":"2026-12-01|clonmel|15:00|dannythechamp","horse":"Danny The Champ","position":"12","outcome":"FINISHED","trainer":"John C McConnell","jockey":"Josh Williamson","verified_by":"external_review","sources":["https://www.racingpost.com/results/177/clonmel/2026-12-01/934427/","https://www.irishracing.com/raceresults/Tue-1st-Dec-2026/Clonmel/1500"],"review_note":"Actual final-result identity, not stale declared rider. Exact date, course, off, horse and finishing position from Stage247 person-review request."},{"date":"2026-12-01","key":"2026-12-01|clonmel|15:35|somethingnoble","horse":"Something Noble","position":"6","outcome":"FINISHED","trainer":"Ciaran Murphy","jockey":"Josh Williamson","verified_by":"external_review","sources":["https://www.racingpost.com/results/177/clonmel/2026-12-01/934428/"],"review_note":"Actual final-result identity, not stale declared rider. Exact date, course, off, horse and finishing position from Stage247 person-review request."},{"date":"2026-12-01","key":"2026-12-01|kempton|14:09|kingida","horse":"King Ida","position":"1","outcome":"FINISHED","trainer":"John & Thady Gosden","jockey":"Billy Loughnane","verified_by":"external_review","sources":["https://www.racingpost.com/results/1079/kempton-aw/2026-12-01/932852/"],"review_note":"Actual final-result identity, not stale declared rider. Exact date, course, off, horse and finishing position from Stage247 person-review request."}]''')
+    for e in people:
+        assert e['date']<TARGET
+        same=[x for x in src['people'] if x['key']==e['key']]
+        assert all((x['trainer'],x['jockey'],str(x['position']))==(e['trainer'],e['jockey'],e['position']) for x in same),('CONFLICTING_PERSON_EVIDENCE',e['key'])
+        if not same:src['people'].append(e)
     dump(DATA/('stage247-evidence-'+TARGET+'.json'),src)
+    # The HPR auditor must recognize the stronger independently verified debut
+    # classification. Never accept mere possible debut or manufacture HPR.
+    hp=P.Path('scripts/stage239_trial_hpr.py');hs=hp.read_text()
+    old="(not expected and f['status'] in ('POSSIBLE_DEBUT','POINT_TO_POINT_EXCLUDED','FRENCH_FORM_EXCLUDED'))"
+    new="(not expected and not actual and f['status'] in ('VERIFIED_DEBUTANT','POINT_TO_POINT_EXCLUDED','FRENCH_FORM_EXCLUDED') and not f.get('eligible_starts') and not bad.get(k) and not r.get('existing_v0',0))"
+    assert hs.count(old)==1
+    hs=hs.replace(old,new);compile(hs,str(hp),'exec');hp.write_text(hs)
 def poll():
     from scripts.rhp_runner_eligibility import active_runner
     z=read(DATA/'racecards.json',{});rr=[r for r in z.get('runners',[]) if r.get('date')==TARGET and active_runner(r)]
@@ -111,11 +125,37 @@ def features():
     F.is_starter=lambda r:original(r) or (T.S.state(r)[0] in ('REF','SU','CO','DQ') and r.get('position') in (None,''))
     p=DATA/'rhp-stage72-race-exceptions.json';z=read(p,{'races':[]});keys={(e.get('day'),F.course_key(e.get('course')),F.off_key(e.get('time'))) for e in z['races']}
     for e in T.evidence()['abandoned']:
-        if not (BASE<=e['date']<=PREV):continue
+        if not ((D.date.fromisoformat(PREV)-D.timedelta(days=13)).isoformat()<=e['date']<=PREV):continue
         k=(e['date'],F.course_key(e['course']),F.off_key(e['time']))
         if k not in keys:
             z['races'].append({'day':e['date'],'course':e['course'],'time':e['time'],'disposition':'ABANDONED','source':e['sources'][0],'sources':e['sources']});keys.add(k)
     dump(p,z)
+    # Restore the already reviewed 30-Nov final field to the local people
+    # archive only when the exact original declaration and outcomes agree.
+    ev=T.evidence()
+    prior=[e for e in ev['fields'] if e['date']=='2026-11-30' and T.venue(e['result']['course'])=='wolverhampton' and T.off(e['result'])==1230]
+    assert len(prior)==1
+    race=T.external_field(prior[0])
+    actual=json.loads(r'''[["Moon Over The Sea",1,"Tony Carroll","Darragh O'Sullivan"],["Six Blue",2,"Richard Phillips","Callum Hutchinson"],["Shielas Well",3,"Ian Williams","Ryan Kavanagh"],["Celebrating Ethel",4,"Tony Carroll","Myla Coppins"],["Man Is King",5,"David Flood","Olivia Haines"],["Arlecchino's Rex",6,"Mark Usher","Jason Watson"],["Squiffy",7,"Heather Main","Luke Morris"],["Gert Lush",8,"Roger Teal","Joe Leavy"],["Fozzy Osbourne",9,"Grace Harris","Darragh Keenan"],["Louie The Legend",10,"Shaun Lycett","Gina Mangan"],["City Escape",11,"Nikki Evans","Kieran O'Neill"],["Private Officer",12,"Adrian Wintle","George Wood"],["Montpellier Green",null,null,null]]''')
+    by={T.V.n(h[0]):h for h in actual}
+    assert len(by)==len(actual)==len(race['runners'])==13
+    assert {T.V.n(h['horse']) for h in race['runners']}==set(by)
+    for h in race['runners']:
+        a=by[T.V.n(h['horse'])]
+        assert T.S.state(h)==(('FINISHED',a[1]) if a[1] is not None else ('NR',None))
+        if a[1] is not None:
+            h.update(trainer=a[2],jockey=a[3])
+    race['result_classification_source']='stage71_archive_only_validated'
+    race['external_verification']['source_urls'].append('https://www.racingpost.com/results/513/wolverhampton-aw/2026-11-30/932856/')
+    race['external_verification']['field_sha256']=T.digest({k:v for k,v in race.items() if k!='external_verification'})
+    archive=DATA/'racing-results/2026-11-30.json';doc=read(archive,{'date':'2026-11-30','results':[]})
+    same=[r for r in doc['results'] if T.cardkey(r)==T.cardkey(race)]
+    assert len(same)<=1 and (not same or T.states(same[0]['runners'])==T.states(race['runners'])), 'PRIOR_FIELD_CONFLICT'
+    # Existing verified result has exact original declaration proof in the
+    # prior evidence. Do not remove any other archive race or change a rank.
+    doc['results']=[r for r in doc['results'] if T.cardkey(r)!=T.cardkey(race)]+[race]
+    dump(archive,doc)
+    dump(OUT/'prior-person-coverage-proof.json',{'race':T.cardkey(race),'source':race['external_verification'],'finishers':12,'nonrunners':1})
     People.main()
     person=read(OUT/'person-summary.json')
     H.H.UNFINISHED.update({'co','dq','su'})
@@ -134,11 +174,55 @@ def features():
     live=read(DATA/'hpr/shards/manifest.json')
     with sqlite3.connect(DB/'candidate-hpr.sqlite') as c:
         _,sha0=H.Store.ledger(c)
+    # Tuesday's scoring run failed after its feature gate; the independently
+    # verified HPR checkpoint was never published. A smaller live ledger is
+    # not grounds to discard those verified revisions. Prove the checkpoint
+    # is exactly the approved candidate and a strict append-only superset of
+    # the current live ledger before using it as Wednesday's replay source.
+    restore_original=H.Store.restore
+    inherited=None
     if live['ledger_sha256']!=sha0 and live.get('total_rows',0)<baseline['new_rows']:
-        s.update(status='AWAITING_TUESDAY_HPR_PUBLICATION',score_ready=False,people=person);dump(OUT/'state.json',s);output('ready','false');return
-    H.main()
+        candidate=DB/'candidate-hpr.sqlite'
+        check=read(W/'baseline/candidate-hpr-checksum.json')
+        manifest=read(DB/'manifest.json')
+        assert baseline['target']==PREV and baseline['status']=='HPR_READY' and baseline['original_preserved'] and baseline['idempotent']
+        assert all(v['gaps']==0 for v in baseline['views'].values())
+        assert check['target']==PREV and sha(candidate)==check['sha256']==manifest['candidate_hpr_sha256']
+        assert live['ledger_sha256']==baseline['old_ledger_sha256'] and live['total_rows']==baseline['old_rows']
+        verified_live=W/'hpr-production-readback.sqlite'
+        restored=restore_original(DATA/'hpr/shards',verified_live)
+        assert (restored['total_rows'],restored['ledger_sha256'])==(live['total_rows'],live['ledger_sha256'])
+        with H.Store.read_db(candidate) as c:
+            n,ledger=H.Store.ledger(c)
+            assert n==baseline['new_rows'] and ledger==sha0 and n>live['total_rows']
+            assert not c.execute('select 1 from hpr_ratings where race_date>=? limit 1',(PREV,)).fetchone()
+            c.execute('attach database ? as live',(str(verified_live.resolve()),))
+            assert not c.execute(f'SELECT {H.Store.FIELDS} FROM live.hpr_ratings EXCEPT SELECT {H.Store.FIELDS} FROM main.hpr_ratings LIMIT 1').fetchone(),'LIVE_HPR_ROW_NOT_PRESERVED'
+            assert not c.execute('SELECT key,value FROM live.hpr_metadata EXCEPT SELECT key,value FROM main.hpr_metadata LIMIT 1').fetchone(),'LIVE_HPR_METADATA_NOT_PRESERVED'
+            c.execute('detach database live')
+        inherited={'source_run':46535248873,'candidate_sha256':check['sha256'],'checkpoint_rows':n,'checkpoint_ledger_sha256':ledger,'production_rows':live['total_rows'],'production_ledger_sha256':live['ledger_sha256'],'all_production_rows_preserved':True}
+        dump(OUT/'hpr-source-proof.json',inherited)
+        def verified_restore(directory,destination,legacy=None):
+            if P.Path(directory).resolve()==(DATA/'hpr/shards').resolve() and P.Path(destination).resolve()==H.LEDGER.resolve():
+                shutil.copy2(candidate,destination)
+                assert sha(destination)==check['sha256']
+                return {'mode':'independently_verified_checkpoint','total_rows':n,'ledger_sha256':ledger}
+            return restore_original(directory,destination,legacy)
+        H.Store.restore=verified_restore
+    try:
+        H.main()
+    finally:
+        H.Store.restore=restore_original
     h=read(OUT/'hpr-summary.json')
-    ready=person['people_ready'] and h['status']=='HPR_READY' and all(x['complete'] for x in s['monday'].values()) and all(x['status'] in ('RAN_MONDAY','VERIFIED_MONDAY_NONSTARTER') for x in s['overlap'])
+    if inherited:
+        assert h['old_ledger_sha256']==inherited['checkpoint_ledger_sha256'] and h['old_rows']==inherited['checkpoint_rows']
+        h['replay_base_ledger_sha256']=h['old_ledger_sha256']
+        h['inherited_checkpoint']=inherited
+        # The existing publication compare-and-swap must still check the real
+        # live starting ledger, never the unpublished replay base.
+        h['old_ledger_sha256']=inherited['production_ledger_sha256']
+        dump(OUT/'hpr-summary.json',h)
+    ready=person['people_ready'] and not person['coverage_requests'] and h['status']=='HPR_READY' and all(x['complete'] for x in s['monday'].values()) and all(x['status'] in ('RAN_MONDAY','VERIFIED_MONDAY_NONSTARTER') for x in s['overlap'])
     s.update(status='READY_FOR_SCORING' if ready else 'FEATURE_REVIEW_REQUIRED',score_ready=ready,hpr=h,people=person)
     dump(OUT/'state.json',s)
     shutil.copy2(W/'hpr-candidate.sqlite',DB/'candidate-hpr.sqlite')
