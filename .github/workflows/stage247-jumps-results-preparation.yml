@@ -1,0 +1,157 @@
+name: Stage247AG - completed jumps results preparation only
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/stage247-jumps-results-preparation.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage247-wednesday-2026-12-02
+  cancel-in-progress: false
+jobs:
+  repair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BASELINE_RUN: '46535248873'
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      TARGET_DAY: '2026-12-02'
+      ASKED_DATE: '2026-12-02'
+      RACING_API_USERNAME: ${{ secrets.RACING_API_USERNAME }}
+      RACING_API_PASSWORD: ${{ secrets.RACING_API_PASSWORD }}
+      PUNTERSEDGE_API_KEY: ${{ secrets.PUNTERSEDGE_API_KEY }}
+    steps:
+      - name: One-day Irish time guard
+        id: date
+        run: |
+          set -euo pipefail
+          day="$(TZ=Europe/Dublin date +%F)"
+          if [ "$day" = 2026-11-30 ] || [ "$day" = 2026-12-01 ] || [ "$day" = 2026-12-02 ]; then
+            echo 'trial=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'trial=false' >> "$GITHUB_OUTPUT"
+            echo 'Trial disabled outside the preparation date and target date; fresh pre-off checks are mandatory.'
+          fi
+      - uses: actions/checkout@v4
+        if: steps.date.outputs.trial == 'true'
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        if: steps.date.outputs.trial == 'true'
+        with:
+          python-version: '3.11'
+      - name: Poll actual Wednesday declarations without changing production
+        id: poll
+        if: steps.date.outputs.trial == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p stage239-output stage239-work
+          if ! python collect-racecards.py; then
+            printf '%s\n' '{"target":"2026-12-02","status":"CARD_PROVIDER_UNAVAILABLE","score_ready":false}' > stage239-output/state.json
+            echo proceed=false >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python scripts/stage247_controller.py poll
+      - name: Install original pinned dependencies and configure target date
+        if: steps.poll.outputs.proceed == 'true'
+        run: |
+          pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7'
+          python scripts/stage247_controller.py configure
+          python scripts/stage239_trial_recovery.py --self-test
+      - name: Restore newest verified encrypted Wednesday checkpoint or pinned Tuesday baseline
+        id: restore
+        if: steps.poll.outputs.proceed == 'true'
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          w=stage239-work
+          mkdir -p "$w"/{sealed,restored,evidence,prior,baseline}
+          gh run download "$BASELINE_RUN" --repo "$GITHUB_REPOSITORY" --name "stage239-recovery-$BASELINE_RUN" --dir "$w/baseline"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BASELINE_RUN" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .path==".github/workflows/stage246ne-galway-official-result.yml"' >/dev/null
+          printf '%s\n' 46677172244 > "$w/prior-runs.txt"
+          found=false
+          while read -r id; do
+            test -n "$id" || continue
+            rm -rf "$w/prior";mkdir -p "$w/prior"
+            if gh run download "$id" --repo "$GITHUB_REPOSITORY" --name "stage247-recovery-$id" --dir "$w/prior" && test -f "$w/prior/checkpoint-manifest.json" && test -f "$w/prior/checkpoint-receipt.json" && jq -e '.target_exclusive=="2026-12-02"' "$w/prior/checkpoint-manifest.json" >/dev/null && jq -e '.status=="ENCRYPTED_ACTIONS_ARTIFACT_SAVED" and .artifact_id>0' "$w/prior/checkpoint-receipt.json" >/dev/null; then
+              found=true;break
+            fi
+          done < "$w/prior-runs.txt"
+          if [ "$found" = false ]; then
+            echo "No verified Wednesday checkpoint available; refusing stale baseline" >&2; exit 1
+          fi
+          cp "$w/prior/checkpoint-manifest.json" "$w/evidence/manifest.json"
+          cp "$w/prior/checkpoint-receipt.json" "$w/checkpoint-input-receipt.json"
+          aid=$(jq -er '.artifact_id' "$w/checkpoint-input-receipt.json")
+          expected=$(jq -er '.artifact_digest' "$w/checkpoint-input-receipt.json" | sed 's/^sha256://')
+          source=$(jq -er '.source_run' "$w/checkpoint-input-receipt.json")
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$expected" --argjson source "$source" '.expired==false and .digest==$sha and .workflow_run.id==$source' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$w/sealed.zip"
+          echo "$expected  $w/sealed.zip" | sha256sum --check
+          unzip -q "$w/sealed.zip" -d "$w/sealed";rm "$w/sealed.zip"
+          (cd "$w/sealed" && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage247-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          cat "$w"/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$w/restored"
+          python scripts/stage247_controller.py restore
+          rm -rf "$w/sealed"
+      - name: Verify completed jumps results and prepare isolated field intake
+        id: recover
+        if: steps.restore.outcome == 'success'
+        run: |
+          python - <<'PY'
+          from scripts import stage247_controller as C
+          from scripts.stage247_verified_scope import install
+          T=install(C.normalized())
+          import collections,datetime as D,sqlite3,json
+          z,active,target,previous,errors=T.card_snapshot()
+          assert not errors and previous,errors
+          def discipline(g):
+              types={str(r.get('type') or '').lower().strip() for r in g}
+              surfaces={str(r.get('surface') or '').lower().strip() for r in g}
+              if types and all(any(k in t for k in ('hurdle','chase','nh flat','nhf','national hunt','bumper','jump')) for t in types):return 'JUMPS'
+              if surfaces and all(s in ('aw','all weather','all-weather','synthetic','polytrack','tapeta','fibresand') for s in surfaces):return 'AW'
+              if types=={'flat'} and surfaces=={'turf'}:return 'FLAT_TURF'
+              return 'UNCLASSIFIED'
+          groups=collections.defaultdict(dict)
+          for k,g in previous.items():groups[discipline(g)][k]=g
+          census={d:[{'key':k,'course':g[0]['course'],'off':g[0]['race_time'],'type':g[0].get('type'),'surface':g[0].get('surface'),'declared':len(g)} for k,g in sorted(gg.items())] for d,gg in groups.items()}
+          T.dump(T.REPORT/'discipline-census.json',census)
+          external,external_errors=T.fetch_external({T.PREV},{})
+          ev=T.evidence()
+          jumps=groups['JUMPS']
+          elapsed={k:g for k,g in jumps.items() if D.datetime.fromisoformat(g[0]['race_time'].replace('Z','+00:00'))<T.now()}
+          final,held,outcomes=T.monday_results(elapsed,external,ev)
+          not_off=[{'key':k,'reason':'RACE_NOT_OFF'} for k in jumps if k not in elapsed]
+          held+=not_off
+          # Each returned result already passed exact declaration, complete outcomes,
+          # source, time and duplicate-field checks. Do not mix partial days into
+          # the authoritative checkpoint or publish anything from this workflow.
+          receipt={'target':T.TARGET,'result_day':T.PREV,'mode':'JUMPS_PREPARATION_ONLY','score_ready':False,'production_changed':False,'jumps_declared':len(jumps),'jumps_final_fields':len(final),'jumps_terminal':len(jumps)-len(held),'jumps_pending':held,'aw_declared':len(groups['AW']),'other_discipline_counts':{k:len(v) for k,v in groups.items() if k not in ('AW','JUMPS')},'external_errors':external_errors,'overlap':T.overlap(active,previous),'historical_form_status':{},'intake_status':'WAITING_FINAL_JUMPS_RESULT' if held or not jumps else 'VERIFIED_JUMPS_RESULTS'}
+          for v in T.VIEWS:
+              rows=T.audit(T.DB/v/'candidate.sqlite',T.DB/v/'candidate-reference.csv',active,receipt['overlap'],False,ev)[0]
+              receipt['historical_form_status'][v]={'gaps':len(T.review_gaps(rows)),'counts':dict(collections.Counter(r['status'] for r in rows))}
+          T.dump(T.REPORT/'verified-jumps-results.json',{'date':T.PREV,'results':final,'outcomes':outcomes,'held':held})
+          T.dump(T.REPORT/'state.json',receipt)
+          print('STAGE247AG_RESULT',json.dumps(receipt,default=str),flush=True)
+          PY
+      - name: Save verified jumps results and discipline census
+        if: always() && steps.date.outputs.trial == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage247ag-jumps-preparation-${{ github.run_id }}
+          path: stage239-output/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Remove private restored files
+        if: always()
+        run: rm -rf stage239-work stage196-work "$RUNNER_TEMP/stage247-gnupg"
