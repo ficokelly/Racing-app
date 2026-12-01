@@ -1,0 +1,414 @@
+name: Stage246NK - Original Combined independent paper forecasts
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage246nk-original-independent.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: stage239-tuesday-2026-12-01
+  cancel-in-progress: false
+jobs:
+  repair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 345
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_RUN: '46535248873'
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      TARGET_DAY: '2026-12-01'
+      ASKED_DATE: '2026-12-01'
+      RACING_API_USERNAME: ${{ secrets.RACING_API_USERNAME }}
+      RACING_API_PASSWORD: ${{ secrets.RACING_API_PASSWORD }}
+      PUNTERSEDGE_API_KEY: ${{ secrets.PUNTERSEDGE_API_KEY }}
+    steps:
+      - name: One-day Irish time guard
+        id: date
+        run: |
+          set -euo pipefail
+          day="$(TZ=Europe/Dublin date +%F)"
+          if [ "$day" = 2026-11-30 ] || [ "$day" = 2026-12-01 ]; then
+            echo 'trial=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'trial=false' >> "$GITHUB_OUTPUT"
+            echo 'Trial disabled outside the preparation date and target date; fresh pre-off checks are mandatory.'
+          fi
+      - uses: actions/checkout@v4
+        if: steps.date.outputs.trial == 'true'
+        with:
+          fetch-depth: 0
+          ref: main
+      - uses: actions/setup-python@v5
+        if: steps.date.outputs.trial == 'true'
+        with:
+          python-version: '3.11'
+      - name: Refresh Tuesday cards and install pinned recovery dependencies
+        if: steps.date.outputs.trial == 'true'
+        run: |
+          set -euo pipefail
+          python collect-racecards.py
+          pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7'
+      - name: Restore exact approved Tuesday checkpoint
+        id: restore
+        if: steps.date.outputs.trial == 'true'
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          w=stage239-work
+          mkdir -p "$w"/{sealed,restored,evidence,prior}
+          id="$SOURCE_RUN"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .path==".github/workflows/stage246ne-galway-official-result.yml"' >/dev/null
+          gh run download "$id" --repo "$GITHUB_REPOSITORY" --name "stage239-recovery-$id" --dir "$w/prior"
+          cp "$w/prior/checkpoint-manifest.json" "$w/evidence/manifest.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/15434390775" | jq -e '.name=="stage239-sealed-46535248873" and .expired==false and .size_in_bytes==1666685380 and .digest=="sha256:68337f106bfdd7656556366aa1024fe69638b42fb57aefe971b59dcbd380ddd2"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/15434390775/zip" > "$w/sealed.zip"
+          echo "68337f106bfdd7656556366aa1024fe69638b42fb57aefe971b59dcbd380ddd2  $w/sealed.zip" | sha256sum --check
+          unzip -q "$w/sealed.zip" -d "$w/sealed"
+          rm "$w/sealed.zip"
+          python - <<'PY'
+          import json,pathlib as P
+          w=P.Path('stage239-work')
+          r={'status':'ENCRYPTED_ACTIONS_ARTIFACT_SAVED','artifact_id':15434390775,'source_run':46535248873,'artifact_name':'stage239-sealed-46535248873','encrypted_assets':{p.name:p.stat().st_size for p in (w/'sealed').iterdir() if p.is_file()},'production_changed':False}
+          (w/'checkpoint-input-receipt.json').write_text(json.dumps(r))
+          PY
+          (cd "$w/sealed" && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage239-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          cat "$w"/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$w/restored"
+          python - <<'PY'
+          import hashlib,json,pathlib as P,sqlite3
+          w=P.Path('stage239-work');m=json.loads((w/'evidence/manifest.json').read_text())
+          assert json.loads((w/'restored/manifest.json').read_text())==m
+          for view,v in m['views'].items():
+              for file,k in [('candidate.sqlite','database_sha256'),('candidate-reference.csv','reference_sha256')]:
+                  p=w/'restored'/view/file
+                  with p.open('rb') as f:assert hashlib.file_digest(f,'sha256').hexdigest()==v[k]
+              with sqlite3.connect((w/'restored'/view/'candidate.sqlite').resolve().as_uri()+'?mode=ro',uri=True) as c:
+                  assert c.execute('pragma quick_check').fetchall()==[('ok',)]
+                  assert c.execute('select max(race_date),count(*) from historical_races').fetchone()==(v['through'],v['races'])
+                  assert v['through']<'2026-12-01'
+          # Latest report can carry retry dates even when the underlying encrypted
+          # history did not change. Only target-matched derived state is copied.
+          p=w/'prior/state.json'
+          if p.is_file():
+              z=json.loads(p.read_text())
+              if z.get('target')=='2026-12-01':
+                  old=w/'restored/trial-state.json';q=json.loads(old.read_text()) if old.is_file() else {}
+                  q['hpr_retry_dates']=z.get('hpr_retry_dates',q.get('hpr_retry_dates',[]));old.write_text(json.dumps(q))
+          print('STAGE239_CHECKPOINT_RESTORED',m['schema'],flush=True)
+          PY
+          rm -rf "$w/sealed"
+      - name: Independently reconcile overlap identities and latest Monday form
+        id: recover
+        if: steps.restore.outcome == 'success'
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import collections as C, sqlite3
+          from scripts import stage239_trial_recovery as T
+          E,V,S=T.E,T.V,T.S
+          old=T.read(T.W/'prior/state.json')
+          assert old['target']==T.TARGET and old['monday_final_races']==24 and not old['monday_pending']
+          assert all(x['complete'] and x['matched']==x['expected']==231 for x in old['monday'].values())
+          finalpath=T.DB/'trial-verified-monday.json'
+          proof='c13970b55cb5d8054fc16fd343c33f49680c2183c4202b7cfad673d6f4b7186a'
+          assert T.sha(finalpath)==proof and T.read(T.DB/'manifest.json')['monday_final_sha256']==proof
+          finals=T.read(finalpath)['results'];assert len(finals)==24
+          z,active,target,previous,errors=T.card_snapshot();assert not errors and len(previous)==32
+          ov=T.overlap(active,previous);ev=T.evidence()
+          cards={r['horse_id']:r for r in active};proofs=[];requests=[]
+          for o in ov:
+              card=cards[o['horse_id']]
+              if o['status']=='OVERLAP_IDENTITY_CONFLICT' or len(o['monday'])!=1:
+                  requests.append({'horse':o['horse'],'reason':'OVERLAP_IDENTITY_CONFLICT'});continue
+              m=o['monday'][0];key=tuple(m['key'])
+              matches=[p for p in previous[key] if p['horse_id']==card['horse_id'] and E.exact(p,card) and p.get('sire') and p.get('dam') and E.parent(p['sire'])==E.parent(card.get('sire')) and E.parent(p['dam'])==E.parent(card.get('dam'))]
+              if len(matches)!=1:
+                  o['status']='RESULT_UNRESOLVED';requests.append({'horse':o['horse'],'reason':'NO_UNIQUE_DECLARATION_IDENTITY'});continue
+              rr=[r for r in finals if T.cardkey(r)[:2]==key[:2] and abs(T.off(r)-key[2])<=12 and any(V.n(h['horse'])==V.n(m['name']) for h in r['runners'])]
+              if len(rr)!=1:
+                  abandoned=[e for e in ev.get('abandoned',[]) if e['date']==T.PREV and T.venue(e['course'])==key[1] and T.off({'off':e['time']})==key[2]]
+                  if not rr and len(abandoned)==1:
+                      o['status']='VERIFIED_MONDAY_NONSTARTER';proofs.append({'horse':o['horse'],'outcome':'ABANDONED','sources':abandoned[0]['sources']});continue
+                  o['status']='RESULT_UNRESOLVED';requests.append({'horse':o['horse'],'reason':'NO_UNIQUE_FINAL_FIELD'});continue
+              race=rr[0];rows=[h for h in race['runners'] if V.n(h['horse'])==V.n(m['name'])]
+              assert len(rows)==1 and T.S.trusted(race)
+              outcome=S.state(rows[0]);evidence={'horse':o['horse'],'horse_id':o['horse_id'],'outcome':outcome,'race_key':T.cardkey(race),'source_sha256':V.digest(race),'declaration_sha256':V.digest(matches[0]),'views':{}}
+              if outcome[0]=='NR':
+                  o['status']='VERIFIED_MONDAY_NONSTARTER';proofs.append(evidence);continue
+              if outcome[0]=='UNKNOWN':
+                  o['status']='RESULT_UNRESOLVED';requests.append({'horse':o['horse'],'reason':'UNKNOWN_OUTCOME'});continue
+              good=True
+              for v in T.VIEWS:
+                  db=T.DB/v/'candidate.sqlite';refs=T.refmap(T.DB/v/'candidate-reference.csv')
+                  with sqlite3.connect(db) as c:
+                      full=[]
+                      for rid,co in c.execute('select id,course from historical_races where race_date=?',(T.PREV,)):
+                          if T.venue(co)!=key[1] or not T.eligible_ref(refs.get(rid)):continue
+                          _,runs=T.get_full(c,rid)
+                          if {V.n(x[3]):V.st(x) for x in runs if V.st(x)[0]!='NR'}!=T.states(race['runners']):continue
+                          for x in runs:
+                              if x[2]==card['horse_id'] and E.exact(card,V.aid(x)) and E.parent(x[17])==E.parent(card.get('sire')) and E.parent(x[18])==E.parent(card.get('dam')) and V.st(x)==outcome:full.append((rid,x))
+                      if len(full)!=1:
+                          good=False;requests.append({'view':v,'horse':o['horse'],'reason':'EXACT_MONDAY_DB_OUTCOME_OR_IDENTITY_NOT_FOUND','matches':len(full)})
+                      else:evidence['views'][v]={'race_id':full[0][0],'row_sha256':V.digest(full[0][1]),'date':T.PREV,'outcome':outcome}
+              o['status']='RAN_MONDAY' if good else 'RESULT_UNRESOLVED';proofs.append(evidence)
+          overlap={h['horse_id']:h['status'] for h in ov}
+          effective=[]
+          initial=T.read(T.DB/'trial-tuesday-initial.json',{})
+          for h in active:
+              card=dict(h)
+              if overlap.get(h['horse_id'])=='RAN_MONDAY':card['last_run']=1
+              elif overlap.get(h['horse_id'])=='VERIFIED_MONDAY_NONSTARTER' and E.expected(card,T.TARGET)==T.PREV:
+                  prior=initial.get(h['horse_id'],{})
+                  if prior.get('expected') and prior['expected']<T.PREV:card['last_run']=prior['last_run']
+                  else:requests.append({'horse':h['horse'],'reason':'NONSTARTER_PREVIOUS_FORM_UNVERIFIED'})
+              effective.append(card)
+          review={v:T.audit(T.DB/v/'candidate.sqlite',T.DB/v/'candidate-reference.csv',effective,ov,True,ev)[0] for v in T.VIEWS}
+          gaps={v:T.review_gaps(rr) for v,rr in review.items()}
+          for v,rr in review.items():
+              T.dump(T.REPORT/(v+'-form-review.json'),rr)
+              for h in rr:
+                  if overlap.get(h['horse_id'])=='RAN_MONDAY' and h['eligible_latest']!=T.PREV:requests.append({'view':v,'horse':h['horse'],'reason':'MONDAY_LATEST_RUN_READBACK_MISSING'})
+              requests.extend({'view':v,'horse':h['horse'],'horse_id':h['horse_id'],'date':h['expected'],'reason':h['status']} for h in gaps[v])
+          ready=not requests and all(h['status'] in ('RAN_MONDAY','VERIFIED_MONDAY_NONSTARTER') for h in ov)
+          old.update(status='FORM_READY' if ready else 'TARGETED_RECOVERY_REQUIRED',score_ready=False,card_collected_at=z['collected_at'],active_runners=len(active),races=len(target),overlap=ov,form_gaps={v:len(g) for v,g in gaps.items()},form_status={v:dict(C.Counter(h['status'] for h in rr)) for v,rr in review.items()},history_changed=False)
+          T.dump(T.REPORT/'state.json',old);T.dump(T.REPORT/'review-requests.json',requests);T.dump(T.REPORT/'overlap-outcome-proof.json',proofs)
+          T.dump(T.W/'effective-cards.json',{**z,'runners':[h for h in z['runners'] if h['date']!=T.TARGET]+effective})
+          T.dump(T.W/'verified-monday.json',{'date':T.PREV,'results':finals})
+          print('STAGE246J_OVERLAP',old['status'],old['form_gaps'],proofs,requests,flush=True)
+          PY
+          python - <<'PY'
+          import json,os
+          s=json.load(open('stage239-output/state.json'))
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f:print('form_ready='+str(s['status']=='FORM_READY').lower(),file=f)
+          PY
+      - name: Verify recovered feature checkpoint and reconstruct verified person-stat publication inputs
+        id: gate
+        if: steps.recover.outputs.form_ready == 'true'
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import collections as C, datetime as D, os, shutil, sqlite3
+          from scripts import stage239_trial_recovery as T
+          from scripts import stage239_trial_publish as P
+          from scripts import stage239_trial_people as People
+          from scripts import stage239_trial_hpr as H
+          prior=T.W/'prior';s=T.read(T.REPORT/'state.json');old=T.read(prior/'state.json')
+          assert old['status']=='FEATURE_CANDIDATES_READY' and not T.read(prior/'hpr-review-requests.json') and not T.read(prior/'review-requests.json')
+          h=T.read(prior/'hpr-summary.json');p=T.read(prior/'person-summary.json')
+          assert h['status']=='HPR_READY' and p['people_ready'] and not p['coverage_requests'] and not any(p['fourteen_day_gaps'].values())
+          assert all(x['complete'] and x['matched']==x['expected']==231 for x in s['monday'].values()) and not any(s['form_gaps'].values())
+          assert all(x['status'] in ('RAN_MONDAY','VERIFIED_MONDAY_NONSTARTER') for x in s['overlap'])
+          cards=T.read(T.W/'effective-cards.json');active=[r for r in cards['runners'] if r['date']==T.TARGET and T.active_runner(r)]
+          raw=T.read(T.DATA/'racecards.json');fp=P.fingerprint(raw)
+          assert active and all(D.datetime.fromisoformat(r['race_time'].replace('Z','+00:00'))>T.now()+D.timedelta(minutes=10) for r in active),'PRE_OFF_GATE'
+          assert len({r['horse_id'] for r in active})==len(active) and len(fp)==s['races']
+          ledger=T.DB/'candidate-hpr.sqlite';checksum=T.read(prior/'candidate-hpr-checksum.json')['sha256']
+          assert checksum==T.read(T.DB/'manifest.json')['candidate_hpr_sha256']==T.sha(ledger)
+          with sqlite3.connect(ledger) as c:
+              assert c.execute('pragma quick_check').fetchone()[0]=='ok'
+              assert c.execute('select count(*) from hpr_ratings').fetchone()[0]==h['new_rows']
+              assert not c.execute('select 1 from hpr_ratings where race_date>=? limit 1',(T.TARGET,)).fetchone()
+              for v in T.VIEWS:
+                  review={r['horse_id']:r for r in T.read(prior/(v+'-hpr-review.json'))}
+                  form={r['horse_id']:r for r in T.read(T.REPORT/(v+'-form-review.json'))}
+                  assert len(form)==len(active)
+                  for card in active:
+                      hid=card['horse_id'];f=form[hid];r=review[hid]
+                      assert r['status']=='VERIFIED' and r['expected']==f['eligible_latest']==r['latest_verified_hpr'],(v,card['horse'],f,r)
+                      if f['eligible_latest']:
+                          k=H.identity(card);assert k and c.execute('select 1 from hpr_ratings where horse_key=? and race_date=? and model_version=? limit 1',(k,f['eligible_latest'],H.H.VERSION)).fetchone(),(v,card['horse'],'HPR pedigree/date mismatch')
+                  T.dump(T.REPORT/(v+'-hpr-review.json'),[review[r['horse_id']] for r in active])
+                  h['views'][v]={'active':len(active),'verified':len(active),'gaps':0}
+          shutil.copy2(ledger,T.W/'hpr-candidate.sqlite')
+          T.dump(T.REPORT/'candidate-hpr-checksum.json',{'target':T.TARGET,'sha256':checksum})
+          # Reuse verified Southwell result, and retain known abandoned fixtures.
+          proof=T.read(prior/'southwell-coverage-proof.json');result=proof['result']
+          assert proof['status']=='VERIFIED_LOCAL_COVERAGE_FIELD' and T.V.digest(result)==proof['result_sha256']
+          archive=T.DATA/'racing-results/2026-11-28.json';doc=T.read(archive);same=[r for r in doc['results'] if T.cardkey(r)==T.cardkey(result)]
+          assert len(same)<=1 and (not same or T.states(same[0]['runners'])==T.states(result['runners']))
+          doc['results']=[r for r in doc['results'] if T.cardkey(r)!=T.cardkey(result)]+[result];T.dump(archive,doc)
+          f=T.DATA/'rhp-stage72-race-exceptions.json';doc=T.read(f,{'races':[]});F=People.F
+          keys={(e.get('day'),F.course_key(e.get('course')),F.off_key(e.get('time'))) for e in doc['races']}
+          for e in T.evidence()['abandoned']:
+              if e['date'] not in ('2026-11-29','2026-11-30'):continue
+              k=(e['date'],F.course_key(e['course']),F.off_key(e['time']))
+              if k not in keys:
+                  doc['races'].append({'day':e['date'],'course':e['course'],'time':e['time'],'disposition':'ABANDONED','source':e['sources'][0],'sources':e['sources']});keys.add(k)
+          T.dump(f,doc)
+          # Recreate exact strike-rate supporting files for publication without
+          # rerunning historical recovery or HPR. Verify the resulting stats.
+          original=F.is_starter
+          F.is_starter=lambda r:original(r) or (T.S.state(r)[0] in ('REF','SU') and r.get('position') in (None,''))
+          People.main()
+          people=T.read(T.REPORT/'person-summary.json')
+          assert people['people_ready'] and people['monday_counted']==231 and not people['coverage_requests'] and not any(people['fourteen_day_gaps'].values())
+          previous=T.read(prior/'candidate-strike-rates.json');current=T.read(T.DATA/'strike-rates.json')
+          assert previous['as_of']==current['as_of']==T.PREV
+          for n in ('1','14'):
+              for field in ('runners','identity_gaps','trainers','jockeys'):
+                  assert previous['periods'][n][field]==current['periods'][n][field],('PERSON_STATS_CHANGED',n,field)
+          # Ensure the person rebuild did not alter candidate database content.
+          for v,m in T.read(T.DB/'manifest.json')['views'].items():
+              assert T.sha(T.DB/v/'candidate.sqlite')==m['database_sha256'],('HISTORY_CHANGED',v)
+          shutil.copy2(T.DATA/'strike-rates.json',T.REPORT/'candidate-strike-rates.json')
+          T.dump(T.W/'raw-cards.json',raw);T.dump(T.W/'card-fingerprints.json',fp)
+          T.dump(T.W/'changes.json',{'prior_completed':False,'changed_races':sorted(fp),'removed_races':[],'fingerprints':fp})
+          s.update(status='READY_FOR_SCORING',score_ready=True,hpr=h,people=people)
+          T.dump(T.REPORT/'state.json',s);T.dump(T.REPORT/'hpr-summary.json',h);T.dump(T.REPORT/'hpr-review-requests.json',[])
+          # Preserve inputs after the frozen scorer modifies its checkout.
+          inputs=['data/racing-results/2026-11-30.json','data/racing-results/2026-11-28.json','data/rhp-stage72-race-exceptions.json','data/strike-rates.json','data/form-identity-cache.json','reports/stage32/form-rebuild-audit.json']
+          for name in inputs:
+              dest=T.W/'publish-inputs'/name;dest.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(name,dest)
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f:print('ready=true',file=f)
+          print('STAGE246NF_GATE',len(fp),len(active),h['views'],flush=True)
+          PY
+      - name: Prepare full target-day fields from verified effective cards
+        id: subset
+        if: steps.gate.outputs.ready == 'true'
+        run: python scripts/stage239_trial_publish.py subset
+      - name: Confirm saved new model publication without changing it
+        if: steps.gate.outputs.ready == 'true'
+        run: |
+          python - <<'PY'
+          import json,pathlib as P
+          z=json.loads(P.Path('data/strategy-combined-14d.json').read_text())
+          assert z['day']=='2026-12-01' and str(z['publication_run_id'])=='46622643662'
+          assert len([r for r in z['races'] if r['date']==z['day']])+len([r for r in z.get('saved_stale_races',[]) if r['date']==z['day']])==39
+          PY
+      - name: Materialize original route map with isolated G5 artifact directory
+        if: steps.gate.outputs.ready == 'true'
+        run: |
+          python scripts/stage239_trial_score.py materialize
+          python - <<'PY'
+          import pathlib as P
+          p=P.Path('stage196-work/engine.py');s=p.read_text()
+          a="g3=W/'g3';g5=W/'g5';download("
+          assert s.count(a)==1
+          s=s.replace(a,"g3=W/'g3-for-g5';g5=W/'g5';download(")
+          compile(s,str(p),'exec');p.write_text(s)
+          PY
+      - name: Score original Combined and retain complete fields even if another family fails
+        if: steps.gate.outputs.ready == 'true'
+        run: |
+          set -euo pipefail
+          cp stage239-work/card-fingerprints.json stage239-output/card-fingerprints.json
+          set +e
+          python -u stage196-work/engine.py
+          rc=$?
+          set -e
+          echo "$rc" > stage239-output/original-scorer-exit.txt
+          test -s stage196-output/interim-combined.csv
+          test -s stage196-output/all-runners.csv
+      - name: Export only complete pre-off original model fields
+        if: steps.gate.outputs.ready == 'true'
+        run: |
+          set -euo pipefail
+          git restore --source "$GITHUB_SHA" --worktree -- '*.py'
+          cp -a stage239-work/publish-inputs/. .
+          python - <<'PY'
+          import csv,json,datetime as D,pathlib as P,collections as C
+          from scripts import stage239_trial_score as Q
+          from scripts import stage242_combined_14d as A
+          from scripts import stage239_trial_publish as T
+          out=P.Path('stage196-output');report=P.Path('stage239-output')
+          cards=A.read('stage239-work/effective-cards.json');by=C.defaultdict(list)
+          for h in cards['runners']:
+              if h.get('date')==T.TARGET and A.active(h):by[A.key(h)].append(h)
+          summary=list(csv.DictReader((out/'interim-combined.csv').open()))
+          full=list(csv.DictReader((out/'all-runners.csv').open()))
+          now=A.now();selected=[];omitted=[]
+          for r in summary:
+              k=A.key(r);hs=by.get(k,[])
+              if r['status']=='PAPER_SELECTION' and hs and A.stamp(hs[0]['race_time'])>now:
+                  selected.append(r)
+              else:omitted.append({'key':k,'reason':r['status'] if r['status']!='PAPER_SELECTION' else 'OFF_BEFORE_EXPORT'})
+          A.dump(report/'original-omitted-before-export.json',omitted)
+          assert selected,'No complete pre-off original paper fields'
+          ks={A.key(r) for r in selected};ids={by[k][0]['race_id'] for k in ks}
+          def write(p,rr):
+              assert rr
+              with p.open('w',newline='') as f:
+                  w=csv.DictWriter(f,fieldnames=list(rr[0]));w.writeheader();w.writerows(rr)
+          write(out/'interim-combined.csv',selected);write(out/'all-runners.csv',[r for r in full if A.key(r) in ks])
+          A.dump('data/racecards.json',A.card_subset(cards,ids,T.TARGET))
+          Q.export()
+          PY
+      - name: Refresh declarations and publish only still-valid original paper fields
+        if: steps.gate.outputs.ready == 'true'
+        run: |
+          set -euo pipefail
+          python collect-racecards.py
+          python - <<'PY'
+          import json,os,pathlib as P,subprocess as S,datetime as D
+          from scripts import stage239_trial_publish as T
+          from scripts import stage242_combined_14d as A
+          z=T.read(T.REPORT/'combined-selections.json');oldfp=T.read(T.W/'card-fingerprints.json');fp=T.fingerprint(T.read(T.DATA/'racecards.json'))
+          assert z['day']==T.TARGET and not z['issues']
+          assert T.read(T.REPORT/'state.json')['score_ready']
+          def git(*args,cwd=None):return S.check_output(['git',*args],cwd=cwd,text=True).strip()
+          live='data/strategy-roi-combined.json';new='data/strategy-combined-14d.json'
+          for attempt in range(3):
+              git('fetch','origin','main');dest=P.Path(os.environ['RUNNER_TEMP'])/('original-publish-'+str(attempt))
+              S.run(['git','worktree','add','--detach',str(dest),'origin/main'],check=True)
+              try:
+                  now=A.now();valid=[];held=[]
+                  for r in z['races']:
+                      rid=r['race_id'];assert r['selection']['pre_off_valid']
+                      if rid not in fp or fp[rid]!=oldfp.get(rid) or A.stamp(r['race_time'])<=now:
+                          held.append({'race_id':rid,'course':r['course'],'time':r['time'],'reason':'CHANGED_OR_OFF'});continue
+                      q=dict(r);q['source_verified_at']=q['selection']['published_at'];q['app_published_at']=now.isoformat()
+                      q['selection']=dict(q['selection'],published_at=now.isoformat())
+                      valid.append(q)
+                  T.dump(T.REPORT/'original-publication-audit.json',{'status':'PREPARED','target':T.TARGET,'verified_races':len(valid),'held':held,'source_races':len(z['races'])})
+                  assert valid,'No current verified original forecasts to publish'
+                  old=T.read(dest/live,{'races':[]});prior={r['race_id']:r for r in old['races'] if r.get('date')==T.TARGET}
+                  for r in valid:
+                      existing=prior.get(r['race_id'])
+                      assert not existing or (existing.get('selection',{}).get('published_at') or '')<=r['selection']['published_at']
+                      prior[r['race_id']]=r
+                  out={**old,'races':sorted([r for r in old['races'] if r.get('date')!=T.TARGET]+list(prior.values()),key=lambda r:(r.get('date',''),r.get('race_time',''))),'day':T.TARGET,'generated_at':now.isoformat(),'trial_source':'Stage246NK','model_parity_verified':False}
+                  T.dump(dest/live,out)
+                  # Keep the new feed byte-for-byte unchanged, including saved stale rows.
+                  alt_before=(dest/new).read_bytes()
+                  git('config','user.name','github-actions[bot]',cwd=dest);git('config','user.email','41898282+github-actions[bot]@users.noreply.github.com',cwd=dest)
+                  git('add','--',live,cwd=dest)
+                  if S.run(['git','diff','--cached','--quiet'],cwd=dest).returncode:git('commit','-m','Stage246NK: publish independent verified original paper forecasts',cwd=dest)
+                  if S.run(['git','push','origin','HEAD:main'],cwd=dest).returncode:continue
+                  git('fetch','origin','main',cwd=dest)
+                  check=json.loads(git('show','origin/main:'+live,cwd=dest))
+                  assert all(r in check['races'] for r in valid)
+                  assert S.check_output(['git','show','origin/main:'+new],cwd=dest)==alt_before
+                  T.dump(T.REPORT/'original-publication-audit.json',{'status':'PUBLISHED','target':T.TARGET,'verified_races':len(valid),'held':held,'source_races':len(z['races']),'new_feed_unchanged':True,'commit':git('rev-parse','origin/main',cwd=dest)})
+                  print('STAGE246NK_PUBLISHED',len(valid),'held',len(held),flush=True);break
+              finally:S.run(['git','worktree','remove','--force',str(dest)],check=False)
+          else:raise RuntimeError('Original publication retries exhausted')
+          PY
+      - name: Require actual original publication
+        if: steps.date.outputs.trial == 'true'
+        run: |
+          python - <<'PY'
+          import json
+          assert json.load(open('stage239-output/original-publication-audit.json'))['status']=='PUBLISHED'
+          PY
+      - name: Persist final trial report and original scorer audit
+        if: always() && steps.date.outputs.trial == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage239-trial-${{ github.run_id }}
+          path: |
+            stage239-output/
+            stage196-output/
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Remove private restored files
+        if: always()
+        run: rm -rf stage239-work stage196-work "$RUNNER_TEMP/stage239-gnupg"
