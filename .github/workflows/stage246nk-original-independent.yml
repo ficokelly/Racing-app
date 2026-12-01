@@ -222,6 +222,61 @@ jobs:
           s=json.load(open('stage239-output/state.json'))
           with open(os.environ['GITHUB_OUTPUT'],'a') as f:print('form_ready='+str(s['status']=='FORM_READY').lower(),file=f)
           PY
+      - name: Hold only complete fields with missing or stale checkpoint HPR evidence
+        if: steps.recover.outputs.form_ready == 'true'
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import collections as C, datetime as D, sqlite3
+          from scripts import stage239_trial_recovery as T
+          from scripts import stage239_trial_publish as P
+          from scripts import stage239_trial_hpr as H
+          prior=T.W/'prior';state=T.read(T.REPORT/'state.json')
+          cards=T.read(T.W/'effective-cards.json');raw=T.read(T.DATA/'racecards.json')
+          rows=[r for r in cards['runners'] if r['date']==T.TARGET and T.active_runner(r)]
+          before=P.fingerprint(raw)
+          ledger=T.DB/'candidate-hpr.sqlite'
+          checksum=T.read(prior/'candidate-hpr-checksum.json')['sha256']
+          assert checksum==T.read(T.DB/'manifest.json')['candidate_hpr_sha256']==T.sha(ledger)
+          held=C.defaultdict(list)
+          form={v:{r['horse_id']:r for r in T.read(T.REPORT/(v+'-form-review.json'))} for v in T.VIEWS}
+          review={v:{r['horse_id']:r for r in T.read(prior/(v+'-hpr-review.json'))} for v in T.VIEWS}
+          cutoff=T.now()+D.timedelta(minutes=20)
+          with sqlite3.connect(ledger.resolve().as_uri()+'?mode=ro',uri=True) as c:
+              assert c.execute('pragma quick_check').fetchone()[0]=='ok'
+              assert not c.execute('select 1 from hpr_ratings where race_date>=? limit 1',(T.TARGET,)).fetchone()
+              for card in rows:
+                  hid=card['horse_id'];rid=card['race_id']
+                  if D.datetime.fromisoformat(card['race_time'].replace('Z','+00:00'))<=cutoff:
+                      held[rid].append({'horse_id':hid,'reason':'OFF_OR_IMMINENT'});continue
+                  for v in T.VIEWS:
+                      f=form[v].get(hid);r=review[v].get(hid)
+                      if not f or not r:
+                          held[rid].append({'horse_id':hid,'horse':card['horse'],'view':v,'reason':'MISSING_CHECKPOINT_REVIEW'});continue
+                      if r['status']!='VERIFIED' or not r['expected']==f['eligible_latest']==r['latest_verified_hpr']:
+                          held[rid].append({'horse_id':hid,'horse':card['horse'],'view':v,'reason':'STALE_OR_UNVERIFIED_HPR'});continue
+                      if f['eligible_latest']:
+                          k=H.identity(card)
+                          if not k or not c.execute('select 1 from hpr_ratings where horse_key=? and race_date=? and model_version=? limit 1',(k,f['eligible_latest'],H.H.VERSION)).fetchone():
+                              held[rid].append({'horse_id':hid,'horse':card['horse'],'view':v,'reason':'HPR_PEDIGREE_DATE_NOT_VERIFIED'})
+          T.dump(T.REPORT/'original-hpr-held-fields.json',{'target':T.TARGET,'held':dict(held),'before':len(before)})
+          kept=[r for r in rows if r['race_id'] not in held]
+          assert kept,'No complete fields with verified HPR evidence'
+          ids={r['horse_id'] for r in kept}
+          for doc,path in [(raw,T.DATA/'racecards.json'),(cards,T.W/'effective-cards.json')]:
+              doc['runners']=[r for r in doc['runners'] if r['date']!=T.TARGET or r['race_id'] not in held]
+              T.dump(path,doc)
+          after=P.fingerprint(raw)
+          assert set(after)==set(before)-set(held) and all(after[k]==before[k] for k in after)
+          for v in T.VIEWS:
+              rr=[r for r in form[v].values() if r['horse_id'] in ids]
+              assert len(rr)==len(kept) and not T.review_gaps(rr)
+              T.dump(T.REPORT/(v+'-form-review.json'),rr)
+          state['overlap']=[r for r in state['overlap'] if r['horse_id'] in ids]
+          state.update(active_runners=len(kept),races=len(after),form_status={v:dict(C.Counter(r['status'] for r in form[v].values() if r['horse_id'] in ids)) for v in T.VIEWS})
+          T.dump(T.REPORT/'state.json',state)
+          print('STAGE246NK_HPR_SCOPE',len(after),'held',dict(held),flush=True)
+          PY
       - name: Verify recovered feature checkpoint and reconstruct verified person-stat publication inputs
         id: gate
         if: steps.recover.outputs.form_ready == 'true'
