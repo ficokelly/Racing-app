@@ -1,0 +1,225 @@
+name: Stage247AB - National History overseas scope audit
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/stage247-overseas-scope.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: stage247-wednesday-2026-12-02
+  cancel-in-progress: false
+jobs:
+  repair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 345
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BASELINE_RUN: '46535248873'
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      TARGET_DAY: '2026-12-02'
+      ASKED_DATE: '2026-12-02'
+      RACING_API_USERNAME: ${{ secrets.RACING_API_USERNAME }}
+      RACING_API_PASSWORD: ${{ secrets.RACING_API_PASSWORD }}
+      PUNTERSEDGE_API_KEY: ${{ secrets.PUNTERSEDGE_API_KEY }}
+    steps:
+      - name: One-day Irish time guard
+        id: date
+        run: |
+          set -euo pipefail
+          day="$(TZ=Europe/Dublin date +%F)"
+          if [ "$day" = 2026-11-30 ] || [ "$day" = 2026-12-01 ] || [ "$day" = 2026-12-02 ]; then
+            echo 'trial=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'trial=false' >> "$GITHUB_OUTPUT"
+            echo 'Trial disabled outside the preparation date and target date; fresh pre-off checks are mandatory.'
+          fi
+      - uses: actions/checkout@v4
+        if: steps.date.outputs.trial == 'true'
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        if: steps.date.outputs.trial == 'true'
+        with:
+          python-version: '3.11'
+      - name: Poll actual Wednesday declarations without changing production
+        id: poll
+        if: steps.date.outputs.trial == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p stage239-output stage239-work
+          if ! python collect-racecards.py; then
+            printf '%s\n' '{"target":"2026-12-02","status":"CARD_PROVIDER_UNAVAILABLE","score_ready":false}' > stage239-output/state.json
+            echo proceed=false >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python scripts/stage247_controller.py poll
+      - name: Install original pinned dependencies and configure target date
+        if: steps.poll.outputs.proceed == 'true'
+        run: |
+          pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7'
+          python scripts/stage247_controller.py configure
+          python scripts/stage239_trial_recovery.py --self-test
+      - name: Restore newest verified encrypted Wednesday checkpoint or pinned Tuesday baseline
+        id: restore
+        if: steps.poll.outputs.proceed == 'true'
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          w=stage239-work
+          mkdir -p "$w"/{sealed,restored,evidence,prior,baseline}
+          gh run download "$BASELINE_RUN" --repo "$GITHUB_REPOSITORY" --name "stage239-recovery-$BASELINE_RUN" --dir "$w/baseline"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BASELINE_RUN" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .path==".github/workflows/stage246ne-galway-official-result.yml"' >/dev/null
+          printf '%s\n' 46658412386 > "$w/prior-runs.txt"
+          found=false
+          while read -r id; do
+            test -n "$id" || continue
+            rm -rf "$w/prior";mkdir -p "$w/prior"
+            if gh run download "$id" --repo "$GITHUB_REPOSITORY" --name "stage247-recovery-$id" --dir "$w/prior" && test -f "$w/prior/checkpoint-manifest.json" && test -f "$w/prior/checkpoint-receipt.json" && jq -e '.target_exclusive=="2026-12-02"' "$w/prior/checkpoint-manifest.json" >/dev/null && jq -e '.status=="ENCRYPTED_ACTIONS_ARTIFACT_SAVED" and .artifact_id>0' "$w/prior/checkpoint-receipt.json" >/dev/null; then
+              found=true;break
+            fi
+          done < "$w/prior-runs.txt"
+          if [ "$found" = false ]; then
+            echo "No verified Wednesday checkpoint available; refusing stale baseline" >&2; exit 1
+          fi
+          cp "$w/prior/checkpoint-manifest.json" "$w/evidence/manifest.json"
+          cp "$w/prior/checkpoint-receipt.json" "$w/checkpoint-input-receipt.json"
+          aid=$(jq -er '.artifact_id' "$w/checkpoint-input-receipt.json")
+          expected=$(jq -er '.artifact_digest' "$w/checkpoint-input-receipt.json" | sed 's/^sha256://')
+          source=$(jq -er '.source_run' "$w/checkpoint-input-receipt.json")
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$expected" --argjson source "$source" '.expired==false and .digest==$sha and .workflow_run.id==$source' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$w/sealed.zip"
+          echo "$expected  $w/sealed.zip" | sha256sum --check
+          unzip -q "$w/sealed.zip" -d "$w/sealed";rm "$w/sealed.zip"
+          (cd "$w/sealed" && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage247-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          cat "$w"/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$w/restored"
+          python scripts/stage247_controller.py restore
+          rm -rf "$w/sealed"
+      - name: Exclude confirmed overseas runs and verify retained UK Rules form
+        id: recover
+        if: steps.restore.outcome == 'success'
+        run: |
+          python - <<'PY'
+          from scripts import stage247_controller as C
+          T=C.normalized()
+          import sqlite3,json,collections
+          ev=T.evidence()
+          z,active,target,previous,errors=T.card_snapshot()
+          assert not errors and previous,errors
+          ov=T.overlap(active,previous)
+          rid='kaggle-deltaromeo-ukie:2026-10-27:bangor_on_dee:946215'
+          day='2026-10-27'
+          title="Jodie Standing's Point-To-Point Recruits Novices' Hurdle (GBB Race)"
+          sources=['https://www.racingpost.com/results/4/bangor-on-dee/2026-10-27/929332/','https://www.sportinglife.com/racing/results/2026-10-27/bangor-on-dee/946215/jodie-standing-s-point-to-point-recruits-novices-hurdle-gbb-race']
+          marker='STAGE247W_VERIFIED_RULES_HURDLE'
+          oldeligible=T.eligible_ref
+          def eligible(ref,rid=rid,day=day,title=title,marker=marker):
+              return oldeligible(ref) or bool(ref and ref.get('stage2_race_id')==rid and ref.get('date')==day and ref.get('region_scope')=='GB' and T.venue(ref.get('course'))==T.venue('Bangor-on-Dee') and T.V.n(ref.get('race_type')).lower()=='hurdle' and T.V.n(ref.get('race_name'))==T.V.n(title) and ref.get('source_race_id')=='946215' and ref.get('evidence','').startswith(marker+'|'))
+          T.eligible_ref=eligible
+          sources=['https://www.irishracing.com/punchestown/horse/National-History-USA/834167','https://m.attheraces.com/form/horse/National-History/USA/3799668']
+          cards=[h for h in active if h['horse_id']=='hrs_55545735' and T.V.n(h['horse'])==T.V.n('National History') and T.E.parent(h.get('sire'))==T.E.parent('Maxfield') and T.E.parent(h.get('dam'))==T.E.parent('American Victory')]
+          assert len(cards)==1,'National History identity unresolved'
+          card=cards[0];hid=card['horse_id']
+          assert T.E.expected(card,T.TARGET)=='2026-01-30'
+          before={};after={};actions=[];held=[]
+          expected={'2025-08-06':5,'2025-08-27':2}
+          for v in T.VIEWS:
+              db=T.DB/v/'candidate.sqlite';ref=T.DB/v/'candidate-reference.csv'
+              rows=T.audit(db,ref,active,ov,False,ev)[0]
+              before[v]=len(T.review_gaps(rows))
+              hits,others=T.E.scan(db,[card],T.TARGET)
+              refs=T.refmap(ref)
+              matched={};foreign=[]
+              with sqlite3.connect(db) as c:
+                  for e in hits[hid]:
+                      full=T.get_full(c,e['race_id'])
+                      if not full:continue
+                      rr=[h for h in full[1] if T.E.exact(card,T.V.aid(h))]
+                      if len(rr)!=1:continue
+                      if T.eligible_ref(refs.get(e['race_id'])) and T.venue(e['course'])==T.venue('Kempton') and e['date'] in expected and T.V.st(rr[0])==('FINISHED',expected[e['date']]):
+                          matched.setdefault(e['date'],[]).append(e['race_id'])
+                      elif e['date']=='2026-01-30' and T.venue(e['course'])==T.venue('Meydan') and T.R.region(e['course']) not in ('GB','IRELAND') and T.V.st(rr[0])==('FINISHED',2):
+                          foreign.append(e['race_id'])
+              # Never call the horse complete just because its last start was overseas.
+              if set(matched)==set(expected) and all(len(x)==1 for x in matched.values()) and len(foreign)==1:
+                  for row in rows:
+                      if row['horse_id']==hid and row['status']=='MISSING_FORM':
+                          row.update(status='OVERSEAS_FORM_EXCLUDED',scope_sources=sources,verified_eligible_dates=sorted(matched),excluded_date='2026-01-30')
+                          actions.append({'view':v,'horse':card['horse'],'status':'OVERSEAS_FORM_EXCLUDED','verified_uk_fields':matched,'excluded_overseas_field':foreign[0],'sources':sources})
+              else:
+                  held.append({'view':v,'horse':card['horse'],'reason':'EARLIER_UK_FORM_OR_OVERSEAS_IDENTITY_NOT_FULLY_VERIFIED','matched':matched,'overseas_matches':foreign})
+              after[v]=rows
+              T.dump(T.REPORT/(v+'-form-review.json'),rows)
+          old=T.read(T.DB/'trial-state.json',{})
+          old.update(target=T.TARGET,status='TARGETED_OVERSEAS_SCOPE_ONLY',score_ready=False,active_runners=len(active),races=len(target),overlap=ov,before_gaps=before,form_gaps={v:len(T.review_gaps(rr)) for v,rr in after.items()},form_status={v:dict(collections.Counter(g['status'] for g in rr)) for v,rr in after.items()},actions=actions,history_changed=False)
+          T.dump(T.REPORT/'state.json',old)
+          T.dump(T.REPORT/'overseas-scope-audit.json',{'actions':actions,'held':held})
+          T.dump(T.REPORT/'review-requests.json',held+[{'view':v,'horse':g['horse'],'date':g['expected'],'reason':g['status']} for v,rr in after.items() for g in T.review_gaps(rr)])
+          print('STAGE247AB_RESULT',json.dumps(old,default=str),flush=True)
+          print('STAGE247AB_HELD',json.dumps(held,default=str),flush=True)
+          PY
+      - name: Save reusable verified recovery checkpoint
+        id: checkpoint
+        if: always() && steps.restore.outcome == 'success' && steps.recover.outcome == 'success'
+        run: python scripts/stage247_controller.py checkpoint
+      - name: Encrypt and validate changed history checkpoint
+        if: always() && steps.checkpoint.outputs.save == 'true'
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          w=stage239-work;mkdir -p "$w/sealed"
+          export GNUPGHOME="$RUNNER_TEMP/stage247-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          tar -C "$w/restored" -cf - . | gzip -1 > "$w/history.tar.gz"
+          expected=$(sha256sum "$w/history.tar.gz" | cut -d' ' -f1)
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --cipher-algo AES256 --s2k-mode 3 --s2k-digest-algo SHA512 --compress-algo none --output "$w/history.tar.gz.gpg" --symmetric "$w/history.tar.gz" 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          actual=$(gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$w/history.tar.gz.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE" | sha256sum | cut -d' ' -f1)
+          test "$expected" = "$actual"
+          split -b 900M -d -a 3 "$w/history.tar.gz.gpg" "$w/sealed/history.tar.gz.gpg.part-"
+          (cd "$w/sealed" && sha256sum history.tar.gz.gpg.part-* > SHA256SUMS)
+          rm -f "$w/history.tar.gz" "$w/history.tar.gz.gpg"
+      - name: Upload encrypted checkpoint
+        id: sealed
+        if: steps.checkpoint.outputs.save == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage247-sealed-${{ github.run_id }}
+          path: |
+            stage239-work/sealed/history.tar.gz.gpg.part-*
+            stage239-work/sealed/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - name: Save receipt for next-run independent verification
+        if: steps.sealed.outcome == 'success'
+        env:
+          SEALED_ID: ${{ steps.sealed.outputs.artifact-id }}
+          SEALED_DIGEST: ${{ steps.sealed.outputs.artifact-digest }}
+        run: |
+          python - <<'PY'
+          import json,os,pathlib as P
+          w=P.Path('stage239-work')
+          r={'status':'ENCRYPTED_ACTIONS_ARTIFACT_SAVED','source_run':int(os.environ['GITHUB_RUN_ID']),'artifact_id':int(os.environ['SEALED_ID']),'artifact_name':'stage247-sealed-'+os.environ['GITHUB_RUN_ID'],'artifact_digest':os.environ['SEALED_DIGEST'],'encrypted_assets':{p.name:p.stat().st_size for p in (w/'sealed').iterdir() if p.is_file()},'production_changed':False}
+          P.Path('stage239-output/checkpoint-receipt.json').write_text(json.dumps(r,indent=2))
+          PY
+      - name: Persist recovery evidence before scoring
+        if: always() && steps.date.outputs.trial == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage247-recovery-${{ github.run_id }}
+          path: stage239-output/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Remove private restored files
+        if: always()
+        run: rm -rf stage239-work stage196-work "$RUNNER_TEMP/stage247-gnupg"
