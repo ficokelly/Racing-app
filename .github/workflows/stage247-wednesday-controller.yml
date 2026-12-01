@@ -63,6 +63,14 @@ jobs:
             echo proceed=false >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          # No expensive replay while the independently verified final AW race
+          # of Tuesday remains scheduled in the future. Normal final-field checks
+          # still apply after the race, including any delays.
+          if [ "$(date -u +%s)" -lt "$(date -u -d '2026-12-01 20:15:00' +%s)" ]; then
+            printf '%s\n' '{"target":"2026-12-02","status":"AWAITING_TUESDAY_FINAL_AW_RACE","score_ready":false}' > stage239-output/state.json
+            echo proceed=false >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           python scripts/stage247_controller.py poll
       - name: Install original pinned dependencies and configure target date
         if: steps.poll.outputs.proceed == 'true'
@@ -120,6 +128,57 @@ jobs:
           cat "$w"/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$w/restored"
           python scripts/stage247_controller.py restore
           rm -rf "$w/sealed"
+      - name: Reuse completed jumps reconciliation evidence
+        if: steps.restore.outcome == 'success'
+        run: |
+          set -euo pipefail
+          aid=15525137258
+          run=46716969636
+          digest=84886d13dced054edf3e169567e2884daa307f3f6b2cdf8f2bcbef6867808970
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .path==".github/workflows/stage247-jumps-field-reconciliation.yml" and .head_sha=="f45bfc53f49cbbfe8c92ce2a9143cd5f939975a7"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$digest" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > stage239-work/jumps-review.zip
+          echo "$digest  stage239-work/jumps-review.zip" | sha256sum --check
+          unzip -p stage239-work/jumps-review.zip verified-jumps-results.json > stage239-work/verified-jumps-results.json
+          unzip -p stage239-work/jumps-review.zip state.json > stage239-work/jumps-review-state.json
+          python - <<'PY'
+          from pathlib import Path
+          p=Path('scripts/stage247_controller.py')
+          s=p.read_text()
+          anchor='    T.run()'
+          assert s.count(anchor)==1
+          replacement="""    # Reuse the pinned independent jumps evidence as candidates only.
+              # Keep the existing fresh declaration, complete-day and conflict gates.
+              proof=read(W/'jumps-review-state.json')
+              reviewed=read(W/'verified-jumps-results.json')
+              assert proof['target']==TARGET and proof['result_day']==PREV
+              assert proof['intake_status']=='VERIFIED_JUMPS_RESULTS'
+              assert proof['jumps_declared']==proof['jumps_final_fields']==proof['jumps_terminal']==21
+              assert not proof['jumps_pending'] and not proof['external_errors']
+              assert reviewed['date']==PREV and not reviewed['held'] and len(reviewed['results'])==21
+              results=reviewed['results']
+              keys=[T.cardkey(r) for r in results]
+              assert len(set(keys))==21 and all(k[0]==PREV and k[2] is not None for k in keys)
+              for r in results:
+                  rr=r['runners']
+                  assert T.S.trusted(r) and T.rank_complete(T.states(rr))
+                  assert not any(T.S.state(h)[0]=='UNKNOWN' for h in rr)
+                  assert len({T.V.n(h['horse']) for h in rr})==len(rr)
+              old_results=T.monday_results
+              def with_review(previous,external,ev):
+                  candidates=C.defaultdict(list,{d:list(rr) for d,rr in external.items()})
+                  candidates[PREV].extend(results)
+                  return old_results(previous,candidates,ev)
+              T.monday_results=with_review
+              print('STAGE247_REUSED_VERIFIED_JUMPS',len(results),flush=True)
+              T.run()"""
+          # Dedent the embedded body back to four-space Python indentation.
+          lines=replacement.splitlines()
+          replacement=lines[0]+'\n'+'\n'.join(x[6:] for x in lines[1:])
+          s=s.replace(anchor,replacement)
+          compile(s,str(p),'exec')
+          p.write_text(s)
+          PY
       - name: Audit exact gaps and perform targeted historical recovery
         id: recover
         if: steps.restore.outcome == 'success'
