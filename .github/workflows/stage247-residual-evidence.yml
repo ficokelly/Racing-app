@@ -1,0 +1,83 @@
+name: Stage247AA - residual historical field identity evidence
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/stage247-residual-evidence.yml'
+permissions:
+  contents: read
+concurrency:
+  group: stage247-residual-readonly
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Locate exact archived declarations for remaining missing fields
+        run: |
+          python - <<'PY'
+          import datetime as D,pathlib as P,subprocess,json,hashlib,re,collections
+          def norm(s):return re.sub(r'[^a-z0-9]','',str(s or '').lower())
+          def digest(x):return hashlib.sha256(json.dumps(x,sort_keys=True,separators=(',',':'),default=str).encode()).hexdigest()
+          def read(p):return json.loads(P.Path(p).read_text())
+          cases=[('2026-11-25','Masterminding'),('2026-11-28',"Mumford's Magic"),('2026-11-22','Start Again'),('2026-11-10','Blues Singer')]
+          current=read('data/racecards.json').get('runners',[])
+          proofs=[]
+          for day,horse in cases:
+              report={'date':day,'horse':horse}
+              path=P.Path('data/racing-results')/(day+'.json')
+              matches=[r for r in read(path).get('results',[]) if r.get('status')=='final' and r.get('source')=='verified PuntersEdge final results' and r.get('external_verification',{}).get('full_field_confirmed') and any(norm(h.get('horse'))==norm(horse) for h in r.get('runners',[]))] if path.exists() else []
+              if len(matches)!=1:
+                  proofs.append({**report,'status':'NO_UNIQUE_ARCHIVED_RESULT','matches':len(matches)});continue
+              race=matches[0]
+              cutoff=D.datetime.fromisoformat(race['off_dt'].replace('Z','+00:00'))
+              starters=[h for h in race['runners'] if h.get('status')!='scratched']
+              names={norm(h['horse']) for h in starters}
+              assert len(names)==len(starters)
+              report.update(course=race['course'],off_dt=race['off_dt'],archive_sha256=digest(race),finishers=[h for h in starters if h.get('position') is not None],unresolved_terminal_outcomes=[h['horse'] for h in starters if h.get('position') is None])
+              candidates=[]
+              def consider(field,stamp,commit,path):
+                  try:
+                      if D.datetime.fromisoformat(str(stamp).replace('Z','+00:00'))>=cutoff:return
+                  except (ValueError,TypeError):return
+                  by={norm(h.get('horse')):h for h in field if norm(h.get('horse')) in names}
+                  if set(by)!=names or len(by)!=sum(norm(h.get('horse')) in names for h in field):return
+                  if not all(h.get('horse_id') and h.get('sire') and h.get('dam') and h.get('race_id') for h in by.values()):return
+                  if len({h['horse_id'] for h in by.values()})!=len(by) or len({h['race_id'] for h in by.values()})!=1:return
+                  h=by[norm(horse)]
+                  latest=[x for x in current if x.get('date')=='2026-12-02' and norm(x.get('horse'))==norm(horse)]
+                  check=len(latest)==1 and all(norm(h.get(k))==norm(latest[0].get(k)) and bool(latest[0].get(k)) for k in ('horse_id','sire','dam'))
+                  candidates.append({'source_commit':commit,'source_path':path,'source_asof':stamp,'field_sha256':digest(field),'identity_sha256':digest(sorted((k,h['horse_id'],norm(h['sire']),norm(h['dam'])) for k,h in by.items())),'target_identity_check':check,'historical_race_id':h['race_id']})
+              for path in ('data/racecards-archive.json','data/racecards.json'):
+                  commits=subprocess.check_output(['git','log','-n','250','--format=%H','--before='+cutoff.isoformat(),'--since='+(cutoff-D.timedelta(days=7)).isoformat(),'--',path],text=True).splitlines()
+                  for commit in commits:
+                      try:doc=json.loads(subprocess.check_output(['git','show',commit+':'+path],stderr=subprocess.DEVNULL))
+                      except (subprocess.CalledProcessError,ValueError):continue
+                      by=collections.defaultdict(list)
+                      for h in doc.get('runners',[]):
+                          if h.get('date')==day and norm(h.get('course'))==norm(race['course']) and h.get('race_id'):by[h['race_id']].append(h)
+                      for field in by.values():consider(field,doc.get('collected_at'),commit,path)
+                      if candidates:break
+                  if candidates:break
+              sigs={x['identity_sha256'] for x in candidates}
+              if len(sigs)!=1:
+                  report.update(status='NO_UNIQUE_PREOFF_IDENTITY_FIELD',candidate_count=len(candidates))
+              else:
+                  proof=candidates[0];report.update(status='PREOFF_FIELD_VERIFIED' if proof['target_identity_check'] else 'TARGET_CARD_IDENTITY_CHECK_REQUIRED',proof=proof)
+              proofs.append(report)
+          out={'target':'2026-12-02','mode':'READ_ONLY_NO_CHECKPOINT_MUTATION','production_changed':False,'proofs':proofs}
+          P.Path('stage247aa-output').mkdir(exist_ok=True)
+          P.Path('stage247aa-output/evidence.json').write_text(json.dumps(out,indent=2))
+          print('STAGE247AA_RESULT',json.dumps(out),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage247aa-evidence-${{ github.run_id }}
+          path: stage247aa-output/
+          if-no-files-found: error
+          retention-days: 7
