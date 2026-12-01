@@ -94,6 +94,12 @@ def recovery():
         if not names or not all(names) or len(set(names))!=len(names) or not T.rank_complete(T.states(rr)):return None
         return [x for x in rr if T.S.state(x)[0]!='NR']
     T.S.final_field=final_field
+    # Historical endpoints returned 401 on three successive trial days.
+    # Do not retry restricted endpoints; retain authorized PuntersEdge,
+    # local archives, pinned source and independently reviewed evidence.
+    def historical_route_disabled(dates,active,review):
+        return C.defaultdict(list),[{'source':'The Racing API','status':'HISTORICAL_ROUTE_DISABLED','reason':'Repeated HTTP 401; use authorized alternative evidence routes'}]
+    T.fetch_racing_api=historical_route_disabled
     T.run()
     s=read(OUT/'state.json')
     output('form_ready',str(s['status']=='FORM_READY').lower())
