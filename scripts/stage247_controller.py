@@ -22,6 +22,11 @@ def configure():
     assert s.count(old)==1
     s=s.replace(old,f"TARGET={TARGET!r}; PREV={PREV!r}; BASE={BASE!r}")
     s=s.replace("EVIDENCE=DATA/'stage239-trial-evidence-2026-12-01.json'","EVIDENCE=DATA/('stage247-evidence-'+TARGET+'.json')")
+    # Only revisit reviewed historical fields on dates with outstanding form,
+    # unless this is the initial baseline recovery. Keep HPR retry dates intact.
+    needle="    dates|={e['date'] for e in ev.get('fields',[]) if e['date']<TARGET}"
+    assert s.count(needle)==1
+    s=s.replace(needle,"    if not read(DB/'manifest.json',{}).get('target_exclusive')==TARGET or not read(DB/'trial-state.json',{}):\n    "+needle)
     compile(s,str(p),'exec');p.write_text(s)
     src=read(DATA/'stage239-trial-evidence-2026-12-01.json',{'schema':'stage239-evidence-v1','fields':[],'scope':[],'aliases':[],'people':[],'abandoned':[],'fixtures':[]})
     src['target']=TARGET
