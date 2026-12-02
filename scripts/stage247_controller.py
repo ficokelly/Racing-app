@@ -229,8 +229,8 @@ def features():
     dump(OUT/'candidate-hpr-checksum.json',{'target':TARGET,'sha256':sha(DB/'candidate-hpr.sqlite')})
     output('ready',str(ready).lower())
     if ready:
-        from scripts import stage239_trial_publish as P
-        raw=read(DATA/'racecards.json');fp=P.fingerprint(raw)
+        from scripts import stage239_trial_publish as Publish
+        raw=read(DATA/'racecards.json');fp=Publish.fingerprint(raw)
         dump(W/'raw-cards.json',raw);dump(W/'card-fingerprints.json',fp)
         dump(W/'changes.json',{'prior_completed':False,'changed_races':sorted(fp),'removed_races':[],'fingerprints':fp})
         for name in ('data/racing-results/'+PREV+'.json','data/strike-rates.json','data/form-identity-cache.json','reports/stage32/form-rebuild-audit.json'):
