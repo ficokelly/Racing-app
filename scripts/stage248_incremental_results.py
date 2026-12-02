@@ -90,6 +90,10 @@ def census(day, previous, archive, fresh):
         # labels every horse as RACE_NOT_RUNNING.
         if old and eligibility(row)=="RACE_NOT_RUNNING":
             row={**row,"race_status":old.get("race_status")}
+        if old:
+            # Preserve stable exact-ID pedigree when a refreshed card omits it.
+            for k in ("sire","dam"):
+                if not row.get(k) and old.get(k):row={**row,k:old[k]}
         by[key]=row
     grouped=C.defaultdict(list)
     for (rid,_),row in by.items():grouped[rid].append(row)
@@ -128,7 +132,9 @@ def provider_result(r):
         s,p=outcome(h)
         row={"horse":PE.ext_name(h),"position":p,"status":s,"sp":PE.fractional(h.get("sp_fractional") or h.get("sp") or h.get("sp_decimal"))}
         for k in ("trainer","jockey","overall_beaten","comment"):
-            if h.get(k) is not None:row[k]=h[k]
+            value=h.get(k)
+            if isinstance(value,dict):value=value.get("name") or value.get("full_name")
+            if value not in (None,"") and not isinstance(value,(dict,list)):row[k]=value
         runners.append(row)
     return {"date":t.date().isoformat(),"course":r.get("venue_canonical") or r.get("venue"),
         "off_dt":t.isoformat(),"status":"final","region":r["country"],"runners":runners,
@@ -176,6 +182,8 @@ def reconcile(day, groups, old, candidates, now):
                         for k in ("trainer","jockey","sp","overall_beaten"):
                             if a[n].get(k) not in (None,"") and b[n].get(k) not in (None,"") and str(a[n][k])!=str(b[n][k]):
                                 changes.append({**label,"horse":a[n]["horse"],"field":k,"reason":"METADATA_REVIEW_REQUIRED"})
+                            elif a[n].get(k) in (None,"") and b[n].get(k) not in (None,""):
+                                a[n][k]=b[n][k]
                 if any(c["race_id"]==rid for c in changes):
                     held.append({**label,"reason":"CONFLICTING_FINAL_METADATA"});continue
             else:
@@ -193,6 +201,77 @@ def reconcile(day, groups, old, candidates, now):
             for rid in ids:
                 verified.pop(rid,None);held.append({"race_id":rid,"reason":"DUPLICATE_PROVIDER_RESULT"})
     return verified,held,future,abandoned,changes
+
+def recover_actual_people(day,verified,errors):
+    """Enrich only missing actual persons using a unique published final result.
+    No pre-race jockey assumption; no request after access is denied.
+    """
+    import urllib.request,urllib.error
+    from urllib.parse import urljoin,urlparse
+    from bs4 import BeautifulSoup
+    remaining={rid:r for rid,r in verified.items() if any(outcome(h)[0]!="NR" and not all(h.get(k) for k in ("trainer","jockey")) for h in r["runners"])}
+    if not remaining:return []
+    stopped=False;actions=[]
+    def get(url):
+        nonlocal stopped
+        if stopped:return None
+        try:
+            q=urllib.request.Request(url,headers={"User-Agent":"Racing history validation/1.0","Accept":"text/html"})
+            with urllib.request.urlopen(q,timeout=12) as f:
+                if urlparse(f.url).hostname not in ("www.racingpost.com","racingpost.com"):return None
+                return BeautifulSoup(f.read(),"html.parser")
+        except urllib.error.HTTPError as e:
+            errors.append("PUBLIC_RESULT_HTTP_"+str(e.code))
+            if e.code in (401,403,429):stopped=True
+        except (OSError,ValueError) as e:errors.append("PUBLIC_RESULT_"+type(e).__name__)
+        return None
+    page=get("https://www.racingpost.com/results/"+day+"/")
+    if page is None:return []
+    links=set()
+    for a in page.select("a[href]"):
+        u=urljoin("https://www.racingpost.com",a["href"]).split("?")[0]
+        m=re.fullmatch(r"/results/\d+/([^/]+)/"+re.escape(day)+r"/\d+/?",urlparse(u).path)
+        if m and urlparse(u).hostname=="www.racingpost.com":links.add((m.group(1),u))
+    # Fetch only course pages for unresolved fields; cap requests per sweep.
+    for slug,url in sorted(links)[:80]:
+        if stopped:break
+        wanted={rid:r for rid,r in remaining.items() if course(slug)==course(r["course"]) or course(slug.removesuffix("-aw"))==course(r["course"])}
+        if not wanted:continue
+        page2=get(url)
+        if page2 is None:continue
+        for table in page2.select("table"):
+            actual=[];bad=False
+            for tr in table.select("tr"):
+                aa=tr.select('a[href*="/profile/horse/"]')
+                if not aa:continue
+                names={x.get_text(" ",strip=True) for x in aa if x.get_text(" ",strip=True)}
+                cells=tr.find_all("td",recursive=False)
+                if len(names)!=1 or not cells:bad=True;break
+                m=re.match(r"^\s*(\d+|PU|UR|BD|RO|REF|DQ|SU|CO|F|NR)\b",cells[0].get_text(" ",strip=True),re.I)
+                if not m:bad=True;break
+                pos=m.group(1).upper();h={"horse":next(iter(names)),"position":int(pos) if pos.isdigit() else None,"status":"ran" if pos.isdigit() else pos}
+                for k in ("trainer","jockey"):
+                    vals={a.get_text(" ",strip=True) for a in tr.select('a[href*="/profile/'+k+'/"]') if a.get_text(" ",strip=True)}
+                    if len(vals)==1:h[k]=next(iter(vals))
+                actual.append(h)
+            if bad or not actual:continue
+            aa={horse(h["horse"]):h for h in actual if outcome(h)[0]!="NR"}
+            counts={int(x) for x in re.findall(r"\b(\d+)\s+ran\b",page2.get_text(" ",strip=True),re.I)}
+            if counts!={len(aa)} or len(aa)!=sum(outcome(h)[0]!="NR" for h in actual):continue
+            matched=[]
+            for rid,r in wanted.items():
+                bb={horse(h["horse"]):h for h in r["runners"] if outcome(h)[0]!="NR"}
+                if aa.keys()==bb.keys() and all(outcome(aa[n])==outcome(bb[n]) for n in aa):matched.append((rid,r,bb))
+            if len(matched)!=1:continue
+            rid,r,bb=matched[0]
+            for n,h in bb.items():
+                for k in ("trainer","jockey"):
+                    if not h.get(k) and aa[n].get(k):
+                        h[k]=aa[n][k];h.setdefault("person_evidence",{})[k]=url
+                        actions.append({"race_id":rid,"horse":h["horse"],"field":k,"source_url":url})
+            if all(all(h.get(k) for k in ("trainer","jockey")) for h in bb.values()):remaining.pop(rid,None)
+            break
+    return actions
 
 def run(day):
     now=D.datetime.now(TZ); target=(D.date.fromisoformat(day)+D.timedelta(days=1)).isoformat()
@@ -222,6 +301,8 @@ def run(day):
                     q=provider_result(r)
                     if q and q["date"]==day:candidates.append(q)
     verified,held,future,abandoned,changes=reconcile(day,groups,payload.get("verified",{}),candidates,now)
+    person_actions=recover_actual_people(day,verified,errors)
+    print("STAGE248_PERSON_ENRICHMENT",json.dumps({"filled_fields":len(person_actions),"races":len({x["race_id"] for x in person_actions})}),flush=True)
     # Keep prior accepted evidence even if a new correction is held; do not
     # include held fields in the current ingestion-ready result list.
     retained={**payload.get("verified",{}),**verified}
@@ -240,7 +321,7 @@ def run(day):
         "status":"VERIFIED_DAY_INTAKE" if complete else "PENDING_INCREMENTAL_INTAKE",
         "declared":len(groups),"verified":len(verified),"newly_verified":len(set(verified)-set(payload.get("verified",{}))),
         "pending":held,"future":future,"abandoned":abandoned,"metadata_reviews":changes,"source_errors":errors,
-        "disciplines":counts,"overlaps":overlaps,"authoritative_history_changed":False,"score_ready":False}
+        "disciplines":counts,"overlaps":overlaps,"person_recovery":person_actions,"authoritative_history_changed":False,"score_ready":False}
     write(OUT/"checkpoint.json",{"schema":"stage248-intake-v1","result_day":day,"payload_sha256":digest(new_payload),"payload":new_payload})
     write(OUT/"verified-results.json",{"date":day,"results":[verified[k] for k in sorted(verified)],"held":held,"abandoned":abandoned})
     write(OUT/"state.json",summary)
