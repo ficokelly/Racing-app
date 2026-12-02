@@ -1,0 +1,170 @@
+name: Stage247AK - Isolated targeted HPR recovery
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/stage247-hpr-targeted.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage247-hpr-isolated-2026-12-02
+  cancel-in-progress: false
+jobs:
+  recover:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BASELINE_RUN: '46535248873'
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      TARGET_DAY: '2026-12-02'
+      ASKED_DATE: '2026-12-02'
+      RACING_API_USERNAME: ${{ secrets.RACING_API_USERNAME }}
+      RACING_API_PASSWORD: ${{ secrets.RACING_API_PASSWORD }}
+      PUNTERSEDGE_API_KEY: ${{ secrets.PUNTERSEDGE_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Configure current target and pinned HPR dependencies
+        id: configure
+        run: |
+          set -euo pipefail
+          test "$(TZ=Europe/Dublin date +%F)" = 2026-12-02
+          mkdir -p stage239-work stage239-output
+          pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7' 'beautifulsoup4>=4.12,<5'
+          python scripts/stage247_controller.py configure
+          python - <<'PY'
+          from pathlib import Path
+          p=Path('scripts/stage247_controller.py');s=p.read_text()
+          old='    return T\n'
+          assert s.count(old)==1
+          s=s.replace(old,'    from scripts.stage247_verified_scope import install\n    return install(T)\n')
+          compile(s,str(p),'exec');p.write_text(s)
+          PY
+          python -m py_compile scripts/stage247_hpr_targeted.py scripts/stage247_priority.py scripts/stage247_controller.py
+          python scripts/stage239_trial_recovery.py --self-test
+      - name: Collect declarations for identity audit only
+        run: |
+          set -euo pipefail
+          ok=0
+          for delay in 10 20 40; do
+            sleep "$delay"
+            if python collect-racecards.py; then ok=1; break; fi
+          done
+          test "$ok" = 1
+      - name: Restore newest verified encrypted Wednesday checkpoint or pinned Tuesday baseline
+        id: restore
+        timeout-minutes: 18
+        if: steps.configure.outcome == 'success'
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          w=stage239-work
+          mkdir -p "$w"/{sealed,restored,evidence,prior,baseline}
+          echo "RESTORE: downloading small baseline evidence report"
+          timeout --kill-after=5s 45s gh run download "$BASELINE_RUN" --repo "$GITHUB_REPOSITORY" --name "stage239-recovery-$BASELINE_RUN" --dir "$w/baseline"
+          timeout --kill-after=5s 30s gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BASELINE_RUN" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .path==".github/workflows/stage246ne-galway-official-result.yml"' >/dev/null
+          source_run=46855324266
+          timeout --kill-after=5s 30s gh api "repos/$GITHUB_REPOSITORY/actions/runs/$source_run" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .head_sha=="b8fb434de73219dfebcfce166917b403b03198cb"' >/dev/null
+          timeout --kill-after=5s 45s gh run download "$source_run" --repo "$GITHUB_REPOSITORY" --name "stage247-recovery-$source_run" --dir "$w/prior"
+          jq -e '.target_exclusive=="2026-12-02"' "$w/prior/checkpoint-manifest.json" >/dev/null
+          jq -e '.source_run==46855324266 and .artifact_id==15591406795 and (.artifact_digest|sub("^sha256:";""))=="a40902f32491979ec49899cc1063e4b9be7aa3d00eb43f7fba638b85f42e6f79"' "$w/prior/checkpoint-receipt.json" >/dev/null
+          cp "$w/prior/checkpoint-manifest.json" "$w/evidence/manifest.json"
+          cp "$w/prior/checkpoint-receipt.json" "$w/checkpoint-input-receipt.json"
+          aid=$(jq -er '.artifact_id' "$w/checkpoint-input-receipt.json")
+          expected=$(jq -er '.artifact_digest' "$w/checkpoint-input-receipt.json" | sed 's/^sha256://')
+          source=$(jq -er '.source_run' "$w/checkpoint-input-receipt.json")
+          echo "RESTORE: verifying metadata for checkpoint artifact $aid from run $source"
+          timeout --kill-after=5s 30s gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" > "$w/artifact-meta.json"
+          jq -e --arg sha "sha256:$expected" --argjson source "$source" '.expired==false and .digest==$sha and .workflow_run.id==$source' "$w/artifact-meta.json" >/dev/null
+          echo "RESTORE: downloading $(jq -er .size_in_bytes "$w/artifact-meta.json") bytes; one automatic retry on stalled or failed transfer"
+          timeout --kill-after=5s 900s curl --fail --location --show-error --progress-bar --connect-timeout 15 --max-time 420 --speed-time 45 --speed-limit 32768 --retry 1 --retry-all-errors --retry-delay 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$w/sealed.zip.part" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          mv "$w/sealed.zip.part" "$w/sealed.zip"
+          echo "RESTORE: download complete; verifying SHA-256"
+          echo "$expected  $w/sealed.zip" | sha256sum --check
+          echo "RESTORE: extracting verified encrypted archive"
+          unzip -q "$w/sealed.zip" -d "$w/sealed";rm "$w/sealed.zip"
+          (cd "$w/sealed" && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage247-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          echo "RESTORE: decrypting and unpacking checksum-verified database"
+          cat "$w"/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$w/restored"
+          echo "RESTORE: validating restored SQLite databases and manifests"
+          python scripts/stage247_controller.py restore
+          rm -rf "$w/sealed"
+          echo "RESTORE: verified checkpoint ready"
+      - name: Corroborate only outstanding historical fields and replay HPR
+        id: targeted
+        timeout-minutes: 50
+        if: steps.restore.outcome == 'success'
+        run: |
+          set -euo pipefail
+          python scripts/stage247_hpr_targeted.py
+      - name: Save reusable verified recovery checkpoint
+        id: checkpoint
+        if: steps.targeted.outcome == 'success'
+        run: python scripts/stage247_controller.py checkpoint
+      - name: Encrypt and validate changed history checkpoint
+        if: always() && steps.checkpoint.outputs.save == 'true'
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          w=stage239-work;mkdir -p "$w/sealed"
+          export GNUPGHOME="$RUNNER_TEMP/stage247-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          tar -C "$w/restored" -cf - . | gzip -1 > "$w/history.tar.gz"
+          expected=$(sha256sum "$w/history.tar.gz" | cut -d' ' -f1)
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --cipher-algo AES256 --s2k-mode 3 --s2k-digest-algo SHA512 --compress-algo none --output "$w/history.tar.gz.gpg" --symmetric "$w/history.tar.gz" 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          actual=$(gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$w/history.tar.gz.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE" | sha256sum | cut -d' ' -f1)
+          test "$expected" = "$actual"
+          split -b 900M -d -a 3 "$w/history.tar.gz.gpg" "$w/sealed/history.tar.gz.gpg.part-"
+          (cd "$w/sealed" && sha256sum history.tar.gz.gpg.part-* > SHA256SUMS)
+          rm -f "$w/history.tar.gz" "$w/history.tar.gz.gpg"
+      - name: Upload encrypted checkpoint
+        id: sealed
+        if: steps.checkpoint.outputs.save == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage247-sealed-${{ github.run_id }}
+          path: |
+            stage239-work/sealed/history.tar.gz.gpg.part-*
+            stage239-work/sealed/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - name: Save receipt for next-run independent verification
+        if: steps.sealed.outcome == 'success'
+        env:
+          SEALED_ID: ${{ steps.sealed.outputs.artifact-id }}
+          SEALED_DIGEST: ${{ steps.sealed.outputs.artifact-digest }}
+        run: |
+          python - <<'PY'
+          import json,os,pathlib as P
+          w=P.Path('stage239-work')
+          r={'status':'ENCRYPTED_ACTIONS_ARTIFACT_SAVED','source_run':int(os.environ['GITHUB_RUN_ID']),'artifact_id':int(os.environ['SEALED_ID']),'artifact_name':'stage247-sealed-'+os.environ['GITHUB_RUN_ID'],'artifact_digest':os.environ['SEALED_DIGEST'],'encrypted_assets':{p.name:p.stat().st_size for p in (w/'sealed').iterdir() if p.is_file()},'production_changed':False}
+          P.Path('stage239-output/checkpoint-receipt.json').write_text(json.dumps(r,indent=2))
+          PY
+      - name: Persist recovery evidence before scoring
+        if: always() && steps.configure.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage247-recovery-${{ github.run_id }}
+          path: stage239-output/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Remove private restored files
+        if: always()
+        run: rm -rf stage239-work stage196-work "$RUNNER_TEMP/stage247-gnupg"
