@@ -96,6 +96,7 @@ jobs:
           fi
       - name: Restore newest verified encrypted Wednesday checkpoint or pinned Tuesday baseline
         id: restore
+        timeout-minutes: 18
         if: steps.poll.outputs.proceed == 'true' && steps.existing.outputs.needed == 'true'
         env:
           HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
@@ -104,15 +105,17 @@ jobs:
           test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
           w=stage239-work
           mkdir -p "$w"/{sealed,restored,evidence,prior,baseline}
-          gh run download "$BASELINE_RUN" --repo "$GITHUB_REPOSITORY" --name "stage239-recovery-$BASELINE_RUN" --dir "$w/baseline"
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BASELINE_RUN" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .path==".github/workflows/stage246ne-galway-official-result.yml"' >/dev/null
+          echo "RESTORE: downloading small baseline evidence report"
+          timeout --kill-after=5s 45s gh run download "$BASELINE_RUN" --repo "$GITHUB_REPOSITORY" --name "stage239-recovery-$BASELINE_RUN" --dir "$w/baseline"
+          timeout --kill-after=5s 30s gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BASELINE_RUN" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .path==".github/workflows/stage246ne-galway-official-result.yml"' >/dev/null
           # Prefer completed controller descendants of the final audited checkpoint.
-          { for wf in stage247-wednesday-controller.yml stage247-priority-14d.yml; do gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$wf/runs?per_page=30" | jq -r --arg id "$GITHUB_RUN_ID" '.workflow_runs[] | select((.id|tostring)!=$id and .status=="completed" and .head_branch=="main" and .id>=46753675492) | .id'; done; printf '%s\n' 46753675492; } | sort -run > "$w/prior-runs.txt"
+          { for wf in stage247-wednesday-controller.yml stage247-priority-14d.yml; do timeout --kill-after=5s 30s gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$wf/runs?per_page=30" | jq -r --arg id "$GITHUB_RUN_ID" '.workflow_runs[] | select((.id|tostring)!=$id and .status=="completed" and .head_branch=="main" and .id>=46753675492) | .id'; done; printf '%s\n' 46753675492; } | sort -run > "$w/prior-runs.txt"
           found=false
           while read -r id; do
             test -n "$id" || continue
             rm -rf "$w/prior";mkdir -p "$w/prior"
-            if gh run download "$id" --repo "$GITHUB_REPOSITORY" --name "stage247-recovery-$id" --dir "$w/prior" && test -f "$w/prior/checkpoint-manifest.json" && test -f "$w/prior/checkpoint-receipt.json" && jq -e '.target_exclusive=="2026-12-02"' "$w/prior/checkpoint-manifest.json" >/dev/null && jq -e '.status=="ENCRYPTED_ACTIONS_ARTIFACT_SAVED" and .artifact_id>0' "$w/prior/checkpoint-receipt.json" >/dev/null; then
+            echo "RESTORE: checking checkpoint receipt from $id"
+            if timeout --kill-after=5s 30s gh run download "$id" --repo "$GITHUB_REPOSITORY" --name "stage247-recovery-$id" --dir "$w/prior" && test -f "$w/prior/checkpoint-manifest.json" && test -f "$w/prior/checkpoint-receipt.json" && jq -e '.target_exclusive=="2026-12-02"' "$w/prior/checkpoint-manifest.json" >/dev/null && jq -e '.status=="ENCRYPTED_ACTIONS_ARTIFACT_SAVED" and .artifact_id>0' "$w/prior/checkpoint-receipt.json" >/dev/null; then
               found=true;break
             fi
           done < "$w/prior-runs.txt"
@@ -124,16 +127,25 @@ jobs:
           aid=$(jq -er '.artifact_id' "$w/checkpoint-input-receipt.json")
           expected=$(jq -er '.artifact_digest' "$w/checkpoint-input-receipt.json" | sed 's/^sha256://')
           source=$(jq -er '.source_run' "$w/checkpoint-input-receipt.json")
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$expected" --argjson source "$source" '.expired==false and .digest==$sha and .workflow_run.id==$source' >/dev/null
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$w/sealed.zip"
+          echo "RESTORE: verifying metadata for checkpoint artifact $aid from run $source"
+          timeout --kill-after=5s 30s gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" > "$w/artifact-meta.json"
+          jq -e --arg sha "sha256:$expected" --argjson source "$source" '.expired==false and .digest==$sha and .workflow_run.id==$source' "$w/artifact-meta.json" >/dev/null
+          echo "RESTORE: downloading $(jq -er .size_in_bytes "$w/artifact-meta.json") bytes; one automatic retry on stalled or failed transfer"
+          timeout --kill-after=5s 900s curl --fail --location --show-error --progress-bar --connect-timeout 15 --max-time 420 --speed-time 45 --speed-limit 32768 --retry 1 --retry-all-errors --retry-delay 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$w/sealed.zip.part" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          mv "$w/sealed.zip.part" "$w/sealed.zip"
+          echo "RESTORE: download complete; verifying SHA-256"
           echo "$expected  $w/sealed.zip" | sha256sum --check
+          echo "RESTORE: extracting verified encrypted archive"
           unzip -q "$w/sealed.zip" -d "$w/sealed";rm "$w/sealed.zip"
           (cd "$w/sealed" && sha256sum --check --strict SHA256SUMS)
           export GNUPGHOME="$RUNNER_TEMP/stage247-gnupg"
           mkdir -p -m 700 "$GNUPGHOME"
+          echo "RESTORE: decrypting and unpacking checksum-verified database"
           cat "$w"/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$w/restored"
+          echo "RESTORE: validating restored SQLite databases and manifests"
           python scripts/stage247_controller.py restore
           rm -rf "$w/sealed"
+          echo "RESTORE: verified checkpoint ready"
       - name: Read back verified Tuesday results and re-audit current declarations only
         id: recover
         if: steps.restore.outcome == 'success'
