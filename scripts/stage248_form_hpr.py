@@ -201,7 +201,13 @@ def recover(active,ov,ev,monthly=None):
             # Rotate bounded provider date batches to avoid starving later dates.
             qfile=DB/"stage248-provider-queue.json";q=T.read(qfile,{})
             if q.get("target")!=TARGET:q={"target":TARGET,"attempts":{}}
-            batch=set(sorted(dates,key=lambda d:(q["attempts"].get(d,0),-D.date.fromisoformat(d).toordinal()))[:2])
+            # Prefer the largest unresolved career-start clusters, not arbitrary
+            # dates. Rotate attempted dates to prevent repeated failed work.
+            impact=C.Counter()
+            for v,rows in rr.items():
+                for x in rows:
+                    if gap(x) and x.get("expected") in dates:impact[x["expected"]]+=1
+            batch=set(sorted(dates,key=lambda d:(q["attempts"].get(d,0),-impact[d],-D.date.fromisoformat(d).toordinal()))[:2])
             print("STAGE248_TARGETED_BATCH",json.dumps({"dates":sorted(batch),"target":TARGET}),flush=True)
             for d in batch:q["attempts"][d]=q["attempts"].get(d,0)+1
             T.dump(qfile,q)
