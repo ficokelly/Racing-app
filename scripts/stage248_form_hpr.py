@@ -75,10 +75,15 @@ def reviews(active,ov,ev):
                 r["status"]="OVERLAP_PRIOR_HISTORY_UNVERIFIED"
             # No history alone does not establish a debut. Only existing exact
             # identity-reviewed scope records can discharge this condition.
+            if r["status"]=="MISSING_FORM" and not r.get("eligible_latest"):
+                card=next(x for x in active if x["horse_id"]==r["horse_id"])
+                for e in ev.get("scope",[]):
+                    if e.get("classification")=="VERIFIED_OVERSEAS_ONLY" and e.get("horse_id")==r["horse_id"] and e.get("date")==r.get("expected") and e.get("earlier_rules_reviewed") is True and all(T.E.parent(e.get(k))==T.E.parent(card.get(k)) and e.get(k) for k in ("sire","dam")) and T.V.n(e.get("horse"))==T.V.n(card.get("horse")):
+                        r["status"]="OVERSEAS_FORM_EXCLUDED";r["scope_sources"]=e["sources"];break
             if r["status"]=="POSSIBLE_DEBUT":
                 card=next(x for x in active if x["horse_id"]==r["horse_id"])
                 for e in ev.get("scope",[]):
-                    if e.get("classification")=="VERIFIED_DEBUTANT" and e.get("horse_id")==r["horse_id"] and all(T.V.n(e.get(k))==T.V.n(card.get(k)) and e.get(k) for k in ("horse","sire","dam")):
+                    if e.get("classification")=="VERIFIED_DEBUTANT" and e.get("horse_id")==r["horse_id"] and T.V.n(e.get("horse"))==T.V.n(card.get("horse")) and all(T.E.parent(e.get(k))==T.E.parent(card.get(k)) and e.get(k) for k in ("sire","dam")):
                         r["status"]="VERIFIED_DEBUTANT";break
             if any(o["horse_id"]==r["horse_id"] and o["status"]=="OVERLAP_IDENTITY_CONFLICT" for o in ov):r["status"]="OVERLAP_IDENTITY_CONFLICT"
         out[v]=rr
