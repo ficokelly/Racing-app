@@ -7,6 +7,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 from scripts import stage239_trial_recovery as T
 from scripts import stage248_incremental_results as Intake
+from scripts import stage248_monthly_source_audit as Monthly
 
 TARGET=os.environ["TARGET_DAY"]
 PREV=(D.date.fromisoformat(TARGET)-D.timedelta(days=1)).isoformat()
@@ -48,7 +49,7 @@ def restore():
     return m
 
 def gap(row):
-    return row["status"] in ("MISSING_FORM","MISSING_EARLIER_FORM","MISSING_MONDAY_START","POSSIBLE_DEBUT","OVERLAP_PRIOR_HISTORY_UNVERIFIED","OVERLAP_IDENTITY_CONFLICT")
+    return row["status"] in ("MISSING_FORM","MISSING_EARLIER_FORM","MISSING_MONDAY_START","POSSIBLE_DEBUT","OVERLAP_PRIOR_HISTORY_UNVERIFIED","OVERLAP_IDENTITY_CONFLICT","MISSING_MONTHLY_CAREER","MONTHLY_CAREER_CONFLICT")
 
 def reviews(active,ov,ev):
     out={}
@@ -139,11 +140,39 @@ def retained_kaggle_source():
     print("STAGE248_REUSED_PINNED_KAGGLE",json.dumps({"version":version,"files":len(actual),"fallback":version==132,"candidate_only":version==135,"maximum_approved_date":"2026-11-20" if version==132 else None}),flush=True)
     return str(src.resolve())
 
-def recover(active,ov,ev):
+def monthly_compare(active,index):
+    return {v:Monthly.compare(T,index,active,DB/v/"candidate.sqlite",DB/v/"candidate-reference.csv",PREV) for v in T.VIEWS}
+
+def monthly_tasks(rr,monthly):
+    result={v:list(rows) for v,rows in rr.items()}
+    for v,rows in monthly.items():
+        byid={str(x["horse_id"]):x for x in rr[v]}
+        for x in rows:
+            for d in sorted({z["date"] for z in x["missing_starts"]+x["richer_source_fields"]}):
+                if str(x["horse_id"]) in byid:
+                    base=byid[str(x["horse_id"])]
+                    if not any(str(y["horse_id"])==str(x["horse_id"]) and y.get("expected")==d and gap(y) for y in result[v]):
+                        result[v].append({**base,"expected":d,"status":"MISSING_FORM","monthly_candidate":True})
+    return result
+
+def monthly_gate(rr,monthly):
+    for v,rows in monthly.items():
+        byid={str(x["horse_id"]):x for x in rows}
+        for r in rr[v]:
+            x=byid[str(r["horse_id"])]
+            if x["missing_starts"] and not gap(r):r["status"]="MISSING_MONTHLY_CAREER"
+            if x["conflicts"] and not gap(r):r["status"]="MONTHLY_CAREER_CONFLICT"
+            r["monthly_missing_starts"]=len(x["missing_starts"])
+            r["monthly_conflicts"]=len(x["conflicts"])
+            r["monthly_rich_feature_gaps"]=len(x["richer_source_fields"])
+    return rr
+
+def recover(active,ov,ev,monthly=None):
     old=reviews(active,ov,ev);actions=[];errors=[];requests=[]
     try:actions+=recent_archive_recovery(active,old)
     except (OSError,ValueError,KeyError) as e:errors.append({"stage":"LOCAL_ARCHIVE","error":type(e).__name__})
     current=reviews(active,ov,ev)
+    if monthly:current=monthly_tasks(current,monthly)
     dates={r["expected"] for rr in old.values() for r in rr if gap(r) and r.get("expected") and r["expected"]<PREV}
     selected={r["horse_id"] for rr in current.values() for r in rr if gap(r)}
     if selected:
@@ -153,6 +182,7 @@ def recover(active,ov,ev):
         for v,o in ((T.VIEWS[0],T.VIEWS[1]),(T.VIEWS[1],T.VIEWS[0])):
             actions+=T.mirror(DB/o/"candidate.sqlite",DB/o/"candidate-reference.csv",DB/v/"candidate.sqlite",DB/v/"candidate-reference.csv",[r for r in rr[v] if gap(r)],subset)
         rr=reviews(active,ov,ev)
+        if monthly:rr=monthly_tasks(rr,monthly)
         dates={r["expected"] for rows in rr.values() for r in rows if gap(r) and r.get("expected") and r["expected"]<PREV}
         if dates:
             # Rotate bounded provider date batches to avoid starving later dates.
@@ -315,9 +345,28 @@ def main():
         if len(earlier)==1:
             d=next(iter(earlier));r["last_run"]=(D.date.fromisoformat(TARGET)-D.date.fromisoformat(d)).days
     old=reviews(active,ov,ev);stage_errors=[]
-    try:old,review,actions,errors,requests=recover(active,ov,ev)
+    monthly_index=None;monthly_before={};monthly_after={};monthly_status={"status":"AWAITING_MONTHLY_SOURCE_AUDIT"}
+    try:
+        src=retained_kaggle_source()
+        version=int((W/"retained-kaggle"/"verified").read_text().rsplit("/",1)[1])
+        cutoff=PREV if version!=132 else min(PREV,"2026-11-21")
+        monthly_index=Monthly.source_index(T,src,active,cutoff,version,DB/"stage248-monthly-source-index.json")
+        monthly_before=monthly_compare(active,monthly_index)
+        monthly_status={"status":"ALL_RUNNERS_AUDITED","version":version,"source_latest_eligible_date":monthly_index["source_latest_eligible_date"],"source_rows_scanned":monthly_index["source_rows_scanned"],"before":{v:Monthly.summary(rows) for v,rows in monthly_before.items()}}
+        for v,rows in monthly_before.items():T.dump(OUT/(v+"-monthly-source-before.json"),rows)
+        print("STAGE248_MONTHLY_SOURCE_BEFORE",json.dumps(monthly_status),flush=True)
+    except (OSError,ValueError,KeyError,RuntimeError,subprocess.SubprocessError) as e:
+        monthly_status={"status":"MONTHLY_SOURCE_AUDIT_RETRY_REQUIRED","error":type(e).__name__}
+        stage_errors.append({"stage":"MONTHLY_SOURCE_AUDIT","error":type(e).__name__})
+    try:old,review,actions,errors,requests=recover(active,ov,ev,monthly_before)
     except (OSError,ValueError,KeyError,RuntimeError) as e:
         stage_errors.append({"stage":"TARGETED_FORM","error":type(e).__name__});review=reviews(active,ov,ev);actions=[];errors=[];requests=[]
+    if monthly_index:
+        monthly_after=monthly_compare(active,monthly_index)
+        monthly_status["after"]={v:Monthly.summary(rows) for v,rows in monthly_after.items()}
+        for v,rows in monthly_after.items():T.dump(OUT/(v+"-monthly-source-after.json"),rows)
+        review=monthly_gate(review,monthly_after)
+        print("STAGE248_MONTHLY_SOURCE_AFTER",json.dumps(monthly_status),flush=True)
     for v,rr in review.items():T.dump(OUT/(v+"-pre-day-form-review.json"),rr)
     # First checkpoint: prior-day form only; current verified fields are then
     # merged, with separate reconciliation status, never treated as full day.
@@ -345,7 +394,7 @@ def main():
         views[v]={"through":d,"races":n,"runners":nr,"database_sha256":T.sha(db),"reference_sha256":T.sha(ref)}
     gaps={v:[r for r in rr if gap(r)] for v,rr in review.items()}
     T.dump(OUT/"form-review-requests.json",gaps)
-    state={"target":TARGET,"result_day":PREV,"status":"PRE_DAY_FORM_VERIFIED" if not any(gaps.values()) else "PRE_DAY_FORM_GAPS","races":len({r["race_id"] for r in active}),"active_runners":len(active),"initial_form_gaps":{v:sum(gap(r) for r in rr) for v,rr in old.items()},"form_gaps":{v:len(rr) for v,rr in gaps.items()},"overlaps":ov,"form_actions":actions,"external_errors":errors,"external_requests":requests,"incremental_merges":merged,"incremental_held":held,"hpr":hpr,"stage_errors":stage_errors,"checkpoint_status":"VERIFIED_PARTIAL" if stage_errors or any(gaps.values()) or held or hpr.get("status")!="HPR_VERIFIED_SCOPE" else "VERIFIED_SCOPE","score_ready":False,"production_changed":False}
+    state={"target":TARGET,"result_day":PREV,"status":"PRE_DAY_FORM_VERIFIED" if not any(gaps.values()) else "PRE_DAY_FORM_GAPS","races":len({r["race_id"] for r in active}),"active_runners":len(active),"initial_form_gaps":{v:sum(gap(r) for r in rr) for v,rr in old.items()},"form_gaps":{v:len(rr) for v,rr in gaps.items()},"overlaps":ov,"form_actions":actions,"external_errors":errors,"external_requests":requests,"incremental_merges":merged,"incremental_held":held,"hpr":hpr,"monthly_source_audit":monthly_status,"stage_errors":stage_errors,"checkpoint_status":"VERIFIED_PARTIAL" if stage_errors or any(gaps.values()) or held or hpr.get("status")!="HPR_VERIFIED_SCOPE" else "VERIFIED_SCOPE","score_ready":False,"production_changed":False}
     T.dump(OUT/"state.json",state);T.dump(DB/"stage248-state.json",state)
     new={**m,"target_exclusive":TARGET,"views":views,"candidate_hpr_sha256":T.sha(CAND) if CAND.is_file() else None,"monday_census_sha256":None,"monday_final_sha256":None,"production_changed":False}
     T.dump(DB/"manifest.json",new);T.dump(OUT/"checkpoint-manifest.json",new)
