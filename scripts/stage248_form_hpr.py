@@ -109,12 +109,21 @@ def retained_kaggle_source():
     release=None
     for version in (135,134,132):
         tag="stage248-kaggle-source-v"+str(version)
-        raw=subprocess.check_output(["gh","api","--paginate",f"repos/{repo}/releases?per_page=100","--jq",'.[] | select(.tag_name=="'+tag+'")'],timeout=60,text=True).strip()
+        # Direct ID for the verified retained v135 release; do not rely on
+        # paginated listing of drafts. The recovery job has draft access.
+        if version==135:
+            q=subprocess.run(["gh","api",f"repos/{repo}/releases/466435839"],capture_output=True,text=True,timeout=60)
+            if q.returncode:raise RuntimeError("RETAINED_V135_RELEASE_ACCESS_FAILED")
+            raw=q.stdout.strip()
+        else:
+            raw=subprocess.check_output(["gh","api","--paginate",f"repos/{repo}/releases?per_page=100","--jq",'.[] | select(.tag_name=="'+tag+'")'],timeout=60,text=True).strip()
         if raw:
             release=json.loads(raw)
+            if release.get("tag_name")!=tag:raise RuntimeError("RETAINED_KAGGLE_RELEASE_TAG_MISMATCH")
             break
-    if release is None:raise RuntimeError("RETAINED_KAGGLE_SOURCE_NOT_READY")
+    if release is None:raise RuntimeError("RETAINED_KAGGLE_SOURCE_NOT_READY_OR_DRAFT_NOT_VISIBLE")
     handle="deltaromeo/horse-racing-results-ukireland-2015-2025/versions/"+str(version)
+    print("STAGE248_SOURCE_RELEASE_VISIBLE",version,release.get("id"),flush=True)
     if release.get("draft") is not True:raise RuntimeError("RETAINED_KAGGLE_NOT_PRIVATE_DRAFT")
     assets={a["name"]:a for a in release["assets"]}
     parts=sorted(n for n in assets if n.startswith("source.tar.gz.gpg.part-"))
@@ -126,6 +135,7 @@ def retained_kaggle_source():
             subprocess.run(["gh","api",f"repos/{repo}/releases/assets/{assets[n]['id']}","-H","Accept: application/octet-stream"],stdout=f,check=True,timeout=420)
         if (sealed/n).stat().st_size!=assets[n]["size"]:raise RuntimeError("RETAINED_KAGGLE_ASSET_SIZE")
     subprocess.run(["sha256sum","--check","--strict","SHA256SUMS"],cwd=sealed,check=True,timeout=180)
+    print("STAGE248_SOURCE_ARCHIVE_HASHES_OK",version,flush=True)
     m=T.read(sealed/"source-manifest.json")
     if m.get("schema")!="stage248-kaggle-source-v1" or m.get("handle")!=handle:raise RuntimeError("RETAINED_KAGGLE_VERSION_MISMATCH")
     env=dict(os.environ);env["STAGE248_SEALED"]=str(sealed.resolve());env["STAGE248_SOURCE"]=str(src.resolve());env["GNUPGHOME"]=str((root/"gnupg").resolve())
@@ -356,7 +366,8 @@ def main():
         for v,rows in monthly_before.items():T.dump(OUT/(v+"-monthly-source-before.json"),rows)
         print("STAGE248_MONTHLY_SOURCE_BEFORE",json.dumps(monthly_status),flush=True)
     except (OSError,ValueError,KeyError,RuntimeError,subprocess.SubprocessError) as e:
-        monthly_status={"status":"MONTHLY_SOURCE_AUDIT_RETRY_REQUIRED","error":type(e).__name__}
+        monthly_status={"status":"MONTHLY_SOURCE_AUDIT_RETRY_REQUIRED","error":type(e).__name__,"reason":str(e) if isinstance(e,RuntimeError) and str(e).startswith(("RETAINED_","MONTHLY_")) else "SEE_STAGE_LOG"}
+        print("STAGE248_MONTHLY_SOURCE_ERROR",json.dumps(monthly_status),flush=True)
         stage_errors.append({"stage":"MONTHLY_SOURCE_AUDIT","error":type(e).__name__})
     try:old,review,actions,errors,requests=recover(active,ov,ev,monthly_before)
     except (OSError,ValueError,KeyError,RuntimeError) as e:
