@@ -33,3 +33,9 @@
 - Every next-day race classified to approved route; no silent drop or duplicate selection.
 - Correct output date, valid pre-off declaration fingerprint, new Combined 14D publication first. Verify live app counts, then old combined. If coverage is 97%, publish only genuinely ready races and report remaining 3% clearly once race-level gate is implemented.
 - Log all stage starts, completions, gaps, held reasons, repairs, checkpoint and downstream run IDs. Failures must be actionable, not hidden by green status.
+
+## Monthly raw Kaggle source retention (Stage248K)
+- Existing history checkpoints preserve imported Kaggle data, but the prior v134 staging release is only a delta, not the full raw source.
+- The new `.github/workflows/stage248-kaggle-retention.yml` creates a durable encrypted draft release `stage248-kaggle-source-v134` from exactly version 134, with per-file hashes and archive checksums. Re-running the retention workflow reuses an existing release instead of redownloading. No raw records in public files or artifacts.
+- Rolling recovery overrides the former KaggleHub download call with private retained-source restore only when targeted gaps require it. If the source has not yet been retained, alternate routes continue and the source remains explicitly pending. This change is scoped to Stage248, not legacy workflows.
+- Stage219A monitors version metadata without downloading. A new monthly version requires a separate pinned retention/import/validation decision; never auto-promote a changed version into live scoring without parity checks. Keep the prior encrypted source until its replacement is verified. Full raw retention and restore are awaiting first successful live validation.
