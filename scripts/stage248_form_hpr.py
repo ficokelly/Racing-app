@@ -72,10 +72,37 @@ def reviews(active,ov,ev):
         out[v]=rr
     return out
 
+def recent_archive_recovery(active, review):
+    """Use complete verified local fields with exact archived declaration IDs first."""
+    wanted={r["horse_id"] for rr in review.values() for r in rr if gap(r)}
+    dates={r["expected"] for rr in review.values() for r in rr if gap(r) and r.get("expected") and T.S.BASE<r["expected"]<PREV}
+    if not dates:return []
+    root=W/"stage248-recent-archive";root.mkdir(exist_ok=True)
+    for name in ("racecards.json","racecards-archive.json"):
+        if (DATA/name).is_file():shutil.copy2(DATA/name,root/name)
+    if (DATA/"stage178-history-evidence").is_dir():
+        shutil.copytree(DATA/"stage178-history-evidence",root/"stage178-history-evidence",dirs_exist_ok=True)
+    (root/"racing-results").mkdir(exist_ok=True)
+    for d in dates:
+        p=DATA/"racing-results"/(d+".json")
+        if p.is_file():shutil.copy2(p,root/"racing-results"/p.name)
+    T.S.build(root,PREV)
+    for p in (root/T.S.LEDGER).glob("*.json"):
+        doc=T.read(p)
+        doc["races"]=[x for x in doc["races"] if any(str(h["card"]["horse_id"]) in wanted for h in x["runners"])]
+        T.dump(p,doc)
+    actions=[]
+    for v in T.VIEWS:
+        actions.extend({"view":v,"route":"LOCAL_VERIFIED_DECLARATION_ARCHIVE",**x} for x in T.S.append(DB/v/"candidate.sqlite",DB/v/"candidate-reference.csv",TARGET,root=root))
+    return actions
+
 def recover(active,ov,ev):
     old=reviews(active,ov,ev);actions=[];errors=[];requests=[]
+    try:actions+=recent_archive_recovery(active,old)
+    except (OSError,ValueError,KeyError) as e:errors.append({"stage":"LOCAL_ARCHIVE","error":type(e).__name__})
+    current=reviews(active,ov,ev)
     dates={r["expected"] for rr in old.values() for r in rr if gap(r) and r.get("expected") and r["expected"]<PREV}
-    selected={r["horse_id"] for rr in old.values() for r in rr if gap(r)}
+    selected={r["horse_id"] for rr in current.values() for r in rr if gap(r)}
     if selected:
         subset=[r for r in active if r["horse_id"] in selected]
         for v in T.VIEWS:actions.append({"view":v,"identity_repairs":T.enrich_identity(DB/v/"candidate.sqlite",subset,ev)})
@@ -85,9 +112,33 @@ def recover(active,ov,ev):
         rr=reviews(active,ov,ev)
         dates={r["expected"] for rows in rr.values() for r in rows if gap(r) and r.get("expected") and r["expected"]<PREV}
         if dates:
-            cache={};ext,errors=T.fetch_external(dates,cache)
-            scoped={**ev,"fields":[e for e in ev["fields"] if e["date"] in dates]}
-            dec,requests=T.recover_fields(subset,rr,ext,scoped,PREV);actions+=dec
+            # Rotate bounded provider date batches to avoid starving later dates.
+            qfile=DB/"stage248-provider-queue.json";q=T.read(qfile,{})
+            if q.get("target")!=TARGET:q={"target":TARGET,"attempts":{}}
+            batch=set(sorted(dates,key=lambda d:(q["attempts"].get(d,0),-D.date.fromisoformat(d).toordinal()))[:8])
+            for d in batch:q["attempts"][d]=q["attempts"].get(d,0)+1
+            T.dump(qfile,q)
+            cache={};ext,errs=T.fetch_external(batch,cache);errors+=errs
+            if not q.get("official_denied"):
+                official,errs=T.fetch_racing_api(batch,subset,{v:[x for x in rows if x.get("expected") in batch] for v,rows in rr.items()})
+                errors+=errs
+                if any(e.get("http") in (401,402,403,429) for e in errs):q["official_denied"]=True
+                for d,rows in official.items():ext[d].extend(rows)
+                T.dump(qfile,q)
+            original_download=None
+            try:
+                import kagglehub
+                original_download=kagglehub.dataset_download
+                if q.get("kaggle_unavailable"):
+                    def unavailable(*a,**kw):raise RuntimeError("PINNED_KAGGLE_PREVIOUSLY_UNAVAILABLE")
+                    kagglehub.dataset_download=unavailable
+                scoped={**ev,"fields":[e for e in ev["fields"] if e["date"] in batch]}
+                limited={v:[x for x in rows if x.get("expected") in batch] for v,rows in rr.items()}
+                dec,req=T.recover_fields(subset,limited,ext,scoped,PREV);actions+=dec;requests+=req
+                if any(x.get("stage")=="PINNED_KAGGLE" for x in req):q["kaggle_unavailable"]=True
+                T.dump(qfile,q)
+            finally:
+                if original_download is not None:kagglehub.dataset_download=original_download
     return old,reviews(active,ov,ev),actions,errors,requests
 
 def ingest(intake):
@@ -206,12 +257,26 @@ def main():
         earlier={T.E.expected(p,PREV) for p in options if T.E.expected(p,PREV)}
         if len(earlier)==1:
             d=next(iter(earlier));r["last_run"]=(D.date.fromisoformat(TARGET)-D.date.fromisoformat(d)).days
-    old,review,actions,errors,requests=recover(active,ov,ev)
+    old=reviews(active,ov,ev);stage_errors=[]
+    try:old,review,actions,errors,requests=recover(active,ov,ev)
+    except (OSError,ValueError,KeyError,RuntimeError) as e:
+        stage_errors.append({"stage":"TARGETED_FORM","error":type(e).__name__});review=reviews(active,ov,ev);actions=[];errors=[];requests=[]
     for v,rr in review.items():T.dump(OUT/(v+"-pre-day-form-review.json"),rr)
     # First checkpoint: prior-day form only; current verified fields are then
     # merged, with separate reconciliation status, never treated as full day.
-    merged,profiles,held=ingest(intake)
-    hpr=rate(active,review,profiles,ev,m)
+    try:merged,profiles,held=ingest(intake)
+    except (OSError,ValueError,KeyError,RuntimeError) as e:
+        stage_errors.append({"stage":"INCREMENTAL_INTAKE","error":type(e).__name__});merged=[];profiles={};held=[{"reason":"RETRY_INTAKE_STAGE"}]
+    # HPR writes are isolated. Preserve prior ledger on operational failure;
+    # assertions and SQLite integrity failures remain hard stops.
+    backup=W/"stage248-hpr-before.sqlite"
+    if CAND.is_file():shutil.copy2(CAND,backup)
+    try:hpr=rate(active,review,profiles,ev,m)
+    except (OSError,ValueError,KeyError,RuntimeError) as e:
+        if backup.is_file():shutil.copy2(backup,CAND)
+        else:CAND.unlink(missing_ok=True)
+        stage_errors.append({"stage":"HPR","error":type(e).__name__});hpr={"status":"HPR_RETRY_REQUIRED","affected":0,"verified":0,"gaps":None}
+    backup.unlink(missing_ok=True)
     views={}
     for v in T.VIEWS:
         db=DB/v/"candidate.sqlite";ref=DB/v/"candidate-reference.csv"
@@ -223,7 +288,7 @@ def main():
         views[v]={"through":d,"races":n,"runners":nr,"database_sha256":T.sha(db),"reference_sha256":T.sha(ref)}
     gaps={v:[r for r in rr if gap(r)] for v,rr in review.items()}
     T.dump(OUT/"form-review-requests.json",gaps)
-    state={"target":TARGET,"result_day":PREV,"status":"PRE_DAY_FORM_VERIFIED" if not any(gaps.values()) else "PRE_DAY_FORM_GAPS","races":len({r["race_id"] for r in active}),"active_runners":len(active),"initial_form_gaps":{v:sum(gap(r) for r in rr) for v,rr in old.items()},"form_gaps":{v:len(rr) for v,rr in gaps.items()},"overlaps":ov,"form_actions":actions,"external_errors":errors,"external_requests":requests,"incremental_merges":merged,"incremental_held":held,"hpr":hpr,"score_ready":False,"production_changed":False}
+    state={"target":TARGET,"result_day":PREV,"status":"PRE_DAY_FORM_VERIFIED" if not any(gaps.values()) else "PRE_DAY_FORM_GAPS","races":len({r["race_id"] for r in active}),"active_runners":len(active),"initial_form_gaps":{v:sum(gap(r) for r in rr) for v,rr in old.items()},"form_gaps":{v:len(rr) for v,rr in gaps.items()},"overlaps":ov,"form_actions":actions,"external_errors":errors,"external_requests":requests,"incremental_merges":merged,"incremental_held":held,"hpr":hpr,"stage_errors":stage_errors,"checkpoint_status":"VERIFIED_PARTIAL" if stage_errors or any(gaps.values()) or held or hpr.get("status")!="HPR_VERIFIED_SCOPE" else "VERIFIED_SCOPE","score_ready":False,"production_changed":False}
     T.dump(OUT/"state.json",state);T.dump(DB/"stage248-state.json",state)
     new={**m,"target_exclusive":TARGET,"views":views,"candidate_hpr_sha256":T.sha(CAND) if CAND.is_file() else None,"monday_census_sha256":None,"monday_final_sha256":None,"production_changed":False}
     T.dump(DB/"manifest.json",new);T.dump(OUT/"checkpoint-manifest.json",new)
