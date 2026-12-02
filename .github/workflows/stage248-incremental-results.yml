@@ -5,6 +5,10 @@ on:
     paths:
       - '.github/workflows/stage248-incremental-results.yml'
       - 'scripts/stage248_incremental_results.py'
+  workflow_run:
+    workflows: ['Stage74 - Automatic External Racing Gap Checks']
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
     inputs:
       result_day:
@@ -30,6 +34,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   reconcile:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 12
     env:
@@ -59,7 +64,7 @@ jobs:
           hour=$(TZ=Europe/Dublin date +%H)
           if [ -n "$REQUESTED_DAY" ]; then
             day=$(python -c 'import datetime,os; print(datetime.date.fromisoformat(os.environ["REQUESTED_DAY"]))')
-          elif [ "$EVENT" = schedule ] && [ "$((10#$hour))" -lt 6 ]; then
+          elif { [ "$EVENT" = schedule ] || [ "$EVENT" = workflow_run ]; } && [ "$((10#$hour))" -lt 6 ]; then
             day=$(TZ=Europe/Dublin date -d yesterday +%F)
           fi
           echo "day=$day" >> "$GITHUB_OUTPUT"
@@ -77,6 +82,13 @@ jobs:
             gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .path==".github/workflows/stage248-incremental-results.yml"' >/dev/null
             gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "stage248-intake-$DAY" --dir stage248-prior
             test -s stage248-prior/checkpoint.json
+            # Avoid duplicate sweeps when the upstream event and cron arrive together.
+            if [ "$EVENT" = workflow_run ]; then
+              if python -c 'import json,datetime as D; t=D.datetime.fromisoformat(json.load(open("stage248-prior/state.json"))["checked_at"].replace("Z","+00:00")); raise SystemExit(0 if 0<=(D.datetime.now(D.timezone.utc)-t).total_seconds()<2400 else 1)'; then
+                echo "skip=true" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            fi
             # Overnight retries stop as soon as the day is fully reconciled.
             hour=$(TZ=Europe/Dublin date +%H)
             if [ "$EVENT" = schedule ] && [ "$((10#$hour))" -lt 6 ] && jq -e '.status=="VERIFIED_DAY_INTAKE"' stage248-prior/state.json >/dev/null; then
