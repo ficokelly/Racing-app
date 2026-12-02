@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""Stage248: incremental all-discipline result intake; no production writes.
+
+Persist the full declaration census, verified results and conflict queue across
+runs. Only explicit final outcomes are accepted. Partial days are never marked
+as complete in the authoritative history database.
+"""
+import argparse
+import collections as C
+import datetime as D
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+from zoneinfo import ZoneInfo
+from scripts import rhp_stage74_external_gap_recovery as PE
+from scripts.rhp_runner_eligibility import eligibility
+
+TZ = ZoneInfo("Europe/Dublin")
+UTC = D.timezone.utc
+DATA = Path("data")
+OUT = Path("stage248-output")
+PRIOR = Path("stage248-prior")
+NR = {"nr","nonrunner","withdrawn","scratched","dns","didnotstart","nonstarter"}
+TERMINAL = {"pu":"PU","pulledup":"PU","f":"F","fell":"F","ur":"UR",
+    "unseatedrider":"UR","bd":"BD","broughtdown":"BD","ro":"RO","ranout":"RO",
+    "r":"REF","ref":"REF","refused":"REF","su":"SU","slippedup":"SU",
+    "co":"CO","carriedout":"CO","dq":"DQ","dsq":"DQ","disqualified":"DQ"}
+
+def read(p, default):
+    return json.loads(p.read_text()) if p.is_file() else default
+
+def write(p, obj):
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(obj, sort_keys=True, indent=2, ensure_ascii=False)+"\n")
+
+def digest(obj):
+    return hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(",",":"),ensure_ascii=False).encode()).hexdigest()
+
+def norm(v):
+    return PE.simple(v)
+
+def horse(v):
+    return PE.horse(v)
+
+def course(v):
+    k=PE.course(v)
+    return {"kemptonpark":"kempton","bangor":"bangorondee","chelmsfordcity":"chelmsford"}.get(k,k)
+
+def moment(v):
+    d=PE.moment(v)
+    return d.astimezone(TZ) if d else None
+
+def outcome(row):
+    raw=row.get("position")
+    s=norm(row.get("status") or row.get("outcome"))
+    t=norm(raw)
+    if s in NR or t in NR:
+        return ("NR",None) if raw in (None,"") or t in NR else ("UNKNOWN",None)
+    if s in TERMINAL or t in TERMINAL:
+        return (TERMINAL.get(s) or TERMINAL[t],None) if raw in (None,"") or t in TERMINAL else ("UNKNOWN",None)
+    if not isinstance(raw,bool) and re.fullmatch(r"[1-9][0-9]*(?:\.0+)?",str(raw)):
+        return ("FINISHED",int(float(raw)))
+    return ("UNKNOWN",None)
+
+def signature(r):
+    return sorted((horse(h["horse"]),*outcome(h)) for h in r["runners"])
+
+def discipline(rows):
+    t=" ".join(str(h.get("type") or "").lower() for h in rows)
+    surfaces={norm(h.get("surface")) for h in rows}
+    if any(v in t for v in ("hurdle","chase","nh flat","nhf","national hunt","bumper","jump")):return "JUMPS"
+    if surfaces and surfaces <= {"aw","allweather","synthetic","polytrack","tapeta","fibresand"}:return "AW"
+    if "flat" in t and surfaces=={"turf"}:return "FLAT_TURF"
+    return "UNCLASSIFIED"
+
+def rows_from(doc):
+    return doc.get("runners",[]) if isinstance(doc,dict) else []
+
+def census(day, previous, archive, fresh):
+    by={}
+    for row in [*previous,*archive,*fresh]:
+        if row.get("date")!=day or not row.get("race_id") or not row.get("horse_id") or not row.get("horse"):continue
+        t=moment(row.get("race_time"))
+        if not t or t.date().isoformat()!=day:continue
+        key=(str(row["race_id"]),str(row["horse_id"]))
+        old=by.get(key)
+        # Keep last known pre-off runner eligibility when a completed card
+        # labels every horse as RACE_NOT_RUNNING.
+        if old and eligibility(row)=="RACE_NOT_RUNNING":
+            row={**row,"race_status":old.get("race_status")}
+        by[key]=row
+    grouped=C.defaultdict(list)
+    for (rid,_),row in by.items():grouped[rid].append(row)
+    return dict(grouped)
+
+def validate(r, declared, now):
+    if r.get("status")!="final":return "NOT_FINAL"
+    t=moment(r.get("off_dt") or r.get("race_time"))
+    clocks={moment(h["race_time"]) for h in declared}
+    if None in clocks or len(clocks)!=1:return "DECLARATION_TIME_CONFLICT"
+    scheduled=next(iter(clocks))
+    if not t or t.date()!=scheduled.date() or abs((t-scheduled).total_seconds())>720 or t>now or scheduled>now:return "TIME_MISMATCH"
+    if course(r.get("course"))!=course(declared[0].get("course")):return "COURSE_MISMATCH"
+    rr=r.get("runners",[])
+    names={horse(h.get("horse")):h for h in declared}
+    actual={horse(h.get("horse")):h for h in rr}
+    if not all(names) or not all(actual) or len(names)!=len(declared) or len(actual)!=len(rr):return "DUPLICATE_OR_EMPTY_NAME"
+    if not actual or not set(actual)<=set(names):return "UNEXPECTED_RUNNER"
+    # A missing runner needs explicit withdrawal/reserve evidence, not a
+    # completed race flag, missing odds, or a guessed terminal outcome.
+    if any(eligibility(names[n]) not in ("NON_RUNNER","RESERVE") for n in set(names)-set(actual)):return "MISSING_DECLARED_RUNNER"
+    if any(eligibility(names[n])=="NON_RUNNER" and outcome(h)[0]!="NR" for n,h in actual.items()):return "NONRUNNER_CONFLICT"
+    states=[outcome(h) for h in rr]
+    ranks=sorted(p for s,p in states if p is not None)
+    if any(s=="UNKNOWN" for s,p in states):return "UNKNOWN_TERMINAL_STATUS"
+    if not ranks or any(n!=ranks.index(n)+1 for n in ranks):return "INCOMPLETE_FINISHING_ORDER"
+    return None
+
+def provider_result(r):
+    if r.get("country") not in ("GB","IE") or r.get("status")!="final" or not PE.full_field(r) or not r.get("race_id"):return None
+    t=moment(r.get("start_time"))
+    if not t:return None
+    runners=[]
+    for h in PE.runners_of(r):
+        if not isinstance(h,dict) or not PE.ext_name(h):return None
+        s,p=outcome(h)
+        row={"horse":PE.ext_name(h),"position":p,"status":s,"sp":PE.fractional(h.get("sp_fractional") or h.get("sp") or h.get("sp_decimal"))}
+        for k in ("trainer","jockey","overall_beaten","comment"):
+            if h.get(k) is not None:row[k]=h[k]
+        runners.append(row)
+    return {"date":t.date().isoformat(),"course":r.get("venue_canonical") or r.get("venue"),
+        "off_dt":t.isoformat(),"status":"final","region":r["country"],"runners":runners,
+        "source":"verified PuntersEdge final results","external_verification":{"source":"PuntersEdge documented final full field","source_race_id":r["race_id"],"full_field_confirmed":True}}
+
+def trusted(r):
+    v=r.get("external_verification") or {}
+    return (r.get("status")=="final" and v.get("full_field_confirmed") is True
+        and bool(v.get("source_race_id")) and "puntersedge" in str(v.get("source","")).lower())
+
+def reconcile(day, groups, old, candidates, now):
+    verified={}; held=[]; future=[]; abandoned=[]; changes=[]
+    for rid,declared in sorted(groups.items()):
+        scheduled=moment(declared[0]["race_time"])
+        label={"race_id":rid,"course":declared[0]["course"],"off":declared[0]["race_time"],"discipline":discipline(declared)}
+        if scheduled>now:
+            future.append(label);continue
+        valid=[]; reasons=[]
+        for r in candidates:
+            if r.get("date")!=day or course(r.get("course"))!=course(label["course"]):continue
+            t=moment(r.get("off_dt") or r.get("race_time"))
+            if not t or abs((t-scheduled).total_seconds())>720:continue
+            err=validate(r,declared,now)
+            if err:reasons.append(err)
+            else:valid.append(r)
+        previous=old.get(rid)
+        if previous:
+            err=validate(previous,declared,now)
+            if err:
+                held.append({**label,"reason":"PRIOR_VERIFIED_FIELD_RECHECK_REQUIRED","details":[err]});continue
+            valid.append(previous)
+        sigs={digest(signature(r)) for r in valid}
+        if len(sigs)>1:
+            held.append({**label,"reason":"CONFLICTING_FINAL_OUTCOMES","details":sorted(sigs)});continue
+        if valid:
+            # Preserve accepted outcomes and existing metadata. Conflicting
+            # reported people or margins must be reviewed, not silently changed.
+            if previous:
+                best=previous
+                for candidate in valid:
+                    a={horse(h["horse"]):h for h in best["runners"]}
+                    b={horse(h["horse"]):h for h in candidate["runners"]}
+                    if set(a)!=set(b):continue
+                    for n in a:
+                        for k in ("trainer","jockey","sp","overall_beaten"):
+                            if a[n].get(k) not in (None,"") and b[n].get(k) not in (None,"") and str(a[n][k])!=str(b[n][k]):
+                                changes.append({**label,"horse":a[n]["horse"],"field":k,"reason":"METADATA_REVIEW_REQUIRED"})
+                if any(c["race_id"]==rid for c in changes):
+                    held.append({**label,"reason":"CONFLICTING_FINAL_METADATA"});continue
+            else:
+                best=max(valid,key=lambda r:sum(bool(h.get(k)) for h in r["runners"] for k in ("trainer","jockey","sp","overall_beaten")))
+            verified[rid]=best
+        elif all(norm(h.get("race_status")) in ("abandoned","cancelled","canceled","void") for h in declared):
+            abandoned.append(label)
+        else:
+            held.append({**label,"reason":"AWAITING_VERIFIED_COMPLETE_FIELD","details":sorted(set(reasons))})
+    # A provider result may never be assigned to two races.
+    used=C.defaultdict(list)
+    for rid,r in verified.items():used[str(r["external_verification"]["source_race_id"])].append(rid)
+    for ids in used.values():
+        if len(ids)>1:
+            for rid in ids:
+                verified.pop(rid,None);held.append({"race_id":rid,"reason":"DUPLICATE_PROVIDER_RESULT"})
+    return verified,held,future,abandoned,changes
+
+def run(day):
+    now=D.datetime.now(TZ); target=(D.date.fromisoformat(day)+D.timedelta(days=1)).isoformat()
+    state=read(PRIOR/"checkpoint.json",{})
+    if state:
+        assert state["schema"]=="stage248-intake-v1" and state["result_day"]==day
+        assert state["payload_sha256"]==digest(state["payload"]),"PRIOR_CHECKPOINT_DIGEST_MISMATCH"
+    payload=state.get("payload",{})
+    fresh=rows_from(read(DATA/"racecards.json",{}))
+    archive=rows_from(read(DATA/"racecards-archive.json",{}))
+    groups=census(day,payload.get("declarations",[]),archive,fresh)
+    assert groups,"NO_DECLARATION_CENSUS"
+    errors=[]; candidates=[]
+    for r in read(DATA/"racing-results"/(day+".json"),{}).get("results",[]):
+        if trusted(r):candidates.append(r)
+    key=os.environ.get("PUNTERSEDGE_API_KEY","")
+    if not key:errors.append("NO_PUNTERSEDGE_CREDENTIAL")
+    else:
+        for query_day in (day,target):
+            raw,err=PE.get_date(key,query_day)
+            if err:
+                errors.append(err)
+                if err in ("HTTP_401","HTTP_402","HTTP_403","HTTP_429"):break
+                continue
+            for r in raw:
+                if isinstance(r,dict):
+                    q=provider_result(r)
+                    if q and q["date"]==day:candidates.append(q)
+    verified,held,future,abandoned,changes=reconcile(day,groups,payload.get("verified",{}),candidates,now)
+    # Keep prior accepted evidence even if a new correction is held; do not
+    # include held fields in the current ingestion-ready result list.
+    retained={**payload.get("verified",{}),**verified}
+    decl=[h for g in groups.values() for h in g]
+    new_payload={"declarations":decl,"verified":retained}
+    counts={}
+    for d in sorted({discipline(g) for g in groups.values()}):
+        ids={rid for rid,g in groups.items() if discipline(g)==d}
+        counts[d]={"declared":len(ids),"verified":len(ids & set(verified)),
+            "pending":sum(h["race_id"] in ids for h in held),"future":sum(h["race_id"] in ids for h in future),
+            "abandoned":sum(h["race_id"] in ids for h in abandoned)}
+    next_horses={str(h["horse_id"]) for h in fresh if h.get("date")==target and h.get("horse_id") and eligibility(h)=="ACTIVE"}
+    overlaps=[{"race_id":rid,"horse":h["horse"],"horse_id":h["horse_id"],"result_verified":rid in verified} for rid,g in groups.items() for h in g if str(h["horse_id"]) in next_horses]
+    complete=bool(groups and not held and not future and not errors and len(verified)+len(abandoned)==len(groups))
+    summary={"schema":"stage248-summary-v1","result_day":day,"target":target,"checked_at":now.isoformat(),
+        "status":"VERIFIED_DAY_INTAKE" if complete else "PENDING_INCREMENTAL_INTAKE",
+        "declared":len(groups),"verified":len(verified),"newly_verified":len(set(verified)-set(payload.get("verified",{}))),
+        "pending":held,"future":future,"abandoned":abandoned,"metadata_reviews":changes,"source_errors":errors,
+        "disciplines":counts,"overlaps":overlaps,"authoritative_history_changed":False,"score_ready":False}
+    write(OUT/"checkpoint.json",{"schema":"stage248-intake-v1","result_day":day,"payload_sha256":digest(new_payload),"payload":new_payload})
+    write(OUT/"verified-results.json",{"date":day,"results":[verified[k] for k in sorted(verified)],"held":held,"abandoned":abandoned})
+    write(OUT/"state.json",summary)
+    print(json.dumps({k:v for k,v in summary.items() if k not in ("pending","future","overlaps","metadata_reviews")},indent=2),flush=True)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+            f.write(f"### Stage248 {day}: {summary['status']}\n\n| Discipline | Declared | Verified | Pending | Future | Abandoned |\n|---|---:|---:|---:|---:|---:|\n")
+            for d,c in counts.items():f.write("| "+d+" | "+" | ".join(str(c[k]) for k in ("declared","verified","pending","future","abandoned"))+" |\n")
+            f.write(f"\nNewly verified: {summary['newly_verified']}; source errors: {errors}; overlaps: {len(overlaps)}.\n")
+
+def selftest():
+    day="2026-12-02"; off=day+"T13:00:00+00:00"; now=moment(day+"T14:00:00+00:00")
+    g=[dict(date=day,course="Test",race_id="r",horse_id=str(i),horse=n,race_time=off,type="Hurdle",number=str(i)) for i,n in enumerate(("Alpha","Bravo","Charlie"),1)]
+    def result(rows):
+        return dict(date=day,course="Test",off_dt=off,status="final",runners=rows,external_verification={"source_race_id":"x"})
+    r=result([dict(horse="Alpha",position=1,status="ran"),dict(horse="Bravo",position=2,status="ran"),dict(horse="Charlie",position=None,status="pu")])
+    assert validate(r,g,now) is None
+    assert validate(result(r["runners"][:-1]),g,now)=="MISSING_DECLARED_RUNNER"
+    q=json.loads(json.dumps(r));q["runners"][-1]["status"]="ran"
+    assert validate(q,g,now)=="UNKNOWN_TERMINAL_STATUS"
+    tie=json.loads(json.dumps(r));tie["runners"][1]["position"]=1
+    assert validate(tie,g,now) is None
+    verified,held,_,_,_=reconcile(day,{"r":g},{},[r],now)
+    assert len(verified)==1 and not held
+    verified,held,_,_,_=reconcile(day,{"r":g},verified,[],now)
+    assert len(verified)==1 and not held
+    verified,held,_,_,_=reconcile(day,{"r":g},verified,[tie],now)
+    assert not verified and held[0]["reason"]=="CONFLICTING_FINAL_OUTCOMES"
+    assert outcome({"position":None,"status":"carried out"})==("CO",None)
+    assert outcome({"position":None,"status":"ran"})==("UNKNOWN",None)
+    print("Stage248 tests passed")
+
+if __name__=="__main__":
+    p=argparse.ArgumentParser()
+    p.add_argument("--date",default=D.datetime.now(TZ).date().isoformat())
+    p.add_argument("--self-test",action="store_true")
+    a=p.parse_args()
+    if a.self_test:selftest()
+    else:run(D.date.fromisoformat(a.date).isoformat())
