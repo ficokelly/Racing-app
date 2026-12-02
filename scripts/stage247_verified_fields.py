@@ -84,8 +84,17 @@ def prepare():
     held={rid:[h['horse'] for h in hs if h['horse_id'] not in good] for rid,hs in actual.items() if any(h['horse_id'] not in good for h in hs)}
     existing=read(DATA/'strategy-combined-14d.json',{'races':[]})
     published={r['race_id'] for r in existing['races'] if r.get('date')==TARGET}
-    eligible={rid for rid,hs in actual.items() if rid not in held and rid not in published and in_group(hs[0]) and clock(hs[0])>now()+D.timedelta(minutes=12)}
-    scope={'group':group(),'target':TARGET,'full_races':len(actual),'full_active':len(cards),'eligible':sorted(eligible),'held_hpr':held,'all_fingerprints':fullfp,'already_published':sorted(published),'source_run':int(read(W/'checkpoint-input-receipt.json')['source_run'])}
+    # Exact classifier output from Stage247AJ next-three (job 143382985576).
+    # No approved frozen route for this claiming/selling hurdle. Keep the
+    # whole race pending rather than changing the approved route map.
+    unrouted={}
+    rid='rac_32306203566'
+    if rid in actual:
+        h=actual[rid][0]
+        assert Controller.normalized().venue(h['course'])=='catterick' and clock(h).strftime('%H:%M')=='12:50' and 'claiming hurdle' in h['race_name'].lower()
+        unrouted[rid]='HURDLE_CLAIMING_SELLING: NO_APPROVED_HISTORICAL_ROUTE'
+    eligible={rid for rid,hs in actual.items() if rid not in held and rid not in unrouted and rid not in published and in_group(hs[0]) and clock(hs[0])>now()+D.timedelta(minutes=12)}
+    scope={'held_unrouted':unrouted,'group':group(),'target':TARGET,'full_races':len(actual),'full_active':len(cards),'eligible':sorted(eligible),'held_hpr':held,'all_fingerprints':fullfp,'already_published':sorted(published),'source_run':int(read(W/'checkpoint-input-receipt.json')['source_run'])}
     dump(R/'verified-field-scope.json',scope);dump(R/'full-day-state.json',state)
     print('STAGE247_VERIFIED_FIELD_SCOPE',group(),[(actual[k][0]['course'],actual[k][0]['race_time'],len(actual[k])) for k in sorted(eligible)],'held',len(held),flush=True)
     if not eligible:
