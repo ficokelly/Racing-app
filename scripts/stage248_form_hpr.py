@@ -101,15 +101,19 @@ def retained_kaggle_source():
     No internet dataset downloads from daily recovery, ever.
     """
     import subprocess
-    tag="stage248-kaggle-source-v134"
-    handle="deltaromeo/horse-racing-results-ukireland-2015-2025/versions/134"
     root=W/"retained-kaggle";src=root/"source";sealed=root/"sealed"
     if (root/"verified").is_file():return str(src.resolve())
     if not os.environ.get("HISTORY_BACKUP_PASSPHRASE"):raise RuntimeError("RETAINED_SOURCE_SECRET_MISSING")
     repo=os.environ["GITHUB_REPOSITORY"]
-    raw=subprocess.check_output(["gh","api","--paginate",f"repos/{repo}/releases?per_page=100","--jq",'.[] | select(.tag_name=="'+tag+'")'],timeout=60,text=True).strip()
-    if not raw:raise RuntimeError("RETAINED_KAGGLE_SOURCE_NOT_READY")
-    release=json.loads(raw)
+    release=None
+    for version in (134,132):
+        tag="stage248-kaggle-source-v"+str(version)
+        raw=subprocess.check_output(["gh","api","--paginate",f"repos/{repo}/releases?per_page=100","--jq",'.[] | select(.tag_name=="'+tag+'")'],timeout=60,text=True).strip()
+        if raw:
+            release=json.loads(raw)
+            break
+    if release is None:raise RuntimeError("RETAINED_KAGGLE_SOURCE_NOT_READY")
+    handle="deltaromeo/horse-racing-results-ukireland-2015-2025/versions/"+str(version)
     if release.get("draft") is not True:raise RuntimeError("RETAINED_KAGGLE_NOT_PRIVATE_DRAFT")
     assets={a["name"]:a for a in release["assets"]}
     parts=sorted(n for n in assets if n.startswith("source.tar.gz.gpg.part-"))
@@ -132,7 +136,7 @@ def retained_kaggle_source():
     for n,x in actual.items():
         if x.is_symlink() or x.stat().st_size!=expected[n]["bytes"] or T.sha(x)!=expected[n]["sha256"]:raise RuntimeError("RETAINED_KAGGLE_FILE_HASH_MISMATCH")
     (root/"verified").write_text(handle)
-    print("STAGE248_REUSED_PINNED_KAGGLE_V134",len(actual),flush=True)
+    print("STAGE248_REUSED_PINNED_KAGGLE",json.dumps({"version":version,"files":len(actual),"fallback":version==132,"maximum_approved_date":"2026-11-20" if version==132 else None}),flush=True)
     return str(src.resolve())
 
 def recover(active,ov,ev):
@@ -172,6 +176,16 @@ def recover(active,ov,ev):
                     if handle!="deltaromeo/horse-racing-results-ukireland-2015-2025/versions/134":raise RuntimeError("UNAPPROVED_KAGGLE_VERSION")
                     return retained_kaggle_source()
                 kagglehub.dataset_download=reuse_pinned
+                original_load=T.V.load_source
+                def scoped_load(source,dates):
+                    handle=(W/"retained-kaggle"/"verified").read_text()
+                    version=int(handle.rsplit("/",1)[1])
+                    if version==132:
+                        dates={d for d in dates if d<="2026-11-20"}
+                    q["actual_kaggle_version"]=version
+                    q["kaggle_source_date_scope"]=sorted(dates)
+                    return original_load(source,dates) if dates else ({},{})
+                T.V.load_source=scoped_load
                 scoped={**ev,"fields":[e for e in ev["fields"] if e["date"] in batch]}
                 limited={v:[x for x in rows if x.get("expected") in batch] for v,rows in rr.items()}
                 dec,req=T.recover_fields(subset,limited,ext,scoped,PREV);actions+=dec;requests+=req
@@ -179,6 +193,7 @@ def recover(active,ov,ev):
                 T.dump(qfile,q)
             finally:
                 if original_download is not None:kagglehub.dataset_download=original_download
+                if "original_load" in locals():T.V.load_source=original_load
     return old,reviews(active,ov,ev),actions,errors,requests
 
 def ingest(intake):
