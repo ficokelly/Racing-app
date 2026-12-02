@@ -1,0 +1,93 @@
+name: Stage248K - Retain pinned Kaggle source privately
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage248-kaggle-retention.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: stage248-kaggle-retention-v134
+  cancel-in-progress: false
+jobs:
+  retain:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      TAG: stage248-kaggle-source-v134
+      HANDLE: deltaromeo/horse-racing-results-ukireland-2015-2025/versions/134
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Check existing encrypted source release
+        id: existing
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.tag_name==env.TAG)' > "$RUNNER_TEMP/stage248-existing.json"
+          if test -s "$RUNNER_TEMP/stage248-existing.json"; then
+            jq -e '.draft==true and ([.assets[].name]|index("SHA256SUMS"))!=null and ([.assets[].name]|index("source-manifest.json"))!=null and ([.assets[].name|select(startswith("source.tar.gz.gpg.part-"))]|length)>0' "$RUNNER_TEMP/stage248-existing.json" >/dev/null
+            echo "reuse=true" >> "$GITHUB_OUTPUT"
+            echo "Existing encrypted pinned source retained; no download"
+          else
+            echo "reuse=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Download exact version once, capture safe diagnostic if denied
+        if: steps.existing.outputs.reuse == 'false'
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          pip install kagglehub==0.4.3 kagglesdk==0.1.38
+          mkdir -p "$RUNNER_TEMP/stage248-kaggle/sealed"
+          python - <<'PY'
+          import hashlib,json,os,pathlib,kagglehub
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])/'stage248-kaggle'
+          try:
+              p=pathlib.Path(kagglehub.dataset_download(os.environ['HANDLE'])).resolve()
+          except Exception as e:
+              response=getattr(e,'response',None)
+              code=getattr(response,'status_code',None) or getattr(e,'status_code',None)
+              if not isinstance(code,int):code=None
+              print('KAGGLE_SOURCE_DOWNLOAD_FAILED',json.dumps({'exception':type(e).__name__,'http_status':code,'handle':os.environ['HANDLE']}),flush=True)
+              raise SystemExit(1)
+          assert p.is_dir()
+          files=[x for x in sorted(p.rglob('*')) if x.is_file()]
+          assert files and all(not x.is_symlink() for x in files)
+          assert any(x.suffix.lower() in ('.csv','.zip','.gz') for x in files)
+          entries=[]
+          for x in files:
+              with x.open('rb') as f:sha=hashlib.file_digest(f,'sha256').hexdigest()
+              entries.append({'path':x.relative_to(p).as_posix(),'bytes':x.stat().st_size,'sha256':sha})
+          (root/'source-path').write_text(str(p))
+          (root/'sealed/source-manifest.json').write_text(json.dumps({'schema':'stage248-kaggle-source-v1','handle':os.environ['HANDLE'],'files':entries},indent=2))
+          print('KAGGLE_SOURCE_DOWNLOADED',len(entries),sum(x['bytes'] for x in entries),flush=True)
+          PY
+      - name: Encrypt and verify raw source without publishing plaintext
+        if: steps.existing.outputs.reuse == 'false'
+        run: |
+          set -euo pipefail
+          w="$RUNNER_TEMP/stage248-kaggle";src=$(cat "$w/source-path")
+          export GNUPGHOME="$w/gnupg";mkdir -p -m 700 "$GNUPGHOME"
+          tar -C "$src" -cf - . | gzip -1 > "$w/source.tar.gz"
+          sha=$(sha256sum "$w/source.tar.gz" | cut -d' ' -f1)
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --cipher-algo AES256 --s2k-mode 3 --s2k-digest-algo SHA512 --compress-algo none --output "$w/source.tar.gz.gpg" --symmetric "$w/source.tar.gz" 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          test "$sha" = "$(gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$w/source.tar.gz.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE" | sha256sum | cut -d' ' -f1)"
+          split -b 900M -d -a 3 "$w/source.tar.gz.gpg" "$w/sealed/source.tar.gz.gpg.part-"
+          (cd "$w/sealed" && sha256sum source.tar.gz.gpg.part-* source-manifest.json > SHA256SUMS)
+      - name: Retain encrypted archive as persistent draft release
+        if: steps.existing.outputs.reuse == 'false'
+        run: |
+          set -euo pipefail
+          w="$RUNNER_TEMP/stage248-kaggle/sealed"
+          gh release create "$TAG" "$w"/source.tar.gz.gpg.part-* "$w/SHA256SUMS" "$w/source-manifest.json" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" --title "Encrypted pinned Kaggle source v134" --notes "Internal private encrypted source cache; do not publish. No production changes."
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[]|select(.tag_name==env.TAG)' | jq -e '.draft==true and ([.assets[].name]|index("SHA256SUMS"))!=null and ([.assets[].name]|index("source-manifest.json"))!=null and ([.assets[].name|select(startswith("source.tar.gz.gpg.part-"))]|length)>0' >/dev/null
+          echo "PINNED_KAGGLE_SOURCE_RETAINED"
+      - name: Remove private temporary files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/stage248-kaggle" "$HOME/.cache/kagglehub"
