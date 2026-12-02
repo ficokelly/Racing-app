@@ -16,6 +16,13 @@ def group():return os.environ['PRIORITY_GROUP']
 def in_group(r):
     t=clock(r).strftime('%H:%M')
     if group()=='claiming-hurdle':return r['race_id']=='rac_32306203566' and t=='12:50'
+    # Difference of the two audited complete-field reports, runs
+    # 46855324266 and 46866176656. Do not duplicate the active AJ batch.
+    newly_verified={
+        'new-jumps':{('13:20','catterick'),('13:50','catterick'),('14:20','catterick'),('14:50','catterick'),('15:13','haydock')},
+        'new-aw':{('15:40','dundalk'),('15:50','newcastle'),('16:50','newcastle'),('17:30','southwell'),('18:10','dundalk')},
+    }
+    if group() in newly_verified:return (t,Controller.normalized().venue(r['course'])) in newly_verified[group()]
     return (t<='12:20' if group()=='first-two' else '12:20'<t<='13:05' if group()=='next-three' else t>'13:05')
 def prepare():
     # The preceding resume step already revalidated all prior results and the
