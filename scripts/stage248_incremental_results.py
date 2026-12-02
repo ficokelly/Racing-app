@@ -273,6 +273,104 @@ def recover_actual_people(day,verified,errors):
             break
     return actions
 
+def recover_published_meeting(day,groups,candidates,now,errors):
+    """Use published weighed-in meeting results to complete known provider fields.
+    Match exact declaration field, course, scheduled time, explicit starter count,
+    and every known provider outcome; never infer unknown finishing states.
+    """
+    import urllib.request,urllib.error
+    from urllib.parse import urlparse
+    from bs4 import BeautifulSoup
+    date=D.date.fromisoformat(day); bycourse=C.defaultdict(list)
+    for rid,g in groups.items():
+        t=moment(g[0]["race_time"])
+        if t and t<=now:bycourse[course(g[0]["course"])].append((rid,g))
+    extra=[];stop=False
+    def parse_position(v):
+        m=re.fullmatch(r"(\d+)(?:st|nd|rd|th)?",v,re.I)
+        if m:return ("FINISHED",int(m.group(1)))
+        n=norm(v)
+        if n in NR:return ("NR",None)
+        if n in TERMINAL:return (TERMINAL[n],None)
+        return None
+    for co,fields in sorted(bycourse.items()):
+        if stop:break
+        slug={"bangorondee":"bangor-on-dee"}.get(co,co)
+        if not re.fullmatch(r"[a-z0-9-]+",slug):continue
+        url="https://www.horseracing.net/results/"+slug+"/"+date.strftime("%d-%m-%y")
+        try:
+            req=urllib.request.Request(url,headers={"User-Agent":"Racing history validation/1.0","Accept":"text/html"})
+            with urllib.request.urlopen(req,timeout=12) as f:
+                if urlparse(f.url).hostname not in ("www.horseracing.net","horseracing.net"):continue
+                soup=BeautifulSoup(f.read(),"html.parser")
+        except urllib.error.HTTPError as e:
+            errors.append("MEETING_RESULT_HTTP_"+str(e.code))
+            if e.code in (401,403,429,406):stop=True
+            continue
+        except (OSError,ValueError) as e:
+            errors.append("MEETING_RESULT_"+type(e).__name__);continue
+        for heading in soup.find_all("h2"):
+            m=re.fullmatch(r"(.+?)\s+(\d\d:\d\d)\s+Result",heading.get_text(" ",strip=True),re.I)
+            if not m or course(m.group(1))!=co:continue
+            opts=[(rid,g) for rid,g in fields if moment(g[0]["race_time"]).strftime("%H:%M")==m.group(2)]
+            if len(opts)!=1:continue
+            rid,g=opts[0]; names={horse(x["horse"]):x for x in g}
+            strings=[]
+            for e in heading.next_elements:
+                if getattr(e,"name",None)=="h2":break
+                if isinstance(e,str):
+                    v=" ".join(e.split())
+                    if v:strings.append(v)
+            text=" ".join(strings)
+            if not re.search(r"Race Status:\s*WeighedIn\b",text,re.I):continue
+            counts={int(v) for v in re.findall(r"\b(\d+)\s+Runners\b",text,re.I)}
+            if len(counts)!=1:continue
+            got={}; bad=False
+            for i,v in enumerate(strings):
+                n=horse(v)
+                if n not in names:continue
+                # A result horse is immediately followed by explicit J: and T:
+                # labels. Ignore horse names in navigation, tips and commentary.
+                tail=strings[i+1:i+9]; end=next((j for j,x in enumerate(tail) if x=="T:" or x.startswith("T: ")),None)
+                if not tail or not (tail[0]=="J:" or tail[0].startswith("J: ")) or end is None:continue
+                st=None
+                for token in reversed(strings[max(0,i-5):i]):
+                    if re.fullmatch(r"\d+(?:st|nd|rd|th)",token,re.I) or norm(token) in NR or norm(token) in TERMINAL:
+                        st=parse_position(token);break
+                if st is None or n in got:bad=True;break
+                jockey=(tail[0][2:].strip() or (" ".join(tail[1:end]) if end>1 else ""))
+                trainer=tail[end][2:].strip() or (tail[end+1] if end+1<len(tail) else "")
+                row={"horse":names[n]["horse"],"position":st[1],"status":st[0]}
+                if st[0]!="NR":
+                    if not jockey or not trainer or trainer in ("J:","T:","NR"):bad=True;break
+                    row.update(trainer=trainer,jockey=jockey,person_evidence={"trainer":url,"jockey":url})
+                got[n]=row
+            if bad or not got or sum(outcome(h)[0]!="NR" for h in got.values())!=next(iter(counts)):continue
+            # A matching dated provider race (including unknown terminal values)
+            # is required before supplementing it with published evidence.
+            opts=[]
+            for r in candidates:
+                if r.get("date")!=day or course(r.get("course"))!=co:continue
+                off=moment(r.get("off_dt") or r.get("race_time"))
+                if not off or abs((off-moment(g[0]["race_time"])).total_seconds())>720:continue
+                orig={horse(h["horse"]):h for h in r["runners"]}
+                if len(orig)!=len(r["runners"]) or set(orig)!=set(got):continue
+                if any(outcome(h)[0]!="UNKNOWN" and outcome(h)!=outcome(got[n]) for n,h in orig.items()):continue
+                opts.append((r,orig))
+            if len({str(r.get("external_verification",{}).get("source_race_id")) for r,_ in opts})!=1:continue
+            r,orig=opts[0]
+            merged=[]
+            for n,h in orig.items():
+                a=dict(h);v=got[n]
+                if outcome(a)[0]=="UNKNOWN":a.update(position=v["position"],status=v["status"])
+                for k in ("trainer","jockey"):
+                    if not a.get(k) and v.get(k):a[k]=v[k];a.setdefault("person_evidence",{})[k]=url
+                merged.append(a)
+            q={**r,"runners":merged,"external_verification":{**r["external_verification"],"corroborating_result_url":url,"explicit_finishing_states":True}}
+            if validate(q,g,now) is None:extra.append(q)
+    print("STAGE248_MEETING_FALLBACK",json.dumps({"corroborated_fields":len(extra)}),flush=True)
+    return extra
+
 def run(day):
     now=D.datetime.now(TZ); target=(D.date.fromisoformat(day)+D.timedelta(days=1)).isoformat()
     state=read(PRIOR/"checkpoint.json",{})
@@ -300,6 +398,9 @@ def run(day):
                 if isinstance(r,dict):
                     q=provider_result(r)
                     if q and q["date"]==day:candidates.append(q)
+    try:
+        candidates+=recover_published_meeting(day,groups,candidates+list(payload.get("verified",{}).values()),now,errors)
+    except (ImportError,OSError,ValueError,KeyError) as e:errors.append("MEETING_FALLBACK_"+type(e).__name__)
     verified,held,future,abandoned,changes=reconcile(day,groups,payload.get("verified",{}),candidates,now)
     person_actions=recover_actual_people(day,verified,errors)
     print("STAGE248_PERSON_ENRICHMENT",json.dumps({"filled_fields":len(person_actions),"races":len({x["race_id"] for x in person_actions})}),flush=True)
