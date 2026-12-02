@@ -242,6 +242,43 @@ def transfer_verified_legacy(active,monthly):
     print("STAGE248_LEGACY_TRANSFER",json.dumps(actions),flush=True)
     return actions
 
+def reviewed_field_repairs(active, review):
+    """Use only the exact independently reviewed fields for unresolved runners."""
+    doc=T.read(DATA/("stage248-evidence-"+TARGET+".json"),{})
+    wanted={(r["horse_id"],r.get("expected")) for rr in review.values() for r in rr if gap(r)}
+    reviewed=[]
+    for e in doc.get("fields",[]):
+        if not T.source_urls(e) or e.get("verified_by")!="external_review" or e.get("date",TARGET)>=PREV:continue
+        r=T.external_field(e)
+        names={T.V.n(h["horse"]) for h in r["runners"]}
+        if any((a["horse_id"],r["date"]) in wanted and T.V.n(a["horse"]) in names for a in active):
+            reviewed.append(r)
+    actions=[];requests=[]
+    if not reviewed:return actions,requests
+    source=retained_kaggle_source()
+    groups,meta=T.V.load_source(source,{r["date"] for r in reviewed})
+    for r in reviewed:
+        candidates=[]
+        for rid in groups:
+            if meta[rid][0][1]!=r["date"] or T.venue(meta[rid][0][2])!=T.venue(r["course"]):continue
+            if set(T.A.source_field(groups,rid))!=set(T.states(r["runners"])):continue
+            data=T.exact_field_from_source(rid,groups,meta,r,active)
+            if data and any((a["horse_id"],r["date"]) in wanted and T.E.exact(a,T.V.aid(u)) for a in active for u in data[1]):candidates.append(data)
+        for v in T.VIEWS:
+            db=DB/v/"candidate.sqlite";ref=DB/v/"candidate-reference.csv"
+            status=T.repair_existing_verified_field(db,ref,r)
+            actions.append({"route":"EXTERNAL_REVIEWED_EXISTING_FIELD","view":v,"date":r["date"],"course":r["course"],"status":status})
+        unique={T.digest(x):x for x in candidates}
+        if len(unique)!=1:
+            requests.append({"stage":"EXACT_EXTERNAL_FIELD","date":r["date"],"course":r["course"],"off":r["race_time"],"reason":"NO_UNIQUE_COMPLETE_SOURCE_MATCH","matches":len(unique)})
+            continue
+        data=next(iter(unique.values()))
+        for v in T.VIEWS:
+            status=T.merge_field(DB/v/"candidate.sqlite",DB/v/"candidate-reference.csv",data)
+            actions.append({"route":"EXTERNAL_REVIEWED_SOURCE_FIELD","view":v,"race_id":data[0][0],"status":status})
+    print("STAGE248_EXACT_EXTERNAL_FIELD_REPAIR",json.dumps({"actions":actions,"requests":requests}),flush=True)
+    return actions,requests
+
 def recover(active,ov,ev,monthly=None):
     old=reviews(active,ov,ev);actions=[];errors=[];requests=[]
     print("STAGE248_TARGETED_START",flush=True)
@@ -462,7 +499,9 @@ def main():
         # Temporary Dec 3 targeted correction: skip low-yield broad repair
         # and re-evaluate existing rows under exact Rules-race exceptions.
         if TARGET=="2026-12-03":
-            review=reviews(active,ov,ev);actions=[];errors=[];requests=[]
+            review=reviews(active,ov,ev);errors=[]
+            actions,requests=reviewed_field_repairs(active,review)
+            review=reviews(active,ov,ev)
             print("STAGE248_EXACT_RULES_SCOPE_REVIEW",sorted(RULES_RACE_IDS),flush=True)
         else:old,review,actions,errors,requests=recover(active,ov,ev,monthly_before)
     except (OSError,ValueError,KeyError,RuntimeError) as e:
