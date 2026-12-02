@@ -500,7 +500,7 @@ def main():
         # and re-evaluate existing rows under exact Rules-race exceptions.
         if TARGET=="2026-12-03":
             review=reviews(active,ov,ev);errors=[]
-            actions,requests=reviewed_field_repairs(active,review)
+            actions,requests=reviewed_field_repairs(active,monthly_tasks(review,monthly_before) if monthly_before else review)
             review=reviews(active,ov,ev)
             print("STAGE248_EXACT_RULES_SCOPE_REVIEW",sorted(RULES_RACE_IDS),flush=True)
         else:old,review,actions,errors,requests=recover(active,ov,ev,monthly_before)
