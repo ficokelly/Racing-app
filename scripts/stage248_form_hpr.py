@@ -53,7 +53,11 @@ def gap(row):
 def reviews(active,ov,ev):
     out={}
     for v in T.VIEWS:
-        rr=T.audit(DB/v/"candidate.sqlite",DB/v/"candidate-reference.csv",active,ov,False,ev)[0]
+        original_scan=T.E.scan
+        try:
+            T.E.scan=lambda db,rows,target:original_scan(db,rows,PREV)
+            rr=T.audit(DB/v/"candidate.sqlite",DB/v/"candidate-reference.csv",active,ov,False,ev)[0]
+        finally:T.E.scan=original_scan
         for r in rr:
             if r["status"]=="PENDING_SAME_DAY_RESULT" and (not r.get("eligible_latest") or not r.get("expected") or r["expected"]>=PREV):
                 r["status"]="OVERLAP_PRIOR_HISTORY_UNVERIFIED"
@@ -176,8 +180,12 @@ def rate(active,reviews,profiles,ev,prior):
     detail=[]
     for k,a in affected.items():
         expected=max((s[1] for s,e,rr in careers.get(k,[])),default=None)
+        wanted={r.get("eligible_latest") for rr in reviews.values() for r in rr if r["horse_id"]==a["horse_id"] and r.get("eligible_latest")}
+        if k in profiles:wanted.add(PREV)
+        if wanted:expected=max(wanted)
         reason=audit_by.get(H.digest(k),{}).get("status","")
-        ok=bool(expected and latest.get(k)==expected and not bad.get(k) and not reason.startswith("QUARANTINE"))
+        no_history=not expected and not latest.get(k) and k not in profiles and all(r["status"] in ("VERIFIED_DEBUTANT","POINT_TO_POINT_EXCLUDED","FRENCH_FORM_EXCLUDED") for rr in reviews.values() for r in rr if r["horse_id"]==a["horse_id"])
+        ok=bool((no_history or (expected and latest.get(k)==expected)) and not bad.get(k) and not reason.startswith("QUARANTINE"))
         detail.append({"horse":a["horse"],"horse_id":a["horse_id"],"expected":expected,"actual":latest.get(k),"today_starter":k in profiles,"status":"VERIFIED" if ok else "HPR_GAP","invalid_events":bad.get(k,[]),"replay":reason})
     T.dump(OUT/"hpr-review.json",detail)
     return {"affected":len(affected),"verified":sum(r["status"]=="VERIFIED" for r in detail),"gaps":sum(r["status"]=="HPR_GAP" for r in detail),"form_blocked":len(badids),"changes":changes,"replay":why,"scan":scan,"status":"HPR_PARTIAL" if any(r["status"]=="HPR_GAP" for r in detail) or badids else "HPR_VERIFIED_SCOPE"}
@@ -192,6 +200,12 @@ def main():
     previous=T.grouped(c.get("payload",{}).get("declarations",[])+[],PREV) if c else T.grouped(T.read(DATA/"racecards-archive.json",{}).get("runners",[]),PREV)
     if not previous:previous=T.grouped(z["runners"],PREV)
     ov=T.overlap(active,previous)
+    for r in active:
+        if T.E.expected(r,TARGET)!=PREV:continue
+        options=[p for g in previous.values() for p in g if T.E.exact(r,p)]
+        earlier={T.E.expected(p,PREV) for p in options if T.E.expected(p,PREV)}
+        if len(earlier)==1:
+            d=next(iter(earlier));r["last_run"]=(D.date.fromisoformat(TARGET)-D.date.fromisoformat(d)).days
     old,review,actions,errors,requests=recover(active,ov,ev)
     for v,rr in review.items():T.dump(OUT/(v+"-pre-day-form-review.json"),rr)
     # First checkpoint: prior-day form only; current verified fields are then
