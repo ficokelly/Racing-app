@@ -16,7 +16,10 @@ def materialize():
         m=re.search(r'(?m)^([ ]*)cat > '+re.escape(name)+r" <<'"+marker+r"'\n([\s\S]*?)^\1"+marker+r'[ ]*$',source)
         assert m,('Missing original heredoc',name)
         return textwrap.dedent(m.group(2))+'\n'
-    routes=extract('stage196-work/routes.json','ROUTES');assert len(json.loads(routes))==38
+    routes=extract('stage196-work/routes.json','ROUTES');route_doc=json.loads(routes)
+    assert len(route_doc) in (38,39)
+    if len(route_doc)==39:
+        h=route_doc['HURDLE_CLAIMING_SELLING'];assert h['model']=='D137_HPR_ABILITY_OR_WEIGHT' and h['research_status']=='provisional_small_sample'
     (work/'routes.json').write_text(routes)
     s=extract('stage196-work/engine.py','PY')
     def replace(old,new):
@@ -130,6 +133,8 @@ def export():
             runners.append(row)
         sim=routes[rt];gap=(scores[0]-scores[1])/max(abs(scores[0]),abs(scores[1]),.01) if valid_scores else None
         row={'date':TARGET,'course':r['course'],'time':r['time'],'race_time':card[0]['race_time'],'race_id':card[0]['race_id'],'race_name':r['race_name'],'race_type':rt,'race_group':'aw' if rt.startswith('AW_') else 'flat' if rt.startswith('TURF_') else 'jumps','source_model':model,'model':'Stage196F route-first','field_size':len(runners),'runners':runners,'selection':{'horse':runners[0]['horse'],'rank':1,'kind':'RECORDED_PRE_OFF','published_at':r['verified_at'],'pre_off_valid':True},'selection_status':'RESEARCH_ONLY','sample_status':'SPARSE' if sim['priced']<10 else 'MIN10','research_status':'provisional_small_sample' if sim['priced']<10 else 'validated_historical_route','probability_estimate_status':'AVAILABLE','probability_calibration_source_run':bundle['source_run'],'historical_simulation':{'start':'2026-10-25','end':'2026-11-23','rank':1,'roi_pct':sim['roi_pct'],'strike_rate_pct':sim['strike_rate_pct'],'priced_races':sim['priced']},'historical_roi_pct':sim['roi_pct'],'historical_strike_rate_pct':sim['strike_rate_pct'],'historical_races':sim['priced'],'confidence_evidence':{'relative_gap':round(gap,4) if gap is not None else None,'field_size':len(runners)},'verified_at':r['verified_at'],'candidate_history':True}
+        if sim.get('research_status')=='provisional_small_sample':
+            row.update(sample_status='SPARSE',research_status='provisional_small_sample',historical_simulation={'start':sim['history_start'],'end':sim['history_end'],'rank':1,'roi_pct':sim['roi_pct'],'strike_rate_pct':sim['strike_rate_pct'],'priced_races':sim['priced'],'in_sample':True,'source':sim['evidence_source']},route_provenance=sim['evidence_source'])
         rows.append(row)
     nap_nb(rows)
     result={'version':1,'model':'Stage196F route-first','day':TARGET,'generated_at':now.isoformat(),'status':'VALIDATED_TRIAL_CANDIDATE','races':rows,'issues':[],'model_parity_verified':False,'routing_preserved':True,'odds_used_to_select':False,'nap_nb_policy':'Stage153: min 5 runners, effective 13% score gap, max 1 NAP and 1 NB per specialist, exclude sparse samples'}
