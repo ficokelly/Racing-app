@@ -177,6 +177,55 @@ def monthly_gate(rr,monthly):
             r["monthly_rich_feature_gaps"]=len(x["richer_source_fields"])
     return rr
 
+def transfer_verified_legacy(active,monthly):
+    # Only the independently audited December 3 transfer candidates; do not
+    # use a legacy audit for a different date or overwrite current history.
+    if TARGET!="2026-12-03" or not monthly:return []
+    from scripts import stage248_legacy_gap_audit as L
+    q=DB/"stage248-legacy-transfer-46949510265.json"
+    if q.is_file():return T.read(q,[])
+    repo=os.environ["GITHUB_REPOSITORY"];run=46949510265
+    meta=json.loads(subprocess.check_output(["gh","api",f"repos/{repo}/actions/runs/{run}"],text=True,timeout=45))
+    assert meta["conclusion"]=="success" and meta["status"]=="completed" and meta["head_branch"]=="main" and meta["path"]==".github/workflows/stage248-legacy-gap-audit.yml"
+    work=W/"legacy-transfer";report=work/"report";report.mkdir(parents=True,exist_ok=True)
+    subprocess.run(["gh","run","download",str(run),"--repo",repo,"--name","stage248-legacy-gap-audit-2026-12-03","--dir",str(report)],check=True,timeout=90)
+    assert T.read(report/"summary.json")["target"]==TARGET
+    wanted={(v,str(r["horse_id"]),x["date"],str(x["source_race_id"])) for v,rows in monthly.items() for r in rows for x in r["missing_starts"]}
+    cards={str(r["horse_id"]):r for r in active}
+    plans=[]
+    for r in T.read(report/"matches.json",[]):
+        k=(r["destination_view"],str(r["horse_id"]),r["date"],str(r["source_race_id"]))
+        if k not in wanted or r["backup"]!="previous_reconciled" or r["status"]!="TRANSFER_CANDIDATE":continue
+        valid=[x for x in r["matches"] if all(x.get(f) for f in ("exact_identity","same_slot","same_source_race_id","eligible","complete_field","field_signature"))]
+        if len(valid)==1:plans.append((r,valid[0]))
+    actions=[]
+    if plans:
+        L.ROOT=work
+        root,m=L.restore(46292321767,"stage238d-three-refusal-repairs-46292321767",462549521,"stage238d-history-46292321767-1","previous_reconciled")
+        seen=set()
+        try:
+            for r,x in plans:
+                sv,dv=r["source_view"],r["destination_view"];rid=x["historical_race_id"]
+                assert sv in T.VIEWS and dv in T.VIEWS
+                refs=T.refmap(root/"restored"/sv/"candidate-reference.csv");ref=refs.get(rid)
+                if not T.eligible_ref(ref):continue
+                with sqlite3.connect((root/"restored"/sv/"candidate.sqlite").resolve().as_uri()+"?mode=ro",uri=True) as c:
+                    full=T.get_full(c,rid)
+                if not full:continue
+                race,rows=full;data=(race,[u for u in rows if T.V.st(u)[0]!="NR"],ref.get("race_name"),ref.get("source_race_id"))
+                if not T.valid_field(data) or T.digest(data)!=x["field_signature"]:continue
+                if race[1]!=r["date"] or T.venue(race[2])!=T.venue(r["course"]) or str(ref.get("source_race_id") or "").rsplit(":",1)[-1]!=str(r["source_race_id"]):continue
+                if sum(T.E.exact(cards[str(r["horse_id"])],T.V.aid(u)) for u in data[1])!=1:continue
+                key=(dv,T.digest(data))
+                if key in seen:continue
+                seen.add(key)
+                status=T.merge_field(DB/dv/"candidate.sqlite",DB/dv/"candidate-reference.csv",data)
+                actions.append({"route":"VERIFIED_LEGACY_TRANSFER","view":dv,"race_id":rid,"status":status})
+        finally:shutil.rmtree(root,ignore_errors=True)
+    T.dump(q,actions);T.dump(OUT/"legacy-transfer.json",actions)
+    print("STAGE248_LEGACY_TRANSFER",json.dumps(actions),flush=True)
+    return actions
+
 def recover(active,ov,ev,monthly=None):
     old=reviews(active,ov,ev);actions=[];errors=[];requests=[]
     print("STAGE248_TARGETED_START",flush=True)
@@ -386,6 +435,13 @@ def main():
         monthly_status={"status":"MONTHLY_SOURCE_AUDIT_RETRY_REQUIRED","error":type(e).__name__,"reason":str(e) if isinstance(e,RuntimeError) and str(e).startswith(("RETAINED_","MONTHLY_")) else "SEE_STAGE_LOG"}
         print("STAGE248_MONTHLY_SOURCE_ERROR",json.dumps(monthly_status),flush=True)
         stage_errors.append({"stage":"MONTHLY_SOURCE_AUDIT","error":type(e).__name__})
+    legacy_actions=[]
+    if monthly_index:
+        try:
+            legacy_actions=transfer_verified_legacy(active,monthly_before)
+            if legacy_actions:monthly_before=monthly_compare(active,monthly_index)
+        except (OSError,ValueError,KeyError,RuntimeError,subprocess.SubprocessError) as e:
+            stage_errors.append({"stage":"LEGACY_TRANSFER","error":type(e).__name__})
     try:old,review,actions,errors,requests=recover(active,ov,ev,monthly_before)
     except (OSError,ValueError,KeyError,RuntimeError) as e:
         stage_errors.append({"stage":"TARGETED_FORM","error":type(e).__name__});review=reviews(active,ov,ev);actions=[];errors=[];requests=[]
@@ -422,7 +478,7 @@ def main():
         views[v]={"through":d,"races":n,"runners":nr,"database_sha256":T.sha(db),"reference_sha256":T.sha(ref)}
     gaps={v:[r for r in rr if gap(r)] for v,rr in review.items()}
     T.dump(OUT/"form-review-requests.json",gaps)
-    state={"target":TARGET,"result_day":PREV,"status":"PRE_DAY_FORM_VERIFIED" if not any(gaps.values()) else "PRE_DAY_FORM_GAPS","races":len({r["race_id"] for r in active}),"active_runners":len(active),"initial_form_gaps":{v:sum(gap(r) for r in rr) for v,rr in old.items()},"form_gaps":{v:len(rr) for v,rr in gaps.items()},"overlaps":ov,"form_actions":actions,"external_errors":errors,"external_requests":requests,"incremental_merges":merged,"incremental_held":held,"hpr":hpr,"monthly_source_audit":monthly_status,"stage_errors":stage_errors,"checkpoint_status":"VERIFIED_PARTIAL" if stage_errors or any(gaps.values()) or held or hpr.get("status")!="HPR_VERIFIED_SCOPE" else "VERIFIED_SCOPE","score_ready":False,"production_changed":False}
+    state={"target":TARGET,"result_day":PREV,"status":"PRE_DAY_FORM_VERIFIED" if not any(gaps.values()) else "PRE_DAY_FORM_GAPS","races":len({r["race_id"] for r in active}),"active_runners":len(active),"initial_form_gaps":{v:sum(gap(r) for r in rr) for v,rr in old.items()},"form_gaps":{v:len(rr) for v,rr in gaps.items()},"overlaps":ov,"form_actions":legacy_actions+actions,"external_errors":errors,"external_requests":requests,"incremental_merges":merged,"incremental_held":held,"hpr":hpr,"monthly_source_audit":monthly_status,"stage_errors":stage_errors,"checkpoint_status":"VERIFIED_PARTIAL" if stage_errors or any(gaps.values()) or held or hpr.get("status")!="HPR_VERIFIED_SCOPE" else "VERIFIED_SCOPE","score_ready":False,"production_changed":False}
     T.dump(OUT/"state.json",state);T.dump(DB/"stage248-state.json",state)
     new={**m,"target_exclusive":TARGET,"views":views,"candidate_hpr_sha256":T.sha(CAND) if CAND.is_file() else None,"monday_census_sha256":None,"monday_final_sha256":None,"production_changed":False}
     T.dump(DB/"manifest.json",new);T.dump(OUT/"checkpoint-manifest.json",new)
