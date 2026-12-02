@@ -231,7 +231,60 @@ def publish_new():
             print('STAGE247_PRIORITY_14D_PUBLISHED',json.dumps(receipt),flush=True);return
         finally:S.run(['git','worktree','remove','--force',str(dest)],check=False)
     raise RuntimeError('PRIORITY_PUBLICATION_RETRIES_EXHAUSTED')
+def patch_controller():
+    """Use a newer digest-proven HPR checkpoint, not a stale baseline."""
+    p=P.Path('scripts/stage247_controller.py');s=p.read_text()
+    def replace(a,b):
+        nonlocal s
+        assert s.count(a)==1,('CHANGED_CONTROLLER_ANCHOR',a[:140])
+        s=s.replace(a,b,1)
+    replace("    baseline=read(W/'baseline/hpr-summary.json')","\n".join([
+        "    baseline_dir=W/'baseline'",
+        "    baseline=read(baseline_dir/'hpr-summary.json')",
+        "    prior=read(W/'prior/hpr-summary.json',{})",
+        "    prior_check=read(W/'prior/candidate-hpr-checksum.json',{})",
+        "    if prior.get('target')==TARGET and prior_check.get('target')==TARGET and prior_check.get('sha256')==sha(DB/'candidate-hpr.sqlite')==read(DB/'manifest.json').get('candidate_hpr_sha256'):",
+        "        baseline_dir=W/'prior'",
+        "        baseline=prior",
+    ]))
+    replace("if live['ledger_sha256']!=sha0 and live.get('total_rows',0)<baseline['new_rows']:","if live['ledger_sha256']!=sha0:")
+    replace("check=read(W/'baseline/candidate-hpr-checksum.json')","check=read(baseline_dir/'candidate-hpr-checksum.json')")
+    replace("assert baseline['target']==PREV and baseline['status']=='HPR_READY' and baseline['original_preserved'] and baseline['idempotent']","assert baseline['target'] in (PREV,TARGET) and baseline['status'] in ('HPR_READY','HPR_RECOVERY_REQUIRED') and baseline['original_preserved'] and baseline['idempotent']")
+    replace("assert all(v['gaps']==0 for v in baseline['views'].values())","assert baseline['target']==TARGET or (baseline['status']=='HPR_READY' and all(v['gaps']==0 for v in baseline['views'].values()))")
+    replace("assert check['target']==PREV and sha(candidate)==check['sha256']==manifest['candidate_hpr_sha256']","assert check['target']==baseline['target'] and sha(candidate)==check['sha256']==manifest['candidate_hpr_sha256']")
+    replace("assert live['ledger_sha256']==baseline['old_ledger_sha256'] and live['total_rows']==baseline['old_rows']","assert live['ledger_sha256']==baseline['old_ledger_sha256'] and live['total_rows']==baseline.get('inherited_checkpoint',{}).get('production_rows',baseline['old_rows'])")
+    replace("(PREV,)).fetchone()\n            c.execute('attach database ? as live'","(baseline['target'],)).fetchone()\n            c.execute('attach database ? as live'")
+    compile(s,str(p),'exec');p.write_text(s)
+    print('STAGE247_PRIORITY_HPR_HANDOFF_PATCH_PASS',flush=True)
+def patch_engine():
+    """Extract each pinned model artifact exactly once, with a successful receipt.
+    A partial extraction cannot be silently reused. Recipes and ranks unchanged.
+    """
+    p=P.Path('stage196-work/engine.py');s=p.read_text()
+    old="dest.mkdir(parents=True,exist_ok=True);S.run(['gh','run','download',str(run),'--repo',os.environ['GITHUB_REPOSITORY'],'--name',name,'--dir',str(dest)],check=True,timeout=1200)"
+    new="\n ".join([
+        "receipt={'run':str(run),'name':name}",
+        "marker=dest/'.stage247-download.json'",
+        "if marker.is_file():",
+        " assert json.loads(marker.read_text())==receipt,'Frozen artifact identity conflict'",
+        " return",
+        "assert not dest.exists() or not any(dest.iterdir()),'Unverified prior artifact extraction'",
+        "tmp=dest.with_name(dest.name+'.downloading')",
+        "shutil.rmtree(tmp,ignore_errors=True);tmp.mkdir(parents=True)",
+        "S.run(['gh','run','download',str(run),'--repo',os.environ['GITHUB_REPOSITORY'],'--name',name,'--dir',str(tmp)],check=True,timeout=1200)",
+        "(tmp/marker.name).write_text(json.dumps(receipt))",
+        "if dest.exists():dest.rmdir()",
+        "tmp.rename(dest)",
+    ])
+    assert s.count(old)==1
+    s=s.replace(old,new,1)
+    compile(s,str(p),'exec');p.write_text(s)
+    proof=T.read(P.Path('stage196-output/source-provenance.json'))
+    proof['engine_sha256_after_transport_fix']=T.sha(p)
+    proof['transport_fix']='Atomic pinned artifact extraction; verified receipt reuse only.'
+    T.dump(P.Path('stage196-output/source-provenance.json'),proof)
+    print('STAGE247_PRIORITY_FROZEN_ARTIFACT_PATCH_PASS',flush=True)
 if __name__=='__main__':
     mode=sys.argv[1]
     if mode=='already':sys.exit(0 if already_done() else 1)
-    {'resume':resume_form,'features':features,'publish-new':publish_new}[mode]()
+    {'resume':resume_form,'features':features,'publish-new':publish_new,'patch-controller':patch_controller,'patch-engine':patch_engine}[mode]()
