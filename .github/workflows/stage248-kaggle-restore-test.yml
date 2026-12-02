@@ -1,0 +1,56 @@
+name: Stage248K2 - Validate retained Kaggle archive restore only
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage248-kaggle-restore-test.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify visibility and restore exact retained v135 archive
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          w="$RUNNER_TEMP/stage248-source-test"
+          mkdir -p "$w/sealed" "$w/source" "$w/gnupg"
+          chmod 700 "$w/gnupg"; export GNUPGHOME="$w/gnupg"
+          gh api "repos/$GITHUB_REPOSITORY/releases/466435839" > "$w/release.json"
+          jq -e '.draft==true and .tag_name=="stage248-kaggle-source-v135"' "$w/release.json" >/dev/null
+          echo "V135_DRAFT_VISIBLE"
+          jq -r '.assets[]|[.id,.name,.size]|@tsv' "$w/release.json" | while IFS=$'\t' read -r id name size; do
+            case "$name" in SHA256SUMS|source-manifest.json|source.tar.gz.gpg.part-[0-9][0-9][0-9]) ;; *) exit 1 ;; esac
+            timeout 420 gh api "repos/$GITHUB_REPOSITORY/releases/assets/$id" -H 'Accept: application/octet-stream' > "$w/sealed/$name"
+            test "$(stat -c %s "$w/sealed/$name")" = "$size"
+          done
+          (cd "$w/sealed"; sha256sum --check --strict SHA256SUMS)
+          echo "V135_ENCRYPTED_HASHES_OK"
+          cat "$w"/sealed/source.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$w/source"
+          export SOURCE_TEST_ROOT="$w"
+          python - <<'PY'
+          import os,json,hashlib,pathlib
+          p=pathlib.Path(os.environ["SOURCE_TEST_ROOT"]);m=json.loads((p/"sealed/source-manifest.json").read_text())
+          assert m["handle"]=="deltaromeo/horse-racing-results-ukireland-2015-2025/versions/135"
+          expected={x["path"]:x for x in m["files"]}
+          files={x.relative_to(p/"source").as_posix():x for x in (p/"source").rglob("*") if x.is_file()}
+          assert files.keys()==expected.keys()
+          for n,x in files.items():
+              with x.open("rb") as f:assert hashlib.file_digest(f,"sha256").hexdigest()==expected[n]["sha256"]
+              assert x.stat().st_size==expected[n]["bytes"]
+          print("V135_RAW_RESTORE_VERIFIED",len(files),sum(x.stat().st_size for x in files.values()),flush=True)
+          PY
+      - name: Clean private files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/stage248-source-test"
