@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""Stage248 private rolling form/HPR recovery. Never publishes selections or live HPR."""
+import collections as C
+import datetime as D
+import hashlib, json, os, shutil, sqlite3
+from pathlib import Path
+from zoneinfo import ZoneInfo
+from scripts import stage239_trial_recovery as T
+from scripts import stage248_incremental_results as Intake
+
+TARGET=os.environ["TARGET_DAY"]
+PREV=(D.date.fromisoformat(TARGET)-D.timedelta(days=1)).isoformat()
+BASE=(D.date.fromisoformat(TARGET)-D.timedelta(days=2)).isoformat()
+T.TARGET,T.PREV,T.BASE=TARGET,PREV,BASE
+T.EVIDENCE=T.W/"stage248-evidence.json"
+W,DB,OUT,DATA=T.W,T.DB,T.REPORT,T.DATA
+CAND=DB/"candidate-hpr.sqlite"
+T.S.M.TERMINAL.update({"co":"CO","carriedout":"CO","carried":"CO"})
+from scripts import stage239_trial_hpr as H
+H.H.UNFINISHED.update({"co","dq","su"})
+old_terminal=H.terminal_for_hpr
+H.terminal_for_hpr=lambda st: {"CO":"co","DQ":"dq","SU":"su"}.get(st,old_terminal(st))
+
+def evidence():
+    ev={"schema":"stage239-evidence-v1","target":TARGET,**{k:[] for k in ("fields","scope","aliases","people","abandoned","fixtures")}}
+    for p in sorted(DATA.glob("stage*-evidence-????-??-??.json"))+sorted(DATA.glob("stage239-trial-evidence-????-??-??.json")):
+        d=T.read(p,{})
+        if d.get("schema")!="stage239-evidence-v1":continue
+        for k in ("fields","scope","aliases","people","abandoned","fixtures"):
+            ev[k].extend(x for x in d.get(k,[]) if x.get("date",TARGET)<TARGET and T.source_urls(x) and x.get("verified_by") in ("external_review","provider_crosscheck"))
+    for k in ("fields","scope","aliases","people","abandoned","fixtures"):
+        ev[k]=list({T.digest(x):x for x in ev[k]}.values())
+    T.dump(T.EVIDENCE,ev)
+    return ev
+
+def restore():
+    m=T.read(DB/"manifest.json"); assert m==T.read(W/"evidence/manifest.json")
+    assert m["target_exclusive"] in (PREV,TARGET),("INCOMPATIBLE_CHECKPOINT",m["target_exclusive"])
+    for v in T.VIEWS:
+        db=DB/v/"candidate.sqlite"; ref=DB/v/"candidate-reference.csv"; meta=m["views"][v]
+        assert T.sha(db)==meta["database_sha256"] and T.sha(ref)==meta["reference_sha256"]
+        with sqlite3.connect(db) as c:
+            assert c.execute("pragma quick_check").fetchone()==("ok",)
+            assert c.execute("select max(race_date),count(*) from historical_races").fetchone()==(meta["through"],meta["races"])
+            assert meta["through"]>=BASE and meta["through"]<TARGET
+    if CAND.is_file():
+        assert T.sha(CAND)==m.get("candidate_hpr_sha256"),"HPR_CHECKPOINT_HASH_MISMATCH"
+    return m
+
+def gap(row):
+    return row["status"] in ("MISSING_FORM","MISSING_EARLIER_FORM","MISSING_MONDAY_START","POSSIBLE_DEBUT","OVERLAP_PRIOR_HISTORY_UNVERIFIED","OVERLAP_IDENTITY_CONFLICT")
+
+def reviews(active,ov,ev):
+    out={}
+    for v in T.VIEWS:
+        rr=T.audit(DB/v/"candidate.sqlite",DB/v/"candidate-reference.csv",active,ov,False,ev)[0]
+        for r in rr:
+            if r["status"]=="PENDING_SAME_DAY_RESULT" and (not r.get("eligible_latest") or not r.get("expected") or r["expected"]>=PREV):
+                r["status"]="OVERLAP_PRIOR_HISTORY_UNVERIFIED"
+            # No history alone does not establish a debut. Only existing exact
+            # identity-reviewed scope records can discharge this condition.
+            if r["status"]=="POSSIBLE_DEBUT":
+                card=next(x for x in active if x["horse_id"]==r["horse_id"])
+                for e in ev.get("scope",[]):
+                    if e.get("classification")=="VERIFIED_DEBUTANT" and e.get("horse_id")==r["horse_id"] and all(T.V.n(e.get(k))==T.V.n(card.get(k)) and e.get(k) for k in ("horse","sire","dam")):
+                        r["status"]="VERIFIED_DEBUTANT";break
+            if any(o["horse_id"]==r["horse_id"] and o["status"]=="OVERLAP_IDENTITY_CONFLICT" for o in ov):r["status"]="OVERLAP_IDENTITY_CONFLICT"
+        out[v]=rr
+    return out
+
+def recover(active,ov,ev):
+    old=reviews(active,ov,ev);actions=[];errors=[];requests=[]
+    dates={r["expected"] for rr in old.values() for r in rr if gap(r) and r.get("expected") and r["expected"]<PREV}
+    selected={r["horse_id"] for rr in old.values() for r in rr if gap(r)}
+    if selected:
+        subset=[r for r in active if r["horse_id"] in selected]
+        for v in T.VIEWS:actions.append({"view":v,"identity_repairs":T.enrich_identity(DB/v/"candidate.sqlite",subset,ev)})
+        rr=reviews(active,ov,ev)
+        for v,o in ((T.VIEWS[0],T.VIEWS[1]),(T.VIEWS[1],T.VIEWS[0])):
+            actions+=T.mirror(DB/o/"candidate.sqlite",DB/o/"candidate-reference.csv",DB/v/"candidate.sqlite",DB/v/"candidate-reference.csv",[r for r in rr[v] if gap(r)],subset)
+        rr=reviews(active,ov,ev)
+        dates={r["expected"] for rows in rr.values() for r in rows if gap(r) and r.get("expected") and r["expected"]<PREV}
+        if dates:
+            cache={};ext,errors=T.fetch_external(dates,cache)
+            scoped={**ev,"fields":[e for e in ev["fields"] if e["date"] in dates]}
+            dec,requests=T.recover_fields(subset,rr,ext,scoped,PREV);actions+=dec
+    return old,reviews(active,ov,ev),actions,errors,requests
+
+def ingest(intake):
+    # The full historical database is private; merge only verified race fields
+    # from the matching hourly artifact, never a partial provider result.
+    p=intake/"checkpoint.json"; state=T.read(p,{})
+    if not state:return [],{},[]
+    assert state["result_day"]==PREV and state["payload_sha256"]==Intake.digest(state["payload"])
+    doc=T.read(intake/"verified-results.json"); assert doc["date"]==PREV
+    groups=Intake.census(PREV,state["payload"]["declarations"],[],[])
+    actions=[];profiles={};held=[]
+    for r in doc["results"]:
+        ids=[rid for rid,g in groups.items() if Intake.validate(r,g,D.datetime.now(Intake.TZ)) is None]
+        if len(ids)!=1:held.append({"course":r["course"],"off":r["off_dt"],"reason":"NONUNIQUE_DECLARATION_MATCH"});continue
+        rid=ids[0]; g=groups[rid]; by={Intake.horse(h["horse"]):h for h in g}; first=g[0]
+        if not all(first.get(k) for k in ("race_name","type","surface","distance_f","going")):held.append({"race_id":rid,"reason":"MISSING_RACE_METADATA"});continue
+        if not all(str(h.get(k))==str(first.get(k)) for h in g for k in ("race_name","type","surface","distance_f","going","race_class")):held.append({"race_id":rid,"reason":"CONFLICTING_RACE_METADATA"});continue
+        hrid="stage248:"+PREV+":"+hashlib.sha256(rid.encode()).hexdigest()[:24]
+        race=[hrid,PREV,first["course"],first["type"],first["surface"],T.I.number(first["distance_f"]),first["going"],first.get("race_class"),"STAGE248_VERIFIED_FINAL_FIELD"]
+        rows=[];missing=[]
+        for h in r["runners"]:
+            st,pos=Intake.outcome(h)
+            if st=="NR":continue
+            a=by[Intake.horse(h["horse"])]
+            if not all(a.get(k) for k in ("horse_id","sire","dam")) or not all(h.get(k) for k in ("trainer","jockey")):
+                missing.append(h["horse"]);continue
+            rows.append([hrid,"id:"+str(a["horse_id"]),str(a["horse_id"]),h["horse"],T.I.normname(h["horse"]),None,None,pos,st,h["trainer"],h["jockey"],T.I.number(a.get("ofr")),T.I.weight_lbs(a.get("lbs")),T.S.M.sp_decimal(h.get("sp")),T.I.number(a.get("draw")),T.I.number(a.get("age")),a.get("sex"),a["sire"],a["dam"],None,None,h.get("comment"),h.get("overall_beaten")])
+        if missing:held.append({"race_id":rid,"reason":"MISSING_ACTUAL_PERSON_OR_PEDIGREE","horses":missing});continue
+        data=(race,rows,first["race_name"],rid)
+        if not T.valid_field(data):held.append({"race_id":rid,"reason":"INVALID_FIELD_METADATA"});continue
+        status={v:T.merge_field(DB/v/"candidate.sqlite",DB/v/"candidate-reference.csv",data) for v in T.VIEWS}
+        actions.append({"race_id":rid,"status":status})
+        if any(s.startswith("HELD") for s in status.values()):held.append({"race_id":rid,"reason":"DATABASE_MERGE_HELD","status":status});continue
+        for h in r["runners"]:
+            if Intake.outcome(h)[0]!="NR":
+                a=by[Intake.horse(h["horse"])];k=H.identity(a)
+                if k:profiles[k]=a
+    # Exact verified source for newly accepted tied fields.
+    T.dump(DATA/"racing-results"/(PREV+".json"),doc)
+    return actions,profiles,held
+
+def rate(active,reviews,profiles,ev,prior):
+    # Scope is every verified Thursday horse plus all verified current-day starters.
+    # A missing form horse is quarantined, not permitted to block other horses.
+    byid={r["horse_id"]:r for r in active}; badids={r["horse_id"] for rr in reviews.values() for r in rr if gap(r)}
+    ready={H.identity(r):r for hid,r in byid.items() if hid not in badids and H.identity(r)}
+    affected={**profiles,**ready}
+    for hid in badids:
+        if hid in byid:affected.pop(H.identity(byid[hid]),None)
+    if not affected:return {"affected":0,"status":"NO_READY_HORSES","gaps":len(active)}
+    ledger=W/"hpr-start.sqlite"; restore_live=H.Store.restore(DATA/"hpr/shards",W/"hpr-live.sqlite")
+    if CAND.is_file():
+        with sqlite3.connect(CAND) as c:
+            c.execute("attach database ? as live",(str((W/"hpr-live.sqlite").resolve()),))
+            assert not c.execute(f"SELECT {H.Store.FIELDS} FROM live.hpr_ratings EXCEPT SELECT {H.Store.FIELDS} FROM main.hpr_ratings LIMIT 1").fetchone(),"LIVE_LEDGER_NOT_SUBSET"
+            assert not c.execute("select 1 from hpr_ratings where race_date>=? limit 1",(TARGET,)).fetchone()
+        shutil.copy2(CAND,ledger)
+    else:shutil.copy2(W/"hpr-live.sqlite",ledger)
+    old=C.defaultdict(list);slots=set();counts=C.Counter();refs=T.refmap(DB/"shared/candidate-reference.csv")
+    with sqlite3.connect(ledger) as c:
+        for x,_,_ in H.latest(c,TARGET):
+            if x["horse_key"] not in affected or x["model_version"]!=H.H.VERSION:continue
+            ref=refs.get(x.get("source_race_id"))
+            if ref and not T.eligible_ref(ref):continue
+            sk=H.slot(x["horse_key"],x["date"],x.get("course"))
+            old[x["horse_key"]].append(x);slots.add(sk);counts[x["model_version"],sk]+=1
+    links,careers,bad,scan=H.link_candidates(DB/"shared/candidate.sqlite",DB/"shared/candidate-reference.csv",TARGET,set(affected),slots)
+    updates,audit,why=H.reconcile(set(affected),old,links,careers,bad,counts)
+    assert len({H.event_key(r) for r in updates})==len(updates)
+    for r in updates:
+        sk=H.slot(r["horse_key"],r["date"],r.get("course"))
+        assert r["horse_key"] in affected and r["date"]<TARGET and len(links[sk])==1 and links[sk][0][2:]==H.result(r)
+    tmp=W/"hpr-next.sqlite";shutil.copy2(ledger,tmp)
+    with sqlite3.connect(tmp) as c:
+        changes=H.H.save_ratings(c,updates)
+        assert c.execute("pragma quick_check").fetchone()==("ok",)
+        c.execute("attach database ? as original",(str(ledger.resolve()),))
+        assert not c.execute(f"SELECT {H.Store.FIELDS} FROM original.hpr_ratings EXCEPT SELECT {H.Store.FIELDS} FROM main.hpr_ratings LIMIT 1").fetchone()
+        c.execute("detach database original")
+        again=H.H.save_ratings(c,updates)
+        assert again.get("unchanged",0)==len(updates) and not again.get("inserted",0) and not again.get("revised",0)
+        final=list(H.latest(c,TARGET))
+    shutil.copy2(tmp,CAND)
+    finalslots=C.Counter((r["model_version"],H.slot(r["horse_key"],r["date"],r.get("course"))) for r,_,_ in final)
+    latest={}
+    for r,_,_ in final:
+        if r["horse_key"] in affected and r["model_version"]==H.H.VERSION and H.link_result(r,links,finalslots)[0]:
+            latest[r["horse_key"]]=max(latest.get(r["horse_key"],""),r["date"])
+    audit_by={x["horse_key_hash"]:x for x in audit}
+    detail=[]
+    for k,a in affected.items():
+        expected=max((s[1] for s,e,rr in careers.get(k,[])),default=None)
+        reason=audit_by.get(H.digest(k),{}).get("status","")
+        ok=bool(expected and latest.get(k)==expected and not bad.get(k) and not reason.startswith("QUARANTINE"))
+        detail.append({"horse":a["horse"],"horse_id":a["horse_id"],"expected":expected,"actual":latest.get(k),"today_starter":k in profiles,"status":"VERIFIED" if ok else "HPR_GAP","invalid_events":bad.get(k,[]),"replay":reason})
+    T.dump(OUT/"hpr-review.json",detail)
+    return {"affected":len(affected),"verified":sum(r["status"]=="VERIFIED" for r in detail),"gaps":sum(r["status"]=="HPR_GAP" for r in detail),"form_blocked":len(badids),"changes":changes,"replay":why,"scan":scan,"status":"HPR_PARTIAL" if any(r["status"]=="HPR_GAP" for r in detail) or badids else "HPR_VERIFIED_SCOPE"}
+
+def main():
+    m=restore();ev=evidence()
+    z=T.read(DATA/"racecards.json");stamp=D.datetime.fromisoformat(z["collected_at"].replace("Z","+00:00"))
+    assert 0<=(T.now()-stamp).total_seconds()<3600,"STALE_CARD"
+    active=[r for r in z["runners"] if r.get("date")==TARGET and T.active_runner(r)]
+    assert active and len({r["horse_id"] for r in active})==len(active)
+    intake=Path("stage248-intake");c=T.read(intake/"checkpoint.json",{})
+    previous=T.grouped(c.get("payload",{}).get("declarations",[])+[],PREV) if c else T.grouped(T.read(DATA/"racecards-archive.json",{}).get("runners",[]),PREV)
+    if not previous:previous=T.grouped(z["runners"],PREV)
+    ov=T.overlap(active,previous)
+    old,review,actions,errors,requests=recover(active,ov,ev)
+    for v,rr in review.items():T.dump(OUT/(v+"-pre-day-form-review.json"),rr)
+    # First checkpoint: prior-day form only; current verified fields are then
+    # merged, with separate reconciliation status, never treated as full day.
+    merged,profiles,held=ingest(intake)
+    hpr=rate(active,review,profiles,ev,m)
+    views={}
+    for v in T.VIEWS:
+        db=DB/v/"candidate.sqlite";ref=DB/v/"candidate-reference.csv"
+        with sqlite3.connect(db) as c:
+            assert c.execute("pragma quick_check").fetchone()==("ok",) and not c.execute("pragma foreign_key_check").fetchone()
+            d,n=c.execute("select max(race_date),count(*) from historical_races").fetchone()
+            nr=c.execute("select count(*) from historical_runs").fetchone()[0]
+            assert d<TARGET
+        views[v]={"through":d,"races":n,"runners":nr,"database_sha256":T.sha(db),"reference_sha256":T.sha(ref)}
+    gaps={v:[r for r in rr if gap(r)] for v,rr in review.items()}
+    T.dump(OUT/"form-review-requests.json",gaps)
+    state={"target":TARGET,"result_day":PREV,"status":"PRE_DAY_FORM_VERIFIED" if not any(gaps.values()) else "PRE_DAY_FORM_GAPS","races":len({r["race_id"] for r in active}),"active_runners":len(active),"initial_form_gaps":{v:sum(gap(r) for r in rr) for v,rr in old.items()},"form_gaps":{v:len(rr) for v,rr in gaps.items()},"overlaps":ov,"form_actions":actions,"external_errors":errors,"external_requests":requests,"incremental_merges":merged,"incremental_held":held,"hpr":hpr,"score_ready":False,"production_changed":False}
+    T.dump(OUT/"state.json",state);T.dump(DB/"stage248-state.json",state)
+    new={**m,"target_exclusive":TARGET,"views":views,"candidate_hpr_sha256":T.sha(CAND) if CAND.is_file() else None,"monday_census_sha256":None,"monday_final_sha256":None,"production_changed":False}
+    T.dump(DB/"manifest.json",new);T.dump(OUT/"checkpoint-manifest.json",new)
+    print("STAGE248_FORM_HPR",json.dumps({k:v for k,v in state.items() if k not in ("form_actions","external_requests","overlaps","incremental_merges")},default=str),flush=True)
+
+if __name__=="__main__":main()
