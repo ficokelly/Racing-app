@@ -68,7 +68,12 @@ def examine(root,manifest,requests,cards,label):
                         same_slot=(race[1],T.venue(race[2]))==slot
                         exact_source_id=str(refrow.get("source_race_id") or "").rsplit(":",1)[-1]==rid0
                         data=(race,[u for u in runs if T.V.st(u)[0]!="NR"],refrow.get("race_name"),refrow.get("source_race_id"))
-                        matches.append({"historical_race_id":rid,"date":race[1],"course":race[2],"exact_identity":exact,"same_slot":same_slot,"same_source_race_id":exact_source_id,"eligible":T.eligible_ref(refrow),"complete_field":T.valid_field(data),"field_signature":T.digest(data) if exact and same_slot and T.eligible_ref(refrow) and T.valid_field(data) else None})
+                        missing= C.Counter()
+                        for u in data[1]:
+                            for i,k in ((2,"horse_id"),(9,"trainer"),(10,"jockey"),(17,"sire"),(18,"dam")):
+                                if not u[i]:missing[k]+=1
+                        flags={"reference_region":refrow.get("region_scope"),"race_name":refrow.get("race_name"),"race_type":race[3],"database_region":T.R.region(race[2]),"missing_race_metadata":[k for i,k in ((3,"type"),(4,"surface"),(5,"distance"),(6,"going")) if not race[i]],"missing_runner_metadata":dict(missing),"rank_complete":T.rank_complete({T.V.n(u[3]):T.V.st(u) for u in data[1]}),"duplicate_runner_ids":len({u[2] for u in data[1]})!=len(data[1]),"runner_count":len(data[1])}
+                        matches.append({"diagnostic":flags,"historical_race_id":rid,"date":race[1],"course":race[2],"exact_identity":exact,"same_slot":same_slot,"same_source_race_id":exact_source_id,"eligible":T.eligible_ref(refrow),"complete_field":T.valid_field(data),"field_signature":T.digest(data) if exact and same_slot and T.eligible_ref(refrow) and T.valid_field(data) else None})
                 safe=[m for m in matches if m["exact_identity"] and m["same_slot"] and m["same_source_race_id"] and m["eligible"] and m["complete_field"]]
                 out.append({**x,"backup":label,"source_view":view,"status":"TRANSFER_CANDIDATE" if len(safe)==1 else "REVIEW_MATCH" if matches else "NOT_FOUND","matches":matches})
     return out
@@ -92,6 +97,14 @@ def main():
             print("LEGACY_AUDIT_HELD",label,type(e).__name__,flush=True)
         finally:shutil.rmtree(ROOT/label,ignore_errors=True)
         T.dump(ROOT/"report"/"matches.json",allrows)
+    reasons={}
+    for r in allrows:
+        if r["status"]!="REVIEW_MATCH":continue
+        for m in r["matches"]:
+            k=r["backup"]+"|"+r["source_view"]+"|"+m["historical_race_id"]
+            reasons[k]={"backup":r["backup"],"source_view":r["source_view"],"race_id":m["historical_race_id"],"date":m["date"],"course":m["course"],"eligible":m["eligible"],"complete_field":m["complete_field"],**m["diagnostic"]}
+    T.dump(ROOT/"report"/"held-field-diagnostics.json",list(reasons.values()))
+    print("LEGACY_HELD_FIELD_DIAGNOSTICS",json.dumps(list(reasons.values())),flush=True)
     found={(r["destination_view"],str(r["horse_id"]),r["date"],r["source_race_id"]) for r in allrows if r["status"]=="TRANSFER_CANDIDATE"}
     T.dump(ROOT/"report"/"summary.json",{"target":T.TARGET,"requests":len(requests),"unique_transfer_candidates":len(found),"by_destination":dict(C.Counter(x[0] for x in found)),"errors":errors,"production_changed":False})
     print("LEGACY_GAP_SUMMARY",json.dumps(read(ROOT/"report"/"summary.json")),flush=True)
