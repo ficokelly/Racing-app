@@ -404,6 +404,21 @@ def run(day):
     verified,held,future,abandoned,changes=reconcile(day,groups,payload.get("verified",{}),candidates,now)
     person_actions=recover_actual_people(day,verified,errors)
     print("STAGE248_PERSON_ENRICHMENT",json.dumps({"filled_fields":len(person_actions),"races":len({x["race_id"] for x in person_actions})}),flush=True)
+    # Separate missing result people from missing declaration pedigree; this
+    # is diagnostic only and never promotes incomplete fields.
+    missing_metadata=[]
+    for rid,r in verified.items():
+        by={horse(a["horse"]):a for a in groups[rid]}
+        fields=C.Counter()
+        for h in r["runners"]:
+            if outcome(h)[0]=="NR":continue
+            a=by.get(horse(h["horse"]),{})
+            for k in ("horse_id","sire","dam"):
+                if not a.get(k):fields[k]+=1
+            for k in ("trainer","jockey"):
+                if not h.get(k):fields[k]+=1
+        if fields:missing_metadata.append({"race_id":rid,"course":r["course"],"off":r["off_dt"],"missing":dict(fields)})
+    print("STAGE248_MISSING_METADATA",json.dumps(missing_metadata),flush=True)
     # Keep prior accepted evidence even if a new correction is held; do not
     # include held fields in the current ingestion-ready result list.
     retained={**payload.get("verified",{}),**verified}
@@ -422,7 +437,7 @@ def run(day):
         "status":"VERIFIED_DAY_INTAKE" if complete else "PENDING_INCREMENTAL_INTAKE",
         "declared":len(groups),"verified":len(verified),"newly_verified":len(set(verified)-set(payload.get("verified",{}))),
         "pending":held,"future":future,"abandoned":abandoned,"metadata_reviews":changes,"source_errors":errors,
-        "disciplines":counts,"overlaps":overlaps,"person_recovery":person_actions,"authoritative_history_changed":False,"score_ready":False}
+        "disciplines":counts,"overlaps":overlaps,"person_recovery":person_actions,"missing_metadata":missing_metadata,"authoritative_history_changed":False,"score_ready":False}
     write(OUT/"checkpoint.json",{"schema":"stage248-intake-v1","result_day":day,"payload_sha256":digest(new_payload),"payload":new_payload})
     write(OUT/"verified-results.json",{"date":day,"results":[verified[k] for k in sorted(verified)],"held":held,"abandoned":abandoned})
     write(OUT/"state.json",summary)
