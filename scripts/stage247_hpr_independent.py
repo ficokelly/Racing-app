@@ -80,6 +80,8 @@ def patch_classifier():
         nonlocal s
         assert s.count(a)==1,('classifier anchor',a[:100],s.count(a));s=s.replace(a,b,1)
     # No target horse HPR attachment; leave historical fit exactly intact.
+    once("    identities={str(k) for r in base for k in r['identity'] if k}","    identities={str(k) for r in base if '2023-01-01'<=r['date']<=TRAIN_THROUGH for k in r['identity'] if k}")
+    once('        H.END=date','        H.END=TRAIN_THROUGH')
     once('    H.attach_hpr(base,hpr,collections.Counter())',"""    H.attach_hpr([r for r in base if r['date']<=TRAIN_THROUGH],hpr,collections.Counter())
     for r in base:
         if r['date']==date:
