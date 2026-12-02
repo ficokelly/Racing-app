@@ -1,0 +1,212 @@
+name: Stage247AJ - Verified complete fields, new model priority
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/stage247-verified-fields.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: stage247-wednesday-2026-12-02
+  cancel-in-progress: false
+jobs:
+  priority:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        group: [first-two, next-three, remaining]
+    name: Paper 14D ${{ matrix.group }}
+    env:
+      PRIORITY_GROUP: ${{ matrix.group }}
+      GH_TOKEN: ${{ github.token }}
+      BASELINE_RUN: '46535248873'
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      TARGET_DAY: '2026-12-02'
+      ASKED_DATE: '2026-12-02'
+      RACING_API_USERNAME: ${{ secrets.RACING_API_USERNAME }}
+      RACING_API_PASSWORD: ${{ secrets.RACING_API_PASSWORD }}
+      PUNTERSEDGE_API_KEY: ${{ secrets.PUNTERSEDGE_API_KEY }}
+    steps:
+      - name: One-day Irish time guard
+        id: date
+        run: |
+          set -euo pipefail
+          day="$(TZ=Europe/Dublin date +%F)"
+          if [ "$day" = 2026-11-30 ] || [ "$day" = 2026-12-01 ] || [ "$day" = 2026-12-02 ]; then
+            echo 'trial=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'trial=false' >> "$GITHUB_OUTPUT"
+            echo 'Trial disabled outside the preparation date and target date; fresh pre-off checks are mandatory.'
+          fi
+      - uses: actions/checkout@v4
+        if: steps.date.outputs.trial == 'true'
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        if: steps.date.outputs.trial == 'true'
+        with:
+          python-version: '3.11'
+      - name: Poll actual Wednesday declarations without changing production
+        id: poll
+        if: steps.date.outputs.trial == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p stage239-output stage239-work
+          case "$PRIORITY_GROUP" in first-two) sleep 0;; next-three) sleep 10;; remaining) sleep 20;; esac
+          if ! python collect-racecards.py; then
+            printf '%s\n' '{"target":"2026-12-02","status":"CARD_PROVIDER_UNAVAILABLE","score_ready":false}' > stage239-output/state.json
+            echo proceed=false >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # No expensive replay while the independently verified final AW race
+          # of Tuesday remains scheduled in the future. Normal final-field checks
+          # still apply after the race, including any delays.
+          if [ "$(date -u +%s)" -lt "$(date -u -d '2026-12-01 20:15:00' +%s)" ]; then
+            printf '%s\n' '{"target":"2026-12-02","status":"AWAITING_TUESDAY_FINAL_AW_RACE","score_ready":false}' > stage239-output/state.json
+            echo proceed=false >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python scripts/stage247_controller.py poll
+      - name: Install original pinned dependencies and configure target date
+        if: steps.poll.outputs.proceed == 'true'
+        run: |
+          pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7'
+          python scripts/stage247_controller.py configure
+          python - <<'PY'
+          from pathlib import Path
+          p=Path('scripts/stage247_controller.py')
+          s=p.read_text()
+          old='    return T\n'
+          assert s.count(old)==1
+          s=s.replace(old,'    from scripts.stage247_verified_scope import install\n    return install(T)\n')
+          compile(s,str(p),'exec')
+          p.write_text(s)
+          PY
+          python scripts/stage239_trial_recovery.py --self-test
+          python -m py_compile scripts/stage247_priority.py scripts/stage247_controller.py scripts/stage247_verified_fields.py
+      - name: Avoid duplicate scoring if both verified feeds already exist
+        id: existing
+        if: steps.poll.outputs.proceed == 'true'
+        run: |
+          set -euo pipefail
+          if python scripts/stage247_priority.py already; then
+            echo 'needed=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'needed=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Restore newest verified encrypted Wednesday checkpoint or pinned Tuesday baseline
+        id: restore
+        timeout-minutes: 18
+        if: steps.poll.outputs.proceed == 'true' && steps.existing.outputs.needed == 'true'
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          w=stage239-work
+          mkdir -p "$w"/{sealed,restored,evidence,prior,baseline}
+          echo "RESTORE: downloading small baseline evidence report"
+          timeout --kill-after=5s 45s gh run download "$BASELINE_RUN" --repo "$GITHUB_REPOSITORY" --name "stage239-recovery-$BASELINE_RUN" --dir "$w/baseline"
+          timeout --kill-after=5s 30s gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BASELINE_RUN" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .path==".github/workflows/stage246ne-galway-official-result.yml"' >/dev/null
+          # This run's exact saved HPR review is required; do not fall back to a
+          # less complete checkpoint when publication has a short pre-off window.
+          source_run=46855324266
+          timeout --kill-after=5s 30s gh api "repos/$GITHUB_REPOSITORY/actions/runs/$source_run" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .head_sha=="b8fb434de73219dfebcfce166917b403b03198cb" and .path==".github/workflows/stage247-priority-14d.yml"' >/dev/null
+          timeout --kill-after=5s 45s gh run download "$source_run" --repo "$GITHUB_REPOSITORY" --name "stage247-recovery-$source_run" --dir "$w/prior"
+          jq -e '.target_exclusive=="2026-12-02"' "$w/prior/checkpoint-manifest.json" >/dev/null
+          jq -e '.source_run==46855324266 and .artifact_id==15591406795 and .artifact_digest=="a40902f32491979ec49899cc1063e4b9be7aa3d00eb43f7fba638b85f42e6f79"' "$w/prior/checkpoint-receipt.json" >/dev/null
+          cp "$w/prior/checkpoint-manifest.json" "$w/evidence/manifest.json"
+          cp "$w/prior/checkpoint-receipt.json" "$w/checkpoint-input-receipt.json"
+          aid=$(jq -er '.artifact_id' "$w/checkpoint-input-receipt.json")
+          expected=$(jq -er '.artifact_digest' "$w/checkpoint-input-receipt.json" | sed 's/^sha256://')
+          source=$(jq -er '.source_run' "$w/checkpoint-input-receipt.json")
+          echo "RESTORE: verifying metadata for checkpoint artifact $aid from run $source"
+          timeout --kill-after=5s 30s gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" > "$w/artifact-meta.json"
+          jq -e --arg sha "sha256:$expected" --argjson source "$source" '.expired==false and .digest==$sha and .workflow_run.id==$source' "$w/artifact-meta.json" >/dev/null
+          echo "RESTORE: downloading $(jq -er .size_in_bytes "$w/artifact-meta.json") bytes; one automatic retry on stalled or failed transfer"
+          timeout --kill-after=5s 900s curl --fail --location --show-error --progress-bar --connect-timeout 15 --max-time 420 --speed-time 45 --speed-limit 32768 --retry 1 --retry-all-errors --retry-delay 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$w/sealed.zip.part" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          mv "$w/sealed.zip.part" "$w/sealed.zip"
+          echo "RESTORE: download complete; verifying SHA-256"
+          echo "$expected  $w/sealed.zip" | sha256sum --check
+          echo "RESTORE: extracting verified encrypted archive"
+          unzip -q "$w/sealed.zip" -d "$w/sealed";rm "$w/sealed.zip"
+          (cd "$w/sealed" && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage247-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          echo "RESTORE: decrypting and unpacking checksum-verified database"
+          cat "$w"/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$w/restored"
+          echo "RESTORE: validating restored SQLite databases and manifests"
+          python scripts/stage247_controller.py restore
+          rm -rf "$w/sealed"
+          echo "RESTORE: verified checkpoint ready"
+      - name: Read back verified Tuesday results and re-audit current declarations only
+        id: recover
+        if: steps.restore.outcome == 'success'
+        run: python scripts/stage247_priority.py resume
+      - name: Independently read back HPR, rebuild people and restrict to whole verified fields
+        id: gate
+        if: steps.recover.outputs.form_ready == 'true'
+        run: |
+          set -euo pipefail
+          python scripts/stage247_priority.py patch-controller
+          python scripts/stage247_verified_fields.py prepare
+      - name: Materialize only new model frozen recipes
+        if: steps.gate.outputs.ready == 'true'
+        run: |
+          set -euo pipefail
+          cp scripts/stage239_trial_recovery.py stage239-work/configured-recovery.py
+          python scripts/stage239_trial_score.py materialize
+          python scripts/stage247_verified_fields.py patch
+          cp scripts/stage246nh_priority.py stage239-work/configured-priority.py
+      - name: Score new model specialist routes
+        if: steps.gate.outputs.ready == 'true'
+        run: |
+          set -euo pipefail
+          python -u stage196-work/engine.py
+      - name: Score new model direct routes and validate complete fields
+        if: steps.gate.outputs.ready == 'true'
+        run: |
+          set -euo pipefail
+          git restore --source "$GITHUB_SHA" --worktree -- '*.py' data/strategy-historical-model.json data/strategy-model-b-historical.json data/strategy-model-c-historical.json data/roi-racetype-route-map.json reports/stage30/stage30-summary.json
+          cp stage239-work/configured-recovery.py scripts/stage239_trial_recovery.py
+          cp stage239-work/configured-priority.py scripts/stage246nh_priority.py
+          cp -a stage239-work/publish-inputs/. .
+          python scripts/stage247_verified_fields.py score
+      - name: Refresh declarations and publish only verified new model fields
+        if: steps.gate.outputs.ready == 'true'
+        run: |
+          set -euo pipefail
+          case "$PRIORITY_GROUP" in first-two) sleep 0;; next-three) sleep 10;; remaining) sleep 20;; esac
+          ok=0
+          for delay in 0 10 30; do
+            sleep "$delay"
+            if python collect-racecards.py; then ok=1; break; fi
+          done
+          test "$ok" = 1
+          python scripts/stage247_verified_fields.py publish
+          python - <<'PY'
+          import json
+          r=json.load(open('stage239-output/priority-publication.json'))
+          assert r['status']=='PUBLISHED' and r['published']>0,r
+          PY
+      - name: Persist final trial report and original scorer audit
+        if: always() && steps.date.outputs.trial == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage247-aj-${{ matrix.group }}-${{ github.run_id }}
+          path: |
+            stage239-output/
+            stage196-output/
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Remove private restored files
+        if: always()
+        run: rm -rf stage239-work stage196-work "$RUNNER_TEMP/stage247-gnupg"
