@@ -106,7 +106,7 @@ def retained_kaggle_source():
     if not os.environ.get("HISTORY_BACKUP_PASSPHRASE"):raise RuntimeError("RETAINED_SOURCE_SECRET_MISSING")
     repo=os.environ["GITHUB_REPOSITORY"]
     release=None
-    for version in (134,132):
+    for version in (135,134,132):
         tag="stage248-kaggle-source-v"+str(version)
         raw=subprocess.check_output(["gh","api","--paginate",f"repos/{repo}/releases?per_page=100","--jq",'.[] | select(.tag_name=="'+tag+'")'],timeout=60,text=True).strip()
         if raw:
@@ -136,7 +136,7 @@ def retained_kaggle_source():
     for n,x in actual.items():
         if x.is_symlink() or x.stat().st_size!=expected[n]["bytes"] or T.sha(x)!=expected[n]["sha256"]:raise RuntimeError("RETAINED_KAGGLE_FILE_HASH_MISMATCH")
     (root/"verified").write_text(handle)
-    print("STAGE248_REUSED_PINNED_KAGGLE",json.dumps({"version":version,"files":len(actual),"fallback":version==132,"maximum_approved_date":"2026-11-20" if version==132 else None}),flush=True)
+    print("STAGE248_REUSED_PINNED_KAGGLE",json.dumps({"version":version,"files":len(actual),"fallback":version==132,"candidate_only":version==135,"maximum_approved_date":"2026-11-20" if version==132 else None}),flush=True)
     return str(src.resolve())
 
 def recover(active,ov,ev):
@@ -182,6 +182,8 @@ def recover(active,ov,ev):
                     version=int(handle.rsplit("/",1)[1])
                     if version==132:
                         dates={d for d in dates if d<="2026-11-20"}
+                    # New monthly source is used for targeted, corroborated field repair only.
+                    # No bulk import, model training, or baseline promotion here.
                     q["actual_kaggle_version"]=version
                     q["kaggle_source_date_scope"]=sorted(dates)
                     return original_load(source,dates) if dates else ({},{})
