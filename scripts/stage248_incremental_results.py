@@ -371,6 +371,69 @@ def recover_published_meeting(day,groups,candidates,now,errors):
     print("STAGE248_MEETING_FALLBACK",json.dumps({"corroborated_fields":len(extra)}),flush=True)
     return extra
 
+def official_today_results(day,groups,now,errors):
+    """Existing authorized free results endpoint, no paid endpoint fallback.
+    Accept actual rider/trainer only on a complete exact-ID final field.
+    """
+    import base64,urllib.request,urllib.parse,urllib.error
+    user=os.environ.get("RACING_API_USERNAME");pw=os.environ.get("RACING_API_PASSWORD")
+    if not user or not pw:return []
+    hdr={"Authorization":"Basic "+base64.b64encode((user+":"+pw).encode()).decode(),"Accept":"application/json"}
+    raw=[];skip=0
+    for _ in range(6):
+        params=urllib.parse.urlencode({"region":["gb","ire"],"limit":100,"skip":skip},doseq=True)
+        try:
+            q=urllib.request.Request("https://api.theracingapi.com/v1/results/today/free?"+params,headers=hdr)
+            with urllib.request.urlopen(q,timeout=25) as f:doc=json.load(f)
+        except urllib.error.HTTPError as e:errors.append("OFFICIAL_FREE_HTTP_"+str(e.code));break
+        except (OSError,ValueError) as e:errors.append("OFFICIAL_FREE_"+type(e).__name__);break
+        rr=doc.get("results",[]) if isinstance(doc,dict) else []
+        if not rr:break
+        raw.extend(rr);skip+=len(rr)
+        if isinstance(doc.get("total"),int) and skip>=doc["total"]:break
+        if len(rr)<100:break
+    raw+=read(DATA/"racing-results"/(day+".json"),{}).get("results",[])
+    accepted=[]
+    for r in raw:
+        rid=str(r.get("race_id") or "")
+        if rid not in groups or str(r.get("date"))[:10]!=day:continue
+        g=groups[rid];by={str(a["horse_id"]):a for a in g}
+        if course(r.get("course"))!=course(g[0]["course"]):continue
+        off=moment(r.get("off_dt") or r.get("race_time"))
+        if not off or abs((off-moment(g[0]["race_time"])).total_seconds())>720:continue
+        runners=[];seen=set();bad=False
+        for h in r.get("runners",[]):
+            hid=str(h.get("horse_id") or "")
+            if hid not in by or hid in seen or horse(h.get("horse"))!=horse(by[hid]["horse"]):bad=True;break
+            seen.add(hid)
+            st,pos=outcome(h)
+            if st=="UNKNOWN":bad=True;break
+            row={"horse":by[hid]["horse"],"position":pos,"status":st,"sp":PE.fractional(h.get("sp") or h.get("sp_dec"))}
+            for k in ("trainer","jockey"):
+                if isinstance(h.get(k),str) and h[k].strip():row[k]=h[k].strip()
+            if st!="NR" and not all(row.get(k) for k in ("trainer","jockey")):bad=True;break
+            runners.append(row)
+        if bad or not runners:continue
+        z={"date":day,"course":g[0]["course"],"off_dt":off.isoformat(),"status":"final","region":r.get("region"),"runners":runners,"source":"The Racing API authenticated free results","external_verification":{"source":"The Racing API final results","source_race_id":rid,"full_field_confirmed":True}}
+        if validate(z,g,now) is None:accepted.append(z)
+    print("STAGE248_OFFICIAL_FREE_FIELDS",len(accepted),"raw",len(raw),flush=True)
+    return accepted
+
+def enrich_from_official(verified,official):
+    actions=[]
+    for rid,r in verified.items():
+        matches=[q for q in official if q["external_verification"]["source_race_id"]==rid and signature(q)==signature(r)]
+        if not matches:continue
+        lookup=[{horse(h["horse"]):h for h in q["runners"]} for q in matches]
+        for h in r["runners"]:
+            n=horse(h["horse"])
+            for k in ("trainer","jockey"):
+                vals={a[n][k] for a in lookup if n in a and a[n].get(k)}
+                if len(vals)==1 and not h.get(k):
+                    h[k]=next(iter(vals));h.setdefault("person_evidence",{})[k]="The Racing API authenticated final race "+rid
+                    actions.append({"race_id":rid,"horse":h["horse"],"field":k})
+    return actions
+
 def run(day):
     now=D.datetime.now(TZ); target=(D.date.fromisoformat(day)+D.timedelta(days=1)).isoformat()
     state=read(PRIOR/"checkpoint.json",{})
@@ -402,7 +465,17 @@ def run(day):
         candidates+=recover_published_meeting(day,groups,candidates+list(payload.get("verified",{}).values()),now,errors)
     except (ImportError,OSError,ValueError,KeyError) as e:errors.append("MEETING_FALLBACK_"+type(e).__name__)
     verified,held,future,abandoned,changes=reconcile(day,groups,payload.get("verified",{}),candidates,now)
-    person_actions=recover_actual_people(day,verified,errors)
+    official=official_today_results(day,groups,now,errors)
+    person_actions=enrich_from_official(verified,official)
+    # Accept a complete official-only field when no other provider field conflicts.
+    for q in official:
+        rid=q["external_verification"]["source_race_id"]
+        if rid in verified:continue
+        conflicts=[r for r in candidates if course(r.get("course"))==course(q["course"]) and moment(r.get("off_dt")) and abs((moment(r["off_dt"])-moment(q["off_dt"])).total_seconds())<=720 and any(outcome(h)[0]!="UNKNOWN" and horse(h["horse"]) in {horse(v["horse"]) for v in q["runners"]} and outcome(h)!=next(outcome(v) for v in q["runners"] if horse(v["horse"])==horse(h["horse"])) for h in r["runners"])]
+        if not conflicts and not any(x["race_id"]==rid and x["reason"].startswith("CONFLICT") for x in held):
+            verified[rid]=q;held=[x for x in held if x["race_id"]!=rid]
+    if any(not all(h.get(k) for k in ("trainer","jockey")) for r in verified.values() for h in r["runners"] if outcome(h)[0]!="NR"):
+        person_actions+=recover_actual_people(day,verified,errors)
     print("STAGE248_PERSON_ENRICHMENT",json.dumps({"filled_fields":len(person_actions),"races":len({x["race_id"] for x in person_actions})}),flush=True)
     # Separate missing result people from missing declaration pedigree; this
     # is diagnostic only and never promotes incomplete fields.
