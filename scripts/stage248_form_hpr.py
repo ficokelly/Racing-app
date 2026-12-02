@@ -158,7 +158,7 @@ def monthly_tasks(rr,monthly):
     for v,rows in monthly.items():
         byid={str(x["horse_id"]):x for x in rr[v]}
         for x in rows:
-            for d in sorted({z["date"] for z in x["missing_starts"]+x["richer_source_fields"]}):
+            for d in sorted({z["date"] for z in x["missing_starts"]}):
                 if str(x["horse_id"]) in byid:
                     base=byid[str(x["horse_id"])]
                     if not any(str(y["horse_id"])==str(x["horse_id"]) and y.get("expected")==d and gap(y) for y in result[v]):
@@ -179,6 +179,7 @@ def monthly_gate(rr,monthly):
 
 def recover(active,ov,ev,monthly=None):
     old=reviews(active,ov,ev);actions=[];errors=[];requests=[]
+    print("STAGE248_TARGETED_START",flush=True)
     try:actions+=recent_archive_recovery(active,old)
     except (OSError,ValueError,KeyError) as e:errors.append({"stage":"LOCAL_ARCHIVE","error":type(e).__name__})
     current=reviews(active,ov,ev)
@@ -188,9 +189,11 @@ def recover(active,ov,ev,monthly=None):
     if selected:
         subset=[r for r in active if r["horse_id"] in selected]
         for v in T.VIEWS:actions.append({"view":v,"identity_repairs":T.enrich_identity(DB/v/"candidate.sqlite",subset,ev)})
+        print("STAGE248_IDENTITY_REPAIRS_DONE",flush=True)
         rr=reviews(active,ov,ev)
         for v,o in ((T.VIEWS[0],T.VIEWS[1]),(T.VIEWS[1],T.VIEWS[0])):
             actions+=T.mirror(DB/o/"candidate.sqlite",DB/o/"candidate-reference.csv",DB/v/"candidate.sqlite",DB/v/"candidate-reference.csv",[r for r in rr[v] if gap(r)],subset)
+        print("STAGE248_MIRROR_DONE",flush=True)
         rr=reviews(active,ov,ev)
         if monthly:rr=monthly_tasks(rr,monthly)
         dates={r["expected"] for rows in rr.values() for r in rows if gap(r) and r.get("expected") and r["expected"]<PREV}
@@ -198,7 +201,8 @@ def recover(active,ov,ev,monthly=None):
             # Rotate bounded provider date batches to avoid starving later dates.
             qfile=DB/"stage248-provider-queue.json";q=T.read(qfile,{})
             if q.get("target")!=TARGET:q={"target":TARGET,"attempts":{}}
-            batch=set(sorted(dates,key=lambda d:(q["attempts"].get(d,0),-D.date.fromisoformat(d).toordinal()))[:8])
+            batch=set(sorted(dates,key=lambda d:(q["attempts"].get(d,0),-D.date.fromisoformat(d).toordinal()))[:2])
+            print("STAGE248_TARGETED_BATCH",json.dumps({"dates":sorted(batch),"target":TARGET}),flush=True)
             for d in batch:q["attempts"][d]=q["attempts"].get(d,0)+1
             T.dump(qfile,q)
             cache={};ext,errs=T.fetch_external(batch,cache);errors+=errs
@@ -228,9 +232,16 @@ def recover(active,ov,ev,monthly=None):
                     q["kaggle_source_date_scope"]=sorted(dates)
                     return original_load(source,dates) if dates else ({},{})
                 T.V.load_source=scoped_load
+                limited={v:[x for x in rows if x.get("expected") in batch and gap(x)] for v,rows in rr.items()}
+                target_names={d:{T.V.n(x["horse"]) for rows in limited.values() for x in rows if x.get("expected")==d} for d in batch}
+                ext={d:[r for r in ext.get(d,[]) if any(T.V.n(h.get("horse")) in target_names[d] for h in r.get("runners",[]))] for d in batch}
                 scoped={**ev,"fields":[e for e in ev["fields"] if e["date"] in batch]}
-                limited={v:[x for x in rows if x.get("expected") in batch] for v,rows in rr.items()}
+                # Restrict source loading to this exact batch even when older
+                # checkpoint HPR retry dates are present.
+                prior_load=T.V.load_source
+                T.V.load_source=lambda source,dates:prior_load(source,set(dates)&batch)
                 dec,req=T.recover_fields(subset,limited,ext,scoped,PREV);actions+=dec;requests+=req
+                print("STAGE248_TARGETED_BATCH_DONE",json.dumps({"dates":sorted(batch),"actions":len(dec),"requests":len(req)}),flush=True)
                 q["retained_source_available"]=not any(x.get("stage")=="PINNED_KAGGLE" for x in req)
                 T.dump(qfile,q)
             finally:
