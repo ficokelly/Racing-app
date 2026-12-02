@@ -13,6 +13,17 @@ TARGET=os.environ["TARGET_DAY"]
 PREV=(D.date.fromisoformat(TARGET)-D.timedelta(days=1)).isoformat()
 BASE=(D.date.fromisoformat(TARGET)-D.timedelta(days=2)).isoformat()
 T.TARGET,T.PREV,T.BASE=TARGET,PREV,BASE
+# These exact GB Rules races are hurdles/NH Flat, not actual point-to-point
+# events; do not broaden the exception to other P2P-labelled fields.
+RULES_RACE_IDS={"903379","880285","941144","887171","892995"}
+original_eligible_ref=T.eligible_ref
+def rules_eligible_ref(r):
+    if original_eligible_ref(r):return True
+    if not r or str(r.get("region_scope","")).upper()!="GB":return False
+    source=str(r.get("source_race_id") or r.get("stage2_race_id") or "").rsplit(":",1)[-1]
+    return source in RULES_RACE_IDS and T.V.n(r.get("race_type")) in ("hurdle","nhflat")
+T.eligible_ref=rules_eligible_ref
+
 T.EVIDENCE=T.W/"stage248-evidence.json"
 W,DB,OUT,DATA=T.W,T.DB,T.REPORT,T.DATA
 CAND=DB/"candidate-hpr.sqlite"
@@ -442,7 +453,13 @@ def main():
             if legacy_actions:monthly_before=monthly_compare(active,monthly_index)
         except (OSError,ValueError,KeyError,RuntimeError,subprocess.SubprocessError) as e:
             stage_errors.append({"stage":"LEGACY_TRANSFER","error":type(e).__name__})
-    try:old,review,actions,errors,requests=recover(active,ov,ev,monthly_before)
+    try:
+        # Temporary Dec 3 targeted correction: skip low-yield broad repair
+        # and re-evaluate existing rows under exact Rules-race exceptions.
+        if TARGET=="2026-12-03":
+            review=reviews(active,ov,ev);actions=[];errors=[];requests=[]
+            print("STAGE248_EXACT_RULES_SCOPE_REVIEW",sorted(RULES_RACE_IDS),flush=True)
+        else:old,review,actions,errors,requests=recover(active,ov,ev,monthly_before)
     except (OSError,ValueError,KeyError,RuntimeError) as e:
         stage_errors.append({"stage":"TARGETED_FORM","error":type(e).__name__});review=reviews(active,ov,ev);actions=[];errors=[];requests=[]
     if monthly_index:
