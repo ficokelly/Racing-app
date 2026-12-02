@@ -129,6 +129,12 @@ def features():
     def reuse_or_replay():
         p=T.read(W/'prior/hpr-summary.json',{});check=T.read(W/'prior/candidate-hpr-checksum.json',{})
         m=T.read(DB/'manifest.json');candidate=DB/'candidate-hpr.sqlite'
+        live=T.read(DATA/'hpr/shards/manifest.json')
+        # Never reuse a candidate over a newer production ledger. The original
+        # replay restores the published shards with digest verification, checks
+        # exact historical event links and preserves every live row.
+        if live['total_rows']>p.get('new_rows',0) or (live['total_rows']==p.get('new_rows',0) and live['ledger_sha256']!=p.get('replay_base_ledger_sha256',p.get('old_ledger_sha256'))):
+            return original()
         if not (p.get('target')==TARGET and p.get('status')=='HPR_READY' and p.get('original_preserved') and p.get('idempotent') and
                 check.get('target')==TARGET and check.get('sha256')==m.get('candidate_hpr_sha256')==T.sha(candidate) and
                 all(x.get('gaps')==0 for x in p.get('views',{}).values()) and T.read(W/'prior/hpr-review-requests.json',None)==[]):
@@ -161,7 +167,14 @@ def features():
         T.dump(OUT/'hpr-summary.json',h);T.dump(OUT/'hpr-review-requests.json',[])
         print('STAGE247_PRIORITY_HPR_REUSED',n,len(cards),flush=True)
     H.main=reuse_or_replay
-    try:Controller.features()
+    try:
+        Controller.features()
+        h=T.read(OUT/'hpr-summary.json',{})
+        if h:
+            with H.Store.read_db(W/'hpr-candidate.sqlite') as c:
+                assert not c.execute('select 1 from hpr_ratings where race_date>=? limit 1',(TARGET,)).fetchone(),'TARGET_DAY_HPR_PRESENT'
+            live=T.read(DATA/'hpr/shards/manifest.json')
+            assert h['old_ledger_sha256']==live['ledger_sha256'],'HPR_SOURCE_LEDGER_MISMATCH'
     finally:H.main=original
 def publish_new():
     # Same validation contract as Stage239 publish; the original feed is NOT
@@ -247,7 +260,14 @@ def patch_controller():
         "        baseline_dir=W/'prior'",
         "        baseline=prior",
     ]))
-    replace("if live['ledger_sha256']!=sha0 and live.get('total_rows',0)<baseline['new_rows']:","if live['ledger_sha256']!=sha0:")
+    # A newer published ledger is the authoritative replay base. The original
+    # append-only checkpoint handoff applies only when production is behind.
+    replace("    inherited=None\n    if live['ledger_sha256']!=sha0 and live.get('total_rows',0)<baseline['new_rows']:", "\n".join([
+        "    inherited=None",
+        "    if live['ledger_sha256']!=sha0 and live.get('total_rows',0)>=baseline['new_rows']:",
+        "        print('STAGE247_HPR_NEWER_LIVE_REPLAY',live['total_rows'],live['ledger_sha256'],baseline['new_rows'],flush=True)",
+        "    if live['ledger_sha256']!=sha0 and live.get('total_rows',0)<baseline['new_rows']:",
+    ]))
     replace("check=read(W/'baseline/candidate-hpr-checksum.json')","check=read(baseline_dir/'candidate-hpr-checksum.json')")
     replace("assert baseline['target']==PREV and baseline['status']=='HPR_READY' and baseline['original_preserved'] and baseline['idempotent']","assert baseline['target'] in (PREV,TARGET) and baseline['status'] in ('HPR_READY','HPR_RECOVERY_REQUIRED') and baseline['original_preserved'] and baseline['idempotent']")
     replace("assert all(v['gaps']==0 for v in baseline['views'].values())","assert baseline['target']==TARGET or (baseline['status']=='HPR_READY' and all(v['gaps']==0 for v in baseline['views'].values()))")
