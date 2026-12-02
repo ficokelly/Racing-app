@@ -2,7 +2,7 @@
 """Stage248 private rolling form/HPR recovery. Never publishes selections or live HPR."""
 import collections as C
 import datetime as D
-import hashlib, json, os, shutil, sqlite3
+import hashlib, json, os, shutil, sqlite3, subprocess
 from pathlib import Path
 from zoneinfo import ZoneInfo
 from scripts import stage239_trial_recovery as T
@@ -96,6 +96,45 @@ def recent_archive_recovery(active, review):
         actions.extend({"view":v,"route":"LOCAL_VERIFIED_DECLARATION_ARCHIVE",**x} for x in T.S.append(DB/v/"candidate.sqlite",DB/v/"candidate-reference.csv",TARGET,root=root))
     return actions
 
+def retained_kaggle_source():
+    """Restore the pinned private source only when targeted recovery needs it.
+    No internet dataset downloads from daily recovery, ever.
+    """
+    import subprocess
+    tag="stage248-kaggle-source-v134"
+    handle="deltaromeo/horse-racing-results-ukireland-2015-2025/versions/134"
+    root=W/"retained-kaggle";src=root/"source";sealed=root/"sealed"
+    if (root/"verified").is_file():return str(src.resolve())
+    if not os.environ.get("HISTORY_BACKUP_PASSPHRASE"):raise RuntimeError("RETAINED_SOURCE_SECRET_MISSING")
+    repo=os.environ["GITHUB_REPOSITORY"]
+    raw=subprocess.check_output(["gh","api","--paginate",f"repos/{repo}/releases?per_page=100","--jq",'.[] | select(.tag_name=="'+tag+'")'],timeout=60,text=True).strip()
+    if not raw:raise RuntimeError("RETAINED_KAGGLE_SOURCE_NOT_READY")
+    release=json.loads(raw)
+    if release.get("draft") is not True:raise RuntimeError("RETAINED_KAGGLE_NOT_PRIVATE_DRAFT")
+    assets={a["name"]:a for a in release["assets"]}
+    parts=sorted(n for n in assets if n.startswith("source.tar.gz.gpg.part-"))
+    names=parts+["SHA256SUMS","source-manifest.json"]
+    if not parts or any(n not in assets for n in names):raise RuntimeError("RETAINED_KAGGLE_ASSETS_INCOMPLETE")
+    sealed.mkdir(parents=True,exist_ok=True);src.mkdir(parents=True,exist_ok=True)
+    for n in names:
+        with (sealed/n).open("wb") as f:
+            subprocess.run(["gh","api",f"repos/{repo}/releases/assets/{assets[n]['id']}","-H","Accept: application/octet-stream"],stdout=f,check=True,timeout=420)
+        if (sealed/n).stat().st_size!=assets[n]["size"]:raise RuntimeError("RETAINED_KAGGLE_ASSET_SIZE")
+    subprocess.run(["sha256sum","--check","--strict","SHA256SUMS"],cwd=sealed,check=True,timeout=180)
+    m=T.read(sealed/"source-manifest.json")
+    if m.get("schema")!="stage248-kaggle-source-v1" or m.get("handle")!=handle:raise RuntimeError("RETAINED_KAGGLE_VERSION_MISMATCH")
+    env=dict(os.environ);env["STAGE248_SEALED"]=str(sealed.resolve());env["STAGE248_SOURCE"]=str(src.resolve());env["GNUPGHOME"]=str((root/"gnupg").resolve())
+    (root/"gnupg").mkdir(mode=0o700,exist_ok=True)
+    subprocess.run(["bash","-c",'set -euo pipefail; cat "$STAGE248_SEALED"/source.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$STAGE248_SOURCE"'],env=env,check=True,timeout=420)
+    expected={x["path"]:x for x in m["files"]}
+    actual={x.relative_to(src).as_posix():x for x in src.rglob("*") if x.is_file()}
+    if actual.keys()!=expected.keys():raise RuntimeError("RETAINED_KAGGLE_FILE_SET_MISMATCH")
+    for n,x in actual.items():
+        if x.is_symlink() or x.stat().st_size!=expected[n]["bytes"] or T.sha(x)!=expected[n]["sha256"]:raise RuntimeError("RETAINED_KAGGLE_FILE_HASH_MISMATCH")
+    (root/"verified").write_text(handle)
+    print("STAGE248_REUSED_PINNED_KAGGLE_V134",len(actual),flush=True)
+    return str(src.resolve())
+
 def recover(active,ov,ev):
     old=reviews(active,ov,ev);actions=[];errors=[];requests=[]
     try:actions+=recent_archive_recovery(active,old)
@@ -129,13 +168,14 @@ def recover(active,ov,ev):
             try:
                 import kagglehub
                 original_download=kagglehub.dataset_download
-                if q.get("kaggle_unavailable"):
-                    def unavailable(*a,**kw):raise RuntimeError("PINNED_KAGGLE_PREVIOUSLY_UNAVAILABLE")
-                    kagglehub.dataset_download=unavailable
+                def reuse_pinned(handle,*args,**kwargs):
+                    if handle!="deltaromeo/horse-racing-results-ukireland-2015-2025/versions/134":raise RuntimeError("UNAPPROVED_KAGGLE_VERSION")
+                    return retained_kaggle_source()
+                kagglehub.dataset_download=reuse_pinned
                 scoped={**ev,"fields":[e for e in ev["fields"] if e["date"] in batch]}
                 limited={v:[x for x in rows if x.get("expected") in batch] for v,rows in rr.items()}
                 dec,req=T.recover_fields(subset,limited,ext,scoped,PREV);actions+=dec;requests+=req
-                if any(x.get("stage")=="PINNED_KAGGLE" for x in req):q["kaggle_unavailable"]=True
+                q["retained_source_available"]=not any(x.get("stage")=="PINNED_KAGGLE" for x in req)
                 T.dump(qfile,q)
             finally:
                 if original_download is not None:kagglehub.dataset_download=original_download
