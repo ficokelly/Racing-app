@@ -15,6 +15,7 @@ def now():return D.datetime.now(D.timezone.utc)
 def group():return os.environ['PRIORITY_GROUP']
 def in_group(r):
     t=clock(r).strftime('%H:%M')
+    if group()=='claiming-hurdle':return r['race_id']=='rac_32306203566' and t=='12:50'
     return (t<='12:20' if group()=='first-two' else '12:20'<t<='13:05' if group()=='next-three' else t>'13:05')
 def prepare():
     # The preceding resume step already revalidated all prior results and the
@@ -92,7 +93,10 @@ def prepare():
     if rid in actual:
         h=actual[rid][0]
         assert Controller.normalized().venue(h['course'])=='catterick' and clock(h).strftime('%H:%M')=='12:50' and 'claiming hurdle' in h['race_name'].lower()
-        unrouted[rid]='HURDLE_CLAIMING_SELLING: NO_APPROVED_HISTORICAL_ROUTE'
+        conf=read(DATA/'combined-14d-route-map.json')
+        approved=conf.get('inherited_provisional_routes',{}).get('HURDLE_CLAIMING_SELLING',{})
+        if approved.get('model')!='D137_HPR_ABILITY_OR_WEIGHT' or approved.get('evidence_grade')!='provisional_small_sample' or group()!='claiming-hurdle':
+            unrouted[rid]='HURDLE_CLAIMING_SELLING: HELD_FOR_DEDICATED_PROVISIONAL_ROUTE'
     eligible={rid for rid,hs in actual.items() if rid not in held and rid not in unrouted and rid not in published and in_group(hs[0]) and clock(hs[0])>now()+D.timedelta(minutes=12)}
     scope={'held_unrouted':unrouted,'group':group(),'target':TARGET,'full_races':len(actual),'full_active':len(cards),'eligible':sorted(eligible),'held_hpr':held,'all_fingerprints':fullfp,'already_published':sorted(published),'source_run':int(read(W/'checkpoint-input-receipt.json')['source_run'])}
     dump(R/'verified-field-scope.json',scope);dump(R/'full-day-state.json',state)
@@ -127,6 +131,12 @@ def score():
     # workflow restores the current adapters and the configured target first.
     from scripts import stage246nh_priority as N
     N.score_direct()
+    if group()=='claiming-hurdle':
+        z=read(R/'combined-14d-selections.json');assert len(z['races'])==1
+        r=z['races'][0];assert r['race_id']=='rac_32306203566' and r['race_type']=='HURDLE_CLAIMING_SELLING' and r['source_model']=='D137_HPR_ABILITY_OR_WEIGHT'
+        assert r['research_status']=='provisional_small_sample' and r['historical_races']==15 and r['historical_roi_pct']==80.46 and r['nap_nb'] is None
+        # No original forecast has yet been published. Do not invent a baseline comparison.
+        r['comparison_baseline']=None;dump(R/'combined-14d-selections.json',z)
 def publish():
     from scripts import stage242_combined_14d as A
     z=read(R/'combined-14d-selections.json');scope=read(R/'verified-field-scope.json');fp=read(W/'card-fingerprints.json');state=read(R/'state.json')
