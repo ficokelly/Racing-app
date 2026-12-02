@@ -109,6 +109,7 @@ def main():
     known={(x['view'],x['race_id']):x for x in diagnosis['fields']}
     gap_rids={rid for x in T.read(W/'prior/hpr-review-requests.json') for d,rr,why in x.get('invalid_events',[]) for rid in ([rr] if isinstance(rr,str) else rr)}
     actions=[];excluded=set()
+    references={v:T.refmap(DB/v/'candidate-reference.csv') for v in T.VIEWS}
     maps=[(rid,'terminal',(horse,status,n,url)) for rid,horse,status,n,url in TERMINALS]+[(rid,'abandoned',(title,n,url)) for rid,title,n,url in ABANDONED]+[(rid,'tie',(groups,url)) for rid,groups,url in TIES]
     for rid,kind,proof in maps:
         if rid not in gap_rids:continue
@@ -121,7 +122,7 @@ def main():
                 race,rr=full_rows(c,rid);st=signature(rr)
                 # Refuse changed input, missing reference, differing field, or
                 # any previously resolved terminal position being overwritten.
-                ref=T.refmap(DB/view/'candidate-reference.csv').get(rid)
+                ref=references[view].get(rid)
                 if not ref or race[1]!=prior['date'] or T.venue(race[2])!=T.venue(prior['course']) or st!={k:tuple(v) for k,v in prior['outcomes'].items()}:
                     actions.append({'view':view,'race_id':rid,'status':'HELD_INPUT_DIFFERENCE'});continue
                 url=proof[-1];status='';wanted=dict(st)
@@ -149,8 +150,6 @@ def main():
                     expected={p:sorted(hs) for p,*hs in groups}
                     if observed!=expected or not T.rank_complete(st):continue
                     status='VERIFIED_DEAD_HEAT'
-                assert c.execute('pragma quick_check').fetchone()==('ok',)
-                assert not c.execute('pragma foreign_key_check').fetchone()
                 actions.append({'view':view,'race_id':rid,'status':status,'source':url,'exact_input_signature':H.digest(sorted(st.items())),'output_signature':H.digest(sorted(wanted.items()))})
                 views.append(view)
                 if view=='shared':
@@ -160,6 +159,10 @@ def main():
                         # independently verifies precisely the disputed cells.
                         rs=[{'horse':h,'position':pos,'status':ss} for h,(ss,pos) in wanted.items()]
                         reviewed.append({'date':race[1],'result':source_record(rid,url,race[1],race[2],rs)})
+    for view in T.VIEWS:
+        with sqlite3.connect(DB/view/'candidate.sqlite') as c:
+            assert c.execute('pragma quick_check').fetchone()==('ok',)
+            assert not c.execute('pragma foreign_key_check').fetchone()
     T.dump(OUT/'verified-hpr-exceptions.json',{'target':TARGET,'actions':actions,'excluded_void_or_abandoned':sorted(excluded),'prior_evidence_run':46859900303,'verified_fields':reviewed})
     # Explicit exception matching only; no blanket relaxation of historical
     # field validation. The exact race ID, reference title, full set of unknown
