@@ -474,16 +474,26 @@ def main():
     try:merged,profiles,held=ingest(intake)
     except (OSError,ValueError,KeyError,RuntimeError) as e:
         stage_errors.append({"stage":"INCREMENTAL_INTAKE","error":type(e).__name__});merged=[];profiles={};held=[{"reason":"RETRY_INTAKE_STAGE"}]
-    # HPR writes are isolated. Preserve prior ledger on operational failure;
-    # assertions and SQLite integrity failures remain hard stops.
-    backup=W/"stage248-hpr-before.sqlite"
-    if CAND.is_file():shutil.copy2(CAND,backup)
-    try:hpr=rate(active,review,profiles,ev,m)
-    except (OSError,ValueError,KeyError,RuntimeError) as e:
-        if backup.is_file():shutil.copy2(backup,CAND)
-        else:CAND.unlink(missing_ok=True)
-        stage_errors.append({"stage":"HPR","error":type(e).__name__});hpr={"status":"HPR_RETRY_REQUIRED","affected":0,"verified":0,"gaps":None}
-    backup.unlink(missing_ok=True)
+    # Strict dependency: never calculate HPR against incomplete form.
+    # Require the full declaration census, complete source audit and all
+    # elapsed race fields integrated, with no pending metadata.
+    intake_state=T.read(intake/"state.json",{})
+    form_gaps={v:sum(gap(r) for r in rr) for v,rr in review.items()}
+    unresolved_source={v:sum(bool(r.get("unresolved_identity_or_scope_rows")) for r in rows) for v,rows in monthly_after.items()}
+    day_complete=(intake_state.get("result_day")==PREV and intake_state.get("status")=="VERIFIED_DAY_INTAKE" and intake_state.get("declared",0)>0 and intake_state.get("verified",0)+len(intake_state.get("abandoned",[]))==intake_state["declared"])
+    form_complete=(not any(form_gaps.values()) and not held and day_complete and not stage_errors and monthly_status.get("status")=="ALL_RUNNERS_AUDITED" and set(monthly_after)==set(T.VIEWS) and not any(unresolved_source.values()) and all(len(rr)==len(active) for rr in review.values()))
+    if not form_complete:
+        hpr={"status":"BLOCKED_PENDING_100_PERCENT_FORM","affected":0,"verified":None,"gaps":None,"form_gaps":form_gaps,"result_fields_complete":day_complete,"integration_held":len(held),"unresolved_source_horses":unresolved_source,"changes":{}}
+        print("STAGE248_HPR_SKIPPED_FORM_GATE",json.dumps(hpr),flush=True)
+    else:
+        backup=W/"stage248-hpr-before.sqlite"
+        if CAND.is_file():shutil.copy2(CAND,backup)
+        try:hpr=rate(active,review,profiles,ev,m)
+        except (OSError,ValueError,KeyError,RuntimeError) as e:
+            if backup.is_file():shutil.copy2(backup,CAND)
+            else:CAND.unlink(missing_ok=True)
+            stage_errors.append({"stage":"HPR","error":type(e).__name__});hpr={"status":"HPR_RETRY_REQUIRED","affected":0,"verified":0,"gaps":None}
+        backup.unlink(missing_ok=True)
     views={}
     for v in T.VIEWS:
         db=DB/v/"candidate.sqlite";ref=DB/v/"candidate-reference.csv"
