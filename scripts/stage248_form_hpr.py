@@ -242,6 +242,137 @@ def transfer_verified_legacy(active,monthly):
     print("STAGE248_LEGACY_TRANSFER",json.dumps(actions),flush=True)
     return actions
 
+# Dec 3 priority: enrich the exact jumps census from the checksum-verified
+# monthly source. Keep every accepted fact, never overwrite nonblank fields.
+JUMPS_PRIORITY={"Thurles","Market Rasen","Wincanton","Leicester"}
+
+def jumps_source_fields(src,keys):
+    dates={k[0] for k in keys}
+    groups=C.defaultdict(lambda:C.defaultdict(list)); meta=C.defaultdict(list)
+    for fn,opener in T.I.source_iter(src):
+      with opener() as f:
+        rd=csv.DictReader(f); m=T.I.mapping(rd.fieldnames or [])
+        if not all(m.get(k) for k in ('race_date','race_id','course','horse','finish')):continue
+        for row in rd:
+          d=T.I.value(row,m,'race_date')[:10]
+          if d not in dates:continue
+          if (d,T.venue(T.I.value(row,m,'course')),str(T.I.value(row,m,'race_id'))) not in keys:continue
+          def v(k):return T.I.value(row,m,k) or None
+          def number(k):return T.V.num(v(k))
+          def integer(k):return int(number(k)) if number(k) is not None else None
+          raw,co,h=v('race_id'),v('course'),v('horse')
+          if not all((raw,co,h)):continue
+          rid=T.I.SOURCE+':'+d+':'+T.I.normhead(co)+':'+T.V.re.sub('[^a-zA-Z0-9_-]','',raw)[:90]
+          hid=v('horse_id'); key='id:'+hid if hid else 'name:'+T.I.normname(h)
+          pos,o=T.I.intpos(v('finish')); dist=T.I.distance_f(v('distance'),m['distance'] or '') if m.get('distance') else None
+          title=next((str(row.get(k) or '').strip() for k in rd.fieldnames if T.I.normhead(k) in ('race_name','race_title','race_description','title') and str(row.get(k) or '').strip()),None)
+          facts=[rid,d,co,v('race_type'),v('surface'),dist,v('going'),v('race_class'),T.I.SOURCE,title,raw]
+          if facts not in meta[rid]:meta[rid].append(facts)
+          run=[rid,key,hid,h,T.I.normname(h),v('country'),v('foaled'),pos,o,v('trainer'),v('jockey'),number('rating'),T.I.weight_lbs(v('weight')),T.I.odds(v('sp')),integer('draw'),integer('age'),v('sex'),v('sire'),v('dam'),number('rpr'),number('ts'),v('comment'),v('beaten')]
+          if run not in groups[rid][key]:groups[rid][key].append(run)
+    return groups,meta
+
+def jumps_monthly_merge(active,monthly,source,version):
+    assert TARGET=="2026-12-03" and version==135
+    cards={str(x["horse_id"]):x for x in active if x.get("course") in JUMPS_PRIORITY}
+    assert cards,"EMPTY_JUMPS_CENSUS"
+    wanted={v:C.defaultdict(dict) for v in T.VIEWS}
+    for v in T.VIEWS:
+        for x in monthly[v]:
+            hid=str(x["horse_id"])
+            if hid not in cards:continue
+            for kind in ("missing_starts","richer_source_fields"):
+                for r in x[kind]:
+                    key=(r["date"],T.venue(r["course"]),str(r["source_race_id"]))
+                    wanted[v][key].setdefault(hid,set()).add(kind)
+    keys=set().union(*(set(x) for x in wanted.values()))
+    groups,meta=jumps_source_fields(source,keys)
+    bykey=C.defaultdict(list)
+    for rid,rows in meta.items():
+        first=rows[0];bykey[(first[1],T.venue(first[2]),str(first[10]))].append(rid)
+    report=[]
+    for v in T.VIEWS:
+        db=DB/v/"candidate.sqlite";ref=DB/v/"candidate-reference.csv"
+        # First use the existing complete-field merge and its collision checks.
+        for key,focus in sorted(wanted[v].items()):
+            if not any("missing_starts" in kinds for kinds in focus.values()):continue
+            ids=bykey.get(key,[])
+            status="HELD_NONUNIQUE_SOURCE_RACE"
+            if len(ids)==1:
+                rid=ids[0];race,md=T.V.merge_values(meta[rid])
+                rows=[];bad=bool(md)
+                for variants in groups[rid].values():
+                    outcomes={T.V.st(x) for x in variants}
+                    if len(outcomes)!=1:bad=True;break
+                    if next(iter(outcomes))[0]=="NR":continue
+                    row,diffs=T.V.merge_values(variants)
+                    if diffs:bad=True;break
+                    rows.append(row)
+                data=(race[:9],sorted(rows,key=lambda x:x[1]),race[9],race[10])
+                missing=[hid for hid,kinds in focus.items() if "missing_starts" in kinds]
+                if bad or not T.valid_field(data) or "pointtopoint" in T.V.n(str(race[9])+" "+str(race[3])):
+                    status="HELD_INCOMPLETE_OR_CONFLICTING_KAGGLE_FIELD"
+                elif not all(sum(T.E.exact(cards[hid],T.V.aid(row)) for row in rows)==1 for hid in missing):
+                    status="HELD_SOURCE_IDENTITY"
+                else:
+                    # Provenance remains source-only: this is a private candidate,
+                    # not a new independent external confirmation or live release.
+                    status=T.merge_field(db,ref,data)
+            report.append({"view":v,"route":"PINNED_V135_COMPLETE_FIELD","date":key[0],"course":key[1],"source_race_id":key[2],"horse_ids":sorted(focus),"status":status})
+        # Populate only blank features on exactly matched existing historical runs.
+        # A complete independent field is not needed to add a missing feature to an
+        # already verified outcome. Require unique monthly source and DB match.
+        refs=T.refmap(ref)
+        with sqlite3.connect(db) as c:
+            c.execute("pragma foreign_keys=ON")
+            for key,focus in sorted(wanted[v].items()):
+                ids=bykey.get(key,[])
+                if len(ids)!=1:continue
+                rid=ids[0];race,md=T.V.merge_values(meta[rid])
+                if md or not race[9] or "pointtopoint" in T.V.n(str(race[9])+" "+str(race[3])):continue
+                source_rows=T.A.source_field(groups,rid)
+                for hid,kinds in sorted(focus.items()):
+                    if "richer_source_fields" not in kinds:continue
+                    card=cards[hid]
+                    variants=source_rows.get(T.V.n(card["horse"]),[])
+                    if not variants:continue
+                    row,diffs=T.V.merge_values(variants)
+                    if diffs or not T.E.exact(card,T.V.aid(row)) or T.V.st(row)[0] in ("UNKNOWN","NR"):continue
+                    candidates=[]
+                    for x in c.execute("select u.*,r.course from historical_runs u join historical_races r on r.id=u.race_id where r.race_date=? and u.horse_name_norm=?",(key[0],T.I.normname(card["horse"]))):
+                        old=list(x[:23])
+                        if T.venue(x[23])==key[1] and T.eligible_ref(refs.get(old[0])) and T.E.exact(card,T.V.aid(old)) and T.E.exact(T.V.aid(row),T.V.aid(old)) and T.V.st(row)==T.V.st(old):
+                            candidates.append(old)
+                    if len(candidates)!=1:
+                        report.append({"view":v,"route":"PINNED_V135_FEATURES","date":key[0],"horse_id":hid,"status":"HELD_NONUNIQUE_EXISTING_RUN"});continue
+                    old=candidates[0];changed=[]
+                    for idx,col in ((19,"rpr"),(20,"topspeed"),(21,"race_comment"),(22,"beaten")):
+                        if T.blank(old[idx]) and not T.blank(row[idx]):
+                            c.execute("update historical_runs set "+col+"=? where race_id=? and runner_key=?",(row[idx],old[0],old[1]))
+                            changed.append(col)
+                    if changed:report.append({"view":v,"route":"PINNED_V135_FEATURES","date":key[0],"horse_id":hid,"status":"ENRICHED","fields":changed})
+            assert c.execute("pragma quick_check").fetchone()==("ok",) and not c.execute("pragma foreign_key_check").fetchone()
+            c.commit()
+    T.dump(OUT/"jumps-kaggle-repairs.json",report)
+    print("STAGE248_JUMPS_KAGGLE_REPAIRS",json.dumps(dict(C.Counter(x["view"]+":"+x["status"] for x in report))),flush=True)
+    return report
+
+def jumps_report(active,review,monthly):
+    cards={str(x["horse_id"]):x for x in active if x.get("course") in JUMPS_PRIORITY}
+    result={}
+    for v in T.VIEWS:
+        byid={str(x["horse_id"]):x for x in monthly[v]}
+        result[v]=[{"meeting":cards[str(r["horse_id"])]["course"],"form":r,"kaggle":byid[str(r["horse_id"])]} for r in review[v] if str(r["horse_id"]) in cards]
+    T.dump(OUT/"jumps-form-audit.json",result)
+    summary={}
+    for v,rows in result.items():
+        summary[v]={}
+        for course in sorted(JUMPS_PRIORITY):
+            rr=[x for x in rows if x["meeting"]==course]
+            summary[v][course]={"runners":len(rr),"form_gaps":sum(gap(x["form"]) for x in rr),**Monthly.summary([x["kaggle"] for x in rr])}
+    print("STAGE248_JUMPS_AUDIT",json.dumps(summary),flush=True)
+    T.dump(OUT/"jumps-summary.json",summary)
+
 def reviewed_field_repairs(active, review):
     """Use only the exact independently reviewed fields for unresolved runners."""
     doc=T.read(DATA/("stage248-evidence-"+TARGET+".json"),{})
@@ -489,7 +620,7 @@ def main():
         print("STAGE248_MONTHLY_SOURCE_ERROR",json.dumps(monthly_status),flush=True)
         stage_errors.append({"stage":"MONTHLY_SOURCE_AUDIT","error":type(e).__name__})
     legacy_actions=[]
-    if monthly_index:
+    if monthly_index and TARGET!="2026-12-03":
         try:
             legacy_actions=transfer_verified_legacy(active,monthly_before)
             if legacy_actions:monthly_before=monthly_compare(active,monthly_index)
@@ -500,7 +631,16 @@ def main():
         # and re-evaluate existing rows under exact Rules-race exceptions.
         if TARGET=="2026-12-03":
             review=reviews(active,ov,ev);errors=[]
-            actions,requests=reviewed_field_repairs(active,monthly_tasks(review,monthly_before) if monthly_before else review)
+            actions=[];requests=[]
+            if monthly_index and version==135:
+                actions=jumps_monthly_merge(active,monthly_before,src,version)
+            else:
+                stage_errors.append({"stage":"JUMPS_MONTHLY_MERGE","error":"PINNED_V135_REQUIRED"})
+            # Full-census audit and strict HPR dependency remain unchanged.
+            jump_ids={str(r["horse_id"]) for r in active if r.get("course") in JUMPS_PRIORITY}
+            scoped={v:[r for r in rr if str(r["horse_id"]) in jump_ids] for v,rr in (monthly_tasks(review,monthly_before) if monthly_before else review).items()}
+            extra,requests=reviewed_field_repairs([r for r in active if str(r["horse_id"]) in jump_ids],scoped)
+            actions+=extra
             review=reviews(active,ov,ev)
             print("STAGE248_EXACT_RULES_SCOPE_REVIEW",sorted(RULES_RACE_IDS),flush=True)
         else:old,review,actions,errors,requests=recover(active,ov,ev,monthly_before)
@@ -511,6 +651,7 @@ def main():
         monthly_status["after"]={v:Monthly.summary(rows) for v,rows in monthly_after.items()}
         for v,rows in monthly_after.items():T.dump(OUT/(v+"-monthly-source-after.json"),rows)
         review=monthly_gate(review,monthly_after)
+        if TARGET=="2026-12-03":jumps_report(active,review,monthly_after)
         print("STAGE248_MONTHLY_SOURCE_AFTER",json.dumps(monthly_status),flush=True)
     for v,rr in review.items():T.dump(OUT/(v+"-pre-day-form-review.json"),rr)
     # First checkpoint: prior-day form only; current verified fields are then
