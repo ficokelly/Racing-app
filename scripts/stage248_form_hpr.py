@@ -782,7 +782,7 @@ def targeted_reference_repairs(plan,selected):
         day,course,rid=case["date"],case["course"],case["race_id"]
         exp={T.V.n(h):("FINISHED",p) for h,p in case["order"]}
         assert T.source_urls(case) and len(case["sources"])>=2 and len(exp)==len(case["order"]) and T.rank_complete(exp)
-        assert case["region"] in ("GB","IRELAND") and case["type"] in ("hurdle","nhflat")
+        assert case["region"] in ("GB","IRELAND") and case["type"] in ("hurdle","nhflat","chase")
         assert day<PREV
         active_focus=[(name,hid) for name,hid in case["horses"] if hid in cards]
         if not active_focus:continue
@@ -800,7 +800,7 @@ def targeted_reference_repairs(plan,selected):
                     action["status"]="HELD_FIELD_OUTCOME_CONFLICT";continue
                 if any(T.V.n(n) not in by or not T.E.exact(cards[h],T.V.aid(by[T.V.n(n)])) for n,h in active_focus):
                     action["status"]="HELD_TARGET_IDENTITY_CONFLICT";continue
-                allowed={"hurdle":{"hurdle"},"nhflat":{"nhflat","nationalhuntflat","nhf"}}[case["type"]]
+                allowed={"chase":{"chase","steeplechase"},"hurdle":{"hurdle"},"nhflat":{"nhflat","nationalhuntflat","nhf"}}[case["type"]]
                 if T.V.n(race[3]).lower() not in allowed:
                     action["status"]="HELD_RACE_TYPE_CONFLICT";continue
                 matches=[]
