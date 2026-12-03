@@ -78,34 +78,46 @@ def sweep(m,ev,active,ov):
     T.dump(OUT/"exact-gap-worklist-before.json",entries)
     base_summary=summary(before,month_before,entries)
     print("STAGE248_DEC4_SWEEP_BEFORE",json.dumps(base_summary),flush=True)
-    actions=[];requests=[];errors=[];batches=[];attempted=set()
+    # Each invocation handles one bounded batch; the normal workflow uploads
+    # a verified encrypted checkpoint and report before dispatching its successor.
+    progress_path=DB/"stage248-dec4-sweep-progress.json"
+    progress=T.read(progress_path,{})
+    if progress.get("target")!=TARGET or progress.get("index_key")!=index["key"]:
+        progress={"target":TARGET,"index_key":index["key"],"batches":[],"processed":[],"attempted":[],"actions":[],"requests":[],"errors":[],"baseline":base_summary}
+    actions=list(progress["actions"]);requests=list(progress["requests"]);errors=list(progress["errors"])
+    batches=list(progress["batches"]);attempted={tuple(x) for x in progress["attempted"]}
+    processed={tuple(x) for x in progress["processed"]}
     target_ids={str(r["horse_id"]) for rows in tasks.values() for r in rows}
-    # Include no-date cases for exact identity/scope evidence, without assuming
-    # a debut or excluding a start merely because history is missing.
-    evidence_ids={str(r["horse_id"]) for r in entries if r["action"]!="PENDING_RESULT"}
-    selected=[h for h in active if str(h["horse_id"]) in evidence_ids]
-    for v in T.VIEWS:
-        actions.append({"view":v,"route":"IDENTITY","repaired":T.enrich_identity(DB/v/"candidate.sqlite",selected,ev)})
-    try:actions+=R.recent_archive_recovery(selected,tasks)
-    except (OSError,ValueError,KeyError,RuntimeError) as e:errors.append({"stage":"LOCAL_ARCHIVE","error":type(e).__name__,"detail":str(e)[:150]})
-    # One scan per source DB; retain every exact horse/date pair (the ordinary
-    # mirror helper retains only one expected date per horse).
-    for v,o in ((T.VIEWS[0],T.VIEWS[1]),(T.VIEWS[1],T.VIEWS[0])):
-        wanted={(str(r["horse_id"]),r["expected"]) for r in tasks[v]}
-        cards=[h for h in selected if str(h["horse_id"]) in {a for a,d in wanted}]
-        if not cards:continue
-        hits,_=T.E.scan(DB/o/"candidate.sqlite",cards,PREV)
-        refs=T.refmap(DB/o/"candidate-reference.csv")
-        with sqlite3.connect(DB/o/"candidate.sqlite") as c:
-            rids={x["race_id"] for hid,rows in hits.items() for x in rows if (str(hid),x["date"]) in wanted}
-            for rid in sorted(rids):
-                ref=refs.get(rid);f=T.get_full(c,rid)
-                if not T.eligible_ref(ref) or not f:continue
-                race,runs=f;data=(race,[x for x in runs if T.V.st(x)[0]!="NR"],ref.get("race_name"),ref.get("source_race_id"))
-                actions.append({"view":v,"route":"EXACT_EXISTING_DATABASE_TRANSFER","race_id":rid,"status":T.merge_field(DB/v/"candidate.sqlite",DB/v/"candidate-reference.csv",data)})
-    after1,month1=snapshot();remaining,entries1=worklist(after1,month1)
-    T.dump(OUT/"exact-gap-worklist-after-tier1.json",entries1)
-    print("STAGE248_DEC4_SWEEP_TIER1",json.dumps(summary(after1,month1,entries1)),flush=True)
+    if not progress["batches"]:
+        # Include no-date cases for exact identity/scope evidence, without assuming
+        # a debut or excluding a start merely because history is missing.
+        evidence_ids={str(r["horse_id"]) for r in entries if r["action"]!="PENDING_RESULT"}
+        selected=[h for h in active if str(h["horse_id"]) in evidence_ids]
+        for v in T.VIEWS:
+            actions.append({"view":v,"route":"IDENTITY","repaired":T.enrich_identity(DB/v/"candidate.sqlite",selected,ev)})
+        try:actions+=R.recent_archive_recovery(selected,tasks)
+        except (OSError,ValueError,KeyError,RuntimeError) as e:errors.append({"stage":"LOCAL_ARCHIVE","error":type(e).__name__,"detail":str(e)[:150]})
+        # One scan per source DB; retain every exact horse/date pair (the ordinary
+        # mirror helper retains only one expected date per horse).
+        for v,o in ((T.VIEWS[0],T.VIEWS[1]),(T.VIEWS[1],T.VIEWS[0])):
+            wanted={(str(r["horse_id"]),r["expected"]) for r in tasks[v]}
+            cards=[h for h in selected if str(h["horse_id"]) in {a for a,d in wanted}]
+            if not cards:continue
+            hits,_=T.E.scan(DB/o/"candidate.sqlite",cards,PREV)
+            refs=T.refmap(DB/o/"candidate-reference.csv")
+            with sqlite3.connect(DB/o/"candidate.sqlite") as c:
+                rids={x["race_id"] for hid,rows in hits.items() for x in rows if (str(hid),x["date"]) in wanted}
+                for rid in sorted(rids):
+                    ref=refs.get(rid);f=T.get_full(c,rid)
+                    if not T.eligible_ref(ref) or not f:continue
+                    race,runs=f;data=(race,[x for x in runs if T.V.st(x)[0]!="NR"],ref.get("race_name"),ref.get("source_race_id"))
+                    actions.append({"view":v,"route":"EXACT_EXISTING_DATABASE_TRANSFER","race_id":rid,"status":T.merge_field(DB/v/"candidate.sqlite",DB/v/"candidate-reference.csv",data)})
+        after1,month1=snapshot();remaining,entries1=worklist(after1,month1)
+        T.dump(OUT/"exact-gap-worklist-after-tier1.json",entries1)
+        print("STAGE248_DEC4_SWEEP_TIER1",json.dumps(summary(after1,month1,entries1)),flush=True)
+    else:
+        after1,month1,remaining,entries1=before,month_before,tasks,entries
+    remaining={v:[r for r in rows if (str(r["horse_id"]),r["expected"]) not in processed] for v,rows in remaining.items()}
     dates=sorted({r["expected"] for rows in remaining.values() for r in rows},reverse=True)
     # Cache the complete candidate fields once, then scope every batch to its
     # exact runner/date pairs and exact source race IDs when available.
@@ -121,7 +133,7 @@ def sweep(m,ev,active,ov):
     q.setdefault("attempts",{})
     import kagglehub
     orig_load=T.V.load_source;orig_archives=T.V.archives;orig_download=kagglehub.dataset_download
-    for start in range(0,len(dates),4):
+    for start in range(0,min(len(dates),4),4):
         # Keep a generous reserve to reconcile and seal completed work. Any
         # remaining pairs are explicitly reported rather than silently skipped.
         if time.monotonic()-started>75*60:break
@@ -163,18 +175,25 @@ def sweep(m,ev,active,ov):
         finally:
             kagglehub.dataset_download=orig_download;T.V.load_source=orig_load;T.V.archives=orig_archives
         for d in batch:q["attempts"][d]=q["attempts"].get(d,0)+1
-        T.dump(qfile,q);batches.append(info)
+        T.dump(qfile,q);batches.append(info);processed|=pairs
         T.dump(OUT/"sweep-batches.json",batches)
         print("STAGE248_DEC4_SWEEP_BATCH_DONE",json.dumps(info),flush=True)
     final,monthly_final=snapshot();final_tasks,final_entries=worklist(final,monthly_final)
     for x in final_entries:
         pair=(x["horse_id"],x["missing_date"])
-        x["attempt_status"]="ATTEMPTED_STILL_HELD" if pair in attempted else "NOT_ATTEMPTED" if x["action"]=="REPAIR" else "REQUIRES_SEPARATE_VALIDATION"
+        x["attempt_status"]="ATTEMPTED_STILL_HELD" if pair in attempted else "FAILED_ATTEMPT" if pair in processed else "NOT_ATTEMPTED" if x["action"]=="REPAIR" else "REQUIRES_SEPARATE_VALIDATION"
     T.dump(OUT/"exact-gap-worklist-after.json",final_entries)
     end_summary=summary(final,monthly_final,final_entries)
-    pending_pairs=sorted({(str(x["horse_id"]),x["expected"]) for rows in final_tasks.values() for x in rows}-attempted)
+    pending_pairs=sorted({(str(x["horse_id"]),x["expected"]) for rows in final_tasks.values() for x in rows}-processed)
+    failed_pairs=sorted({(str(x["horse_id"]),x["expected"]) for rows in final_tasks.values() for x in rows}&(processed-attempted))
+    # Preserve the exact progress ledger in the encrypted checkpoint. The
+    # controller stops after all eligible pairs have been attempted once.
+    max_batches=32
+    chain_next=bool(pending_pairs and len(batches)<max_batches and len(batches)>len(progress["batches"]))
+    progress.update(batches=batches,processed=sorted(processed),attempted=sorted(attempted),actions=actions,requests=requests,errors=errors)
+    T.dump(progress_path,progress)
     state={"target":TARGET,"result_day":PREV,"status":"EXACT_TARGETED_SWEEP_COMPLETE" if not pending_pairs else "EXACT_TARGETED_SWEEP_PARTIAL","scope":"EXACT_HORSE_DATE_WORKLIST","source_audit_run":int(run),
-        "before":base_summary,"after":end_summary,"batch_count":len(batches),"attempted_horse_dates":len(attempted),"unattempted_horse_dates":[{"horse_id":hid,"horse":byid[hid]["horse"],"date":d} for hid,d in pending_pairs],
+        "before":progress["baseline"],"after":end_summary,"sweep_chain":True,"chain_next":chain_next,"chain_batch_limit":max_batches,"processed_horse_dates":len(processed),"failed_horse_dates":[{"horse_id":hid,"horse":byid[hid]["horse"],"date":d} for hid,d in failed_pairs],"batch_count":len(batches),"attempted_horse_dates":len(attempted),"unattempted_horse_dates":[{"horse_id":hid,"horse":byid[hid]["horse"],"date":d} for hid,d in pending_pairs],
         "active_runners":len(active),"races":end_summary["races"],"form_gaps":end_summary["form_gaps"],"last_full_form_gaps":end_summary["form_gaps"],"form_gaps_current":True,
         "form_actions":actions,"external_requests":requests,"external_errors":errors,"stage_errors":[],"monthly_source_audit":{"status":"REUSED_V135_INDEX_RECONCILED","version":135,"after":end_summary["monthly"]},
         "hpr":{"status":"BLOCKED_PENDING_FULL_FORM_AND_INTAKE_AUDIT"},"checkpoint_status":"VERIFIED_PARTIAL","score_ready":False,"production_changed":False}
