@@ -360,6 +360,52 @@ def jumps_archive_exact(rid,groups,meta,archives):
     if len(unique)>1:reasons.append("AMBIGUOUS_ARCHIVED_FIELD")
     return None,reasons
 
+# Public field order corroborated by Sporting Life plus Racing Post (Fairyhouse)
+# and Racing Bot (Clonmel). Preserve existing facts, and allow only equivalent
+# representations of these exact two independently reviewed race metadata rows.
+JUMPS_METADATA_REVIEW={
+    "946918":("2026-11-03","fairyhouse",["Ceroc","Urbs Intacta Manet","Mistyburn","Ad Caelum","Hit The Frame","Schiehallion","Andyourbirdcansing"],"Chase",24+90/220,
+        ["https://www.sportinglife.com/racing/results/2026-11-03/fairyhouse/946918/adare-manor-opportunity-handicap-chase","https://www.racingpost.com/results/182/fairyhouse/2026-11-03/932383/"]),
+    "946905":("2026-11-05","clonmel",["Rokanako","Le Vent D'ex","S T Hamo","Kinbara Fiftyfifty","Don't Hold Back","Our Sonny","Pros And Cons","Dunville Destiny","Highland Call","Carleys Lilly","N Kelleher"],"Hurdle",16+157/220,
+        ["https://www.sportinglife.com/racing/results/2026-11-05/clonmel/946905/connolly-s-red-mills-irish-ebf-auction-median-maiden-hurdle","https://theracingbot.com/results/2026-11-05/race-clonmel-125"])
+}
+
+def jumps_reconcile_metadata(db,ref,data,key):
+    verified=JUMPS_METADATA_REVIEW.get(str(key[2]))
+    if not verified:return "HELD_RACE_METADATA_CONFLICT",{}
+    day,course,names,kind,distance,sources=verified
+    race,runs,title,raw=data
+    public={T.V.n(h):("FINISHED",i) for i,h in enumerate(names,1)}
+    if (day,course)!=key[:2] or {T.V.n(x[3]):T.V.st(x) for x in runs}!=public:return "HELD_PUBLIC_FIELD_MISMATCH",{}
+    refs=T.refmap(ref);matches=[]
+    with sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True) as c:
+        for rid,cname in c.execute("select id,course from historical_races where race_date=?",(day,)):
+            if T.venue(cname)!=course or not T.eligible_ref(refs.get(rid)):continue
+            full=T.get_full(c,rid)
+            if not full:continue
+            oldrace,oldruns=full
+            old=[x for x in oldruns if T.V.st(x)[0]!="NR"]
+            by={T.V.n(x[3]):x for x in runs}
+            if not old or len(old)!=len({T.V.n(x[3]) for x in old}):continue
+            if all(T.V.n(x[3]) in by and T.E.exact(T.V.aid(x),T.V.aid(by[T.V.n(x[3])])) and T.V.st(x)==public[T.V.n(x[3])] for x in old):
+                matches.append(oldrace)
+    if len(matches)!=1:return "HELD_NONUNIQUE_REVIEWED_FIELD",{"matches":len(matches)}
+    old=matches[0];adjusted=list(race);conflicts=[]
+    for i,name in ((3,"race_type"),(4,"surface"),(5,"distance"),(6,"going"),(7,"race_class")):
+        a,b=old[i],race[i]
+        if T.blank(a) or T.blank(b) or str(a)==str(b):continue
+        equivalent=T.V.n(str(a))==T.V.n(str(b))
+        if i==3:equivalent=equivalent and T.V.n(a)==T.V.n(kind)
+        if i==4:equivalent=equivalent and T.V.n(a)=="turf"
+        if i==5:
+            try:equivalent=abs(float(a)-float(b))<0.000001 or (abs(float(a)-distance)<=0.005 and abs(float(b)-distance)<=0.005)
+            except (TypeError,ValueError):equivalent=False
+        if equivalent:adjusted[i]=a
+        else:conflicts.append(name)
+    if conflicts:return "HELD_SUBSTANTIVE_METADATA_CONFLICT",{"columns":conflicts,"sources":sources}
+    status=T.merge_field(db,ref,(adjusted,runs,title,raw))
+    return status,{"sources":sources,"preserved_existing_metadata":True}
+
 def jumps_monthly_merge(active,monthly,source,version):
     assert TARGET=="2026-12-03" and version==135
     cards={str(x["horse_id"]):x for x in active if x.get("course") in JUMPS_PRIORITY}
@@ -447,6 +493,9 @@ def jumps_monthly_merge(active,monthly,source,version):
                     status="HELD_SOURCE_IDENTITY"
                 else:
                     status=T.merge_field(db,ref,data)
+                    if status=="HELD_RACE_METADATA_CONFLICT" and str(key[2]) in JUMPS_METADATA_REVIEW:
+                        status,detail=jumps_reconcile_metadata(db,ref,data,key)
+                        diagnostics["reviewed_metadata"]=detail
             report.append({"view":v,"route":route,"date":key[0],"course":key[1],"source_race_id":key[2],"horse_ids":sorted(focus),"status":status,"diagnostics":diagnostics})
         # Populate only blank features on exactly matched existing historical runs.
         # A complete independent field is not needed to add a missing feature to an
@@ -762,8 +811,14 @@ def main():
         if TARGET=="2026-12-03":
             review=reviews(active,ov,ev);errors=[]
             actions=[];requests=[]
+            # Reuse Shared's verified November 1 race field for Cerulean Summer.
+            # The existing mirror requires exact identity and a complete field.
+            wanted=[r for r in review["g5-stage167"] if r["horse_id"]=="hrs_37407944" and r.get("expected")=="2026-11-01" and gap(r)]
+            cards=[r for r in active if r["horse_id"]=="hrs_37407944"]
+            if wanted and cards:
+                actions.extend({"route":"EXACT_SHARED_TO_G5_CERULEAN_SUMMER",**x} for x in T.mirror(DB/"shared"/"candidate.sqlite",DB/"shared"/"candidate-reference.csv",DB/"g5-stage167"/"candidate.sqlite",DB/"g5-stage167"/"candidate-reference.csv",wanted,cards))
             if monthly_index and version==135:
-                actions=jumps_monthly_merge(active,monthly_before,src,version)
+                actions+=jumps_monthly_merge(active,monthly_before,src,version)
             else:
                 stage_errors.append({"stage":"JUMPS_MONTHLY_MERGE","error":"PINNED_V135_REQUIRED"})
             # Full-census audit and strict HPR dependency remain unchanged.
