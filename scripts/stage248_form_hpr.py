@@ -774,6 +774,48 @@ def rate(active,reviews,profiles,ev,prior):
     T.dump(OUT/"hpr-review.json",detail)
     return {"affected":len(affected),"verified":sum(r["status"]=="VERIFIED" for r in detail),"gaps":sum(r["status"]=="HPR_GAP" for r in detail),"form_blocked":len(badids),"changes":changes,"replay":why,"scan":scan,"status":"HPR_PARTIAL" if any(r["status"]=="HPR_GAP" for r in detail) or badids else "HPR_VERIFIED_SCOPE"}
 
+def targeted_repair(m,ev,active,ov):
+    # This path deliberately does NOT certify whole-card form or HPR. The
+    # rolling workflow must subsequently run the full census/intake gate.
+    plan=T.read(DATA/"stage248-targeted-plan-2026-12-03.json")
+    assert TARGET==plan["target"]=="2026-12-03" and plan["schema"]=="stage248-targeted-v1"
+    ids={str(x["horse_id"]):x["expected"] for x in plan["horses"]}
+    assert ids and len(ids)<=12 and all(D.date.fromisoformat(d)<D.date.fromisoformat(PREV) for d in ids.values())
+    selected=[r for r in active if str(r["horse_id"]) in ids]
+    scoped_overlap=[x for x in ov if str(x["horse_id"]) in ids]
+    before=reviews(selected,scoped_overlap,ev) if selected else {v:[] for v in T.VIEWS}
+    # Scope the existing verified-field repair to explicit horse/date pairs.
+    # Do not silently process older unrelated evidence or retry all jumps.
+    tasks={v:[r for r in rr if r.get("expected")==ids[str(r["horse_id"])] and gap(r)] for v,rr in before.items()}
+    actions,requests=reviewed_field_repairs(selected,tasks) if selected else ([],[])
+    after=reviews(selected,scoped_overlap,ev) if selected else {v:[] for v in T.VIEWS}
+    readback={v:[{"horse":r["horse"],"horse_id":r["horse_id"],"expected":r.get("expected"),"status":r["status"],"eligible_latest":r.get("eligible_latest"),"eligible_starts":r.get("eligible_starts")} for r in rr] for v,rr in after.items()}
+    target_gaps={v:sum(gap(r) for r in rr) for v,rr in after.items()}
+    prior=T.read(W/"prior/state.json",{})
+    last_full=prior.get("last_full_form_gaps",prior.get("form_gaps"))
+    state={"target":TARGET,"result_day":PREV,"status":"TARGETED_FORM_REPAIR_ONLY","scope":"EXPLICIT_HORSES_AND_DATES",
+        "targeted_before":{v:sum(gap(r) for r in rr) for v,rr in before.items()},"targeted_after":target_gaps,
+        "targeted_readback":readback,"targeted_horses_not_active":sorted(set(ids)-{str(r["horse_id"]) for r in selected}),
+        "last_full_form_gaps":last_full,"form_gaps":last_full,"form_gaps_current":False,
+        "active_runners":len(active),"races":len({r["race_id"] for r in active}),
+        "form_actions":actions,"external_requests":requests,"stage_errors":[],
+        "monthly_source_audit":{"status":"FULL_CENSUS_REAUDIT_REQUIRED"},"hpr":{"status":"BLOCKED_PENDING_FULL_FORM_AND_INTAKE_AUDIT"},
+        "checkpoint_status":"VERIFIED_PARTIAL","score_ready":False,"production_changed":False}
+    views={}
+    for v in T.VIEWS:
+        db=DB/v/"candidate.sqlite";ref=DB/v/"candidate-reference.csv"
+        with sqlite3.connect(db) as c:
+            assert c.execute("pragma quick_check").fetchone()==("ok",) and not c.execute("pragma foreign_key_check").fetchone()
+            d,n=c.execute("select max(race_date),count(*) from historical_races").fetchone()
+            nr=c.execute("select count(*) from historical_runs").fetchone()[0]
+            assert d<TARGET
+        views[v]={"through":d,"races":n,"runners":nr,"database_sha256":T.sha(db),"reference_sha256":T.sha(ref)}
+    new={**m,"target_exclusive":TARGET,"views":views,"candidate_hpr_sha256":T.sha(CAND) if CAND.is_file() else None,"monday_census_sha256":None,"monday_final_sha256":None,"production_changed":False}
+    T.dump(DB/"manifest.json",new);T.dump(OUT/"checkpoint-manifest.json",new)
+    T.dump(OUT/"state.json",state);T.dump(DB/"stage248-state.json",state)
+    T.dump(OUT/"targeted-form-repair.json",{"plan":plan,"before":before,"after":after,"actions":actions,"requests":requests,"full_audit_required":True})
+    print("STAGE248_TARGETED_READBACK",json.dumps(state,default=str),flush=True)
+
 def main():
     if TARGET=="2026-12-03":jumps_source_self_test()
     m=restore();ev=evidence()
@@ -791,6 +833,9 @@ def main():
         earlier={T.E.expected(p,PREV) for p in options if T.E.expected(p,PREV)}
         if len(earlier)==1:
             d=next(iter(earlier));r["last_run"]=(D.date.fromisoformat(TARGET)-D.date.fromisoformat(d)).days
+    if os.environ.get("STAGE248_TARGETED")=="true":
+        targeted_repair(m,ev,active,ov)
+        return
     old=reviews(active,ov,ev);stage_errors=[]
     monthly_index=None;monthly_before={};monthly_after={};monthly_status={"status":"AWAITING_MONTHLY_SOURCE_AUDIT"}
     try:
