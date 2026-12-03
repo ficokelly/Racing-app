@@ -313,35 +313,61 @@ def jumps_monthly_merge(active,monthly,source,version):
     bykey=C.defaultdict(list)
     for rid,rows in meta.items():
         first=rows[0];bykey[(first[1],T.venue(first[2]),str(first[10]))].append(rid)
-    report=[]
+    report=[];archive_cache={}
     for v in T.VIEWS:
         db=DB/v/"candidate.sqlite";ref=DB/v/"candidate-reference.csv"
         # First use the existing complete-field merge and its collision checks.
         for key,focus in sorted(wanted[v].items()):
             if not any("missing_starts" in kinds for kinds in focus.values()):continue
             ids=bykey.get(key,[])
-            status="HELD_NONUNIQUE_SOURCE_RACE"
+            status="HELD_NONUNIQUE_SOURCE_RACE";diagnostics={"source_race_matches":len(ids)}
+            route="PINNED_V135_COMPLETE_FIELD"
             if len(ids)==1:
                 rid=ids[0];race,md=T.V.merge_values(meta[rid])
-                rows=[];bad=bool(md)
+                rows=[];conflicts=C.Counter()
                 for variants in groups[rid].values():
                     outcomes={T.V.st(x) for x in variants}
-                    if len(outcomes)!=1:bad=True;break
+                    if len(outcomes)!=1:
+                        conflicts["OUTCOME_VARIANTS"]+=1;continue
                     if next(iter(outcomes))[0]=="NR":continue
                     row,diffs=T.V.merge_values(variants)
-                    if diffs:bad=True;break
+                    if diffs:
+                        for idx in diffs:conflicts["RUNNER_COLUMN_"+str(idx)]+=1
+                        continue
                     rows.append(row)
                 data=(race[:9],sorted(rows,key=lambda x:x[1]),race[9],race[10])
                 missing=[hid for hid,kinds in focus.items() if "missing_starts" in kinds]
-                if bad or not T.valid_field(data) or "pointtopoint" in T.V.n(str(race[9])+" "+str(race[3])):
+                diagnostics.update({"race_metadata_conflict_columns":md,
+                    "missing_race_metadata":[name for idx,name in ((3,"race_type"),(4,"surface"),(5,"distance"),(6,"going"),(9,"title")) if T.blank(race[idx])],
+                    "runner_variant_conflicts":dict(conflicts),
+                    "missing_runner_metadata":{name:sum(T.blank(row[idx]) for row in rows) for idx,name in ((2,"horse_id"),(9,"trainer"),(10,"jockey"),(17,"sire"),(18,"dam"))},
+                    "source_runners":len(groups[rid]),"assembled_runners":len(rows),
+                    "complete_positions":T.rank_complete({T.V.n(row[3]):T.V.st(row) for row in rows}),
+                    "region_eligible":T.R.region(race[2]) in ("GB","IRELAND")})
+                valid=not md and not conflicts and T.valid_field(data) and "pointtopoint" not in T.V.n(str(race[9])+" "+str(race[3]))
+                if not valid:
+                    # Reuse the established exact full-field archive corroboration
+                    # route, not guesses or a relaxed complete-field validator.
+                    if rid not in archive_cache:
+                        try:
+                            option,reasons=T.A.options(rid,groups,meta,DATA)
+                            archive_cache[rid]=(option,reasons)
+                        except (OSError,ValueError,KeyError,RuntimeError,TypeError) as e:
+                            archive_cache[rid]=(None,["ARCHIVE_CHECK_"+type(e).__name__])
+                    option,reasons=archive_cache[rid]
+                    # Reports record reason categories, not raw source commentary.
+                    diagnostics["archive_reasons"]=[str(x).split(":")[0] for x in reasons]
+                    if option:
+                        candidate=option[1]
+                        if T.valid_field(candidate) and "pointtopoint" not in T.V.n(str(candidate[2])+" "+str(candidate[0][3])):
+                            data=candidate;rows=data[1];valid=True;route="V135_ARCHIVE_CORROBORATED_FIELD"
+                if not valid:
                     status="HELD_INCOMPLETE_OR_CONFLICTING_KAGGLE_FIELD"
                 elif not all(sum(T.E.exact(cards[hid],T.V.aid(row)) for row in rows)==1 for hid in missing):
                     status="HELD_SOURCE_IDENTITY"
                 else:
-                    # Provenance remains source-only: this is a private candidate,
-                    # not a new independent external confirmation or live release.
                     status=T.merge_field(db,ref,data)
-            report.append({"view":v,"route":"PINNED_V135_COMPLETE_FIELD","date":key[0],"course":key[1],"source_race_id":key[2],"horse_ids":sorted(focus),"status":status})
+            report.append({"view":v,"route":route,"date":key[0],"course":key[1],"source_race_id":key[2],"horse_ids":sorted(focus),"status":status,"diagnostics":diagnostics})
         # Populate only blank features on exactly matched existing historical runs.
         # A complete independent field is not needed to add a missing feature to an
         # already verified outcome. Require unique monthly source and DB match.
