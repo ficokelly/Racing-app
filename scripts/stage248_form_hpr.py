@@ -2,7 +2,7 @@
 """Stage248 private rolling form/HPR recovery. Never publishes selections or live HPR."""
 import collections as C
 import datetime as D
-import hashlib, json, os, shutil, sqlite3, subprocess
+import csv, hashlib, json, os, re, shutil, sqlite3, subprocess, tempfile
 from pathlib import Path
 from zoneinfo import ZoneInfo
 from scripts import stage239_trial_recovery as T
@@ -262,7 +262,7 @@ def jumps_source_fields(src,keys):
           def integer(k):return int(number(k)) if number(k) is not None else None
           raw,co,h=v('race_id'),v('course'),v('horse')
           if not all((raw,co,h)):continue
-          rid=T.I.SOURCE+':'+d+':'+T.I.normhead(co)+':'+T.V.re.sub('[^a-zA-Z0-9_-]','',raw)[:90]
+          rid=T.I.SOURCE+':'+d+':'+T.I.normhead(co)+':'+re.sub('[^a-zA-Z0-9_-]','',raw)[:90]
           hid=v('horse_id'); key='id:'+hid if hid else 'name:'+T.I.normname(h)
           pos,o=T.I.intpos(v('finish')); dist=T.I.distance_f(v('distance'),m['distance'] or '') if m.get('distance') else None
           title=next((str(row.get(k) or '').strip() for k in rd.fieldnames if T.I.normhead(k) in ('race_name','race_title','race_description','title') and str(row.get(k) or '').strip()),None)
@@ -271,6 +271,29 @@ def jumps_source_fields(src,keys):
           run=[rid,key,hid,h,T.I.normname(h),v('country'),v('foaled'),pos,o,v('trainer'),v('jockey'),number('rating'),T.I.weight_lbs(v('weight')),T.I.odds(v('sp')),integer('draw'),integer('age'),v('sex'),v('sire'),v('dam'),number('rpr'),number('ts'),v('comment'),v('beaten')]
           if run not in groups[rid][key]:groups[rid][key].append(run)
     return groups,meta
+
+def jumps_source_self_test():
+    # Exercise the actual CSV path, schema mapping, field assembly and
+    # historical identity checks before processing millions of source rows.
+    with tempfile.TemporaryDirectory() as tmp:
+        p=Path(tmp)/"fixture.csv"
+        header=["race_date","race_id","course","horse","horse_id","finish","race_name","race_type","surface","distance_f","going","trainer","jockey","sire","dam","rpr","ts","comment","beaten"]
+        rows=[
+            ["2026-10-08","test-1","Thurles","Fixture One","id1","1","Fixture Hurdle","Hurdle","Turf","16","Good","Trainer A","Jockey A","Sire A","Dam A","120","100","Led late","0"],
+            ["2026-10-08","test-1","Thurles","Fixture Two","id2","2","Fixture Hurdle","Hurdle","Turf","16","Good","Trainer B","Jockey B","Sire B","Dam B","118","98","Stayed on","2"],
+            ["2026-10-08","test-other","Thurles","Unrelated","id3","1","Unrelated Hurdle","Hurdle","Turf","16","Good","Trainer C","Jockey C","Sire C","Dam C","110","90","Led","0"]
+        ]
+        with p.open("w",newline="",encoding="utf-8") as fh:
+            w=csv.writer(fh);w.writerow(header);w.writerows(rows)
+        groups,meta=jumps_source_fields(p,{("2026-10-08",T.venue("Thurles"),"test-1")})
+        assert len(groups)==len(meta)==1,"JUMPS_CSV_SCOPE_TEST"
+        rid=next(iter(groups));race,md=T.V.merge_values(meta[rid])
+        runs=[T.V.merge_values(x)[0] for x in groups[rid].values()]
+        assert not md and len(runs)==2 and T.valid_field((race[:9],runs,race[9],race[10])),"JUMPS_COMPLETE_FIELD_TEST"
+        row=next(x for x in runs if x[2]=="id1")
+        assert T.E.exact({"horse":"Fixture One","horse_id":"id1","sire":"Sire A","dam":"Dam A"},T.V.aid(row)),"JUMPS_IDENTITY_TEST"
+        assert row[19:23]==[120.0,100.0,"Led late","0"],"JUMPS_FEATURE_TEST"
+    print("STAGE248_JUMPS_CSV_SELF_TEST_PASS",flush=True)
 
 def jumps_monthly_merge(active,monthly,source,version):
     assert TARGET=="2026-12-03" and version==135
@@ -589,6 +612,7 @@ def rate(active,reviews,profiles,ev,prior):
     return {"affected":len(affected),"verified":sum(r["status"]=="VERIFIED" for r in detail),"gaps":sum(r["status"]=="HPR_GAP" for r in detail),"form_blocked":len(badids),"changes":changes,"replay":why,"scan":scan,"status":"HPR_PARTIAL" if any(r["status"]=="HPR_GAP" for r in detail) or badids else "HPR_VERIFIED_SCOPE"}
 
 def main():
+    if TARGET=="2026-12-03":jumps_source_self_test()
     m=restore();ev=evidence()
     z=T.read(DATA/"racecards.json");stamp=D.datetime.fromisoformat(z["collected_at"].replace("Z","+00:00"))
     assert 0<=(T.now()-stamp).total_seconds()<3600,"STALE_CARD"
