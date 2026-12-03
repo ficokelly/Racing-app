@@ -1074,6 +1074,99 @@ def targeted_repair(m,ev,active,ov):
     print("STAGE248_TARGETED_READBACK",json.dumps(state,default=str),flush=True)
 
 
+
+def dec4_source_field_cache(impact,byid,index):
+    # Candidate rows only; all normal exact-field/outcome/identity gates still
+    # run before insertion. Store only in the encrypted restored checkpoint.
+    assert index.get("version")==135 and index.get("cutoff")==PREV
+    key=T.digest({"target":TARGET,"index_key":index["key"],
+        "pairs":sorted((d,hid,str(byid[hid].get("horse")),str(byid[hid].get("sire")),str(byid[hid].get("dam"))) for d,ids in impact.items() for hid in ids if hid in byid)})
+    path=DB/"stage248-dec4-candidate-fields.json"
+    cached=T.read(path,{})
+    if cached.get("key")==key and cached.get("version")==135:
+        assert cached["digest"]==T.digest({"groups":cached["groups"],"meta":cached["meta"]})
+        print("STAGE248_DEC4_FIELD_CACHE_REUSED",len(cached["groups"]),flush=True)
+        return cached["groups"],cached["meta"]
+    src=retained_kaggle_source()
+    assert (W/"retained-kaggle"/"verified").read_text().endswith("/135")
+    original_groups,original_meta=T.V.load_source(src,set(impact))
+    groups={};meta={}
+    for rid,rows in original_groups.items():
+        d=original_meta[rid][0][1]
+        targets=[byid[hid] for hid in impact.get(d,set()) if hid in byid]
+        if not targets:continue
+        field=T.A.source_field(original_groups,rid)
+        if any(T.E.exact(h,T.V.aid(x)) for h in targets for x in field.get(T.V.n(h["horse"]),[])):
+            groups[rid]=dict(rows);meta[rid]=original_meta[rid]
+    payload={"groups":groups,"meta":meta}
+    T.dump(path,{"key":key,"version":135,"digest":T.digest(payload),**payload})
+    print("STAGE248_DEC4_FIELD_CACHE_BUILT",json.dumps({"source_dates":len(impact),"candidate_fields":len(groups),"unfiltered_fields":len(original_groups)}),flush=True)
+    return groups,meta
+
+def dec4_fast_repair(selected,overlaps,ev,scoped,dates,impact,byid,before):
+    actions=[];errors=[];requests=[]
+    if not selected:return actions,errors,requests
+    qfile=DB/"stage248-provider-queue.json";q=T.read(qfile,{})
+    if q.get("target")!=TARGET:q={"target":TARGET,"attempts":{}}
+    q.setdefault("attempts",{})
+    for d in dates:q["attempts"][d]=q["attempts"].get(d,0)+1
+    T.dump(qfile,q)
+    tasks=monthly_tasks(before,scoped)
+    limited={v:[x for x in rr if gap(x) and x.get("expected") in dates] for v,rr in tasks.items()}
+    for v in T.VIEWS:actions.append({"view":v,"identity_repairs":T.enrich_identity(DB/v/"candidate.sqlite",selected,ev)})
+    try:actions+=recent_archive_recovery(selected,limited)
+    except (OSError,ValueError,KeyError) as e:errors.append({"stage":"LOCAL_ARCHIVE","error":type(e).__name__})
+    for v,o in ((T.VIEWS[0],T.VIEWS[1]),(T.VIEWS[1],T.VIEWS[0])):
+        actions.extend({"view":v,"route":"EXACT_EXISTING_DATABASE_TRANSFER",**a} for a in T.mirror(DB/o/"candidate.sqlite",DB/o/"candidate-reference.csv",DB/v/"candidate.sqlite",DB/v/"candidate-reference.csv",limited[v],selected))
+    print("STAGE248_DEC4_TIER1_DONE",flush=True)
+    index=T.read(DB/"stage248-monthly-source-index.json",{})
+    current=reviews(selected,overlaps,ev)
+    if index.get("version")==135 and index.get("cutoff")==PREV:
+        current_monthly={v:Monthly.compare(T,index,selected,DB/v/"candidate.sqlite",DB/v/"candidate-reference.csv",PREV) for v in T.VIEWS}
+        scoped={v:[{**r,"missing_starts":[x for x in r["missing_starts"] if x["date"] in dates],"richer_source_fields":[]} for r in rr] for v,rr in current_monthly.items()}
+    current=monthly_tasks(current,scoped)
+    limited={v:[x for x in rr if gap(x) and x.get("expected") in dates] for v,rr in current.items()}
+    pending={x["expected"] for rr in limited.values() for x in rr}
+    if not pending:
+        print("STAGE248_DEC4_TIER1_ONLY_NO_SOURCE_RESTORE",flush=True)
+        return actions,errors,requests
+    wanted={d:{T.V.n(x["horse"]) for rr in limited.values() for x in rr if x["expected"]==d} for d in pending}
+    ext,errs=T.fetch_external(pending,{})
+    errors+=errs
+    if not q.get("official_denied"):
+        official,errs=T.fetch_racing_api(pending,selected,limited);errors+=errs
+        if any(e.get("http") in (401,402,403,429) for e in errs):q["official_denied"]=True
+        for d,rows in official.items():ext[d].extend(rows)
+        T.dump(qfile,q)
+    ext={d:[r for r in ext.get(d,[]) if any(T.V.n(h.get("horse")) in wanted[d] for h in r.get("runners",[]))] for d in pending}
+    scoped_ev={**ev,"fields":[e for e in ev.get("fields",[]) if e.get("date") in pending and any(T.V.n(h.get("horse")) in wanted[e["date"]] for h in e.get("result",{}).get("runners",[]))]}
+    # The retained source is read once for the saved worklist, then subsequent
+    # batches retrieve just their complete candidate fields from the cache.
+    groups,meta=dec4_source_field_cache(impact,byid,index)
+    picked={rid:rows for rid,rows in groups.items() if meta[rid][0][1] in pending and any(T.V.n(x[3]) in wanted[meta[rid][0][1]] for vv in rows.values() for x in vv)}
+    picked_meta={rid:meta[rid] for rid in picked}
+    original_load=T.V.load_source;original_archives=T.V.archives
+    import kagglehub
+    original_download=kagglehub.dataset_download
+    try:
+        def cached_source(handle,*a,**kw):
+            if handle!="deltaromeo/horse-racing-results-ukireland-2015-2025/versions/134":raise RuntimeError("UNAPPROVED_KAGGLE_VERSION")
+            return str(DB)
+        def cached_load(src,requested):
+            chosen={rid:rows for rid,rows in picked.items() if picked_meta[rid][0][1] in requested}
+            return chosen,{rid:picked_meta[rid] for rid in chosen}
+        def scoped_archives(root,requested):
+            original=original_archives(root,set(requested)&pending)
+            return {d:[(r,af) for r,af in rr if any(T.V.n(h.get("horse")) in wanted[d] for h in r.get("runners",[]))] for d,rr in original.items()}
+        kagglehub.dataset_download=cached_source
+        T.V.load_source=cached_load;T.V.archives=scoped_archives
+        more,requests=T.recover_fields(selected,limited,ext,scoped_ev,PREV)
+        actions+=more
+    finally:
+        T.V.load_source=original_load;T.V.archives=original_archives;kagglehub.dataset_download=original_download
+    print("STAGE248_DEC4_TIER2_DONE",json.dumps({"dates":sorted(pending),"candidate_fields":len(picked),"actions":len(actions),"requests":len(requests)}),flush=True)
+    return actions,errors,requests
+
 def tomorrow_targeted_batch(m,ev,active,ov):
     """Dec 4 follow-up: bounded repair from the saved verified gap report.
     No full monthly source rescan or HPR/selection generation."""
@@ -1113,21 +1206,10 @@ def tomorrow_targeted_batch(m,ev,active,ov):
     print("STAGE248_DEC4_TARGETED_SCOPE",json.dumps({"source_audit_run":int(run),"dates":dates,"horses":[{"horse":h["horse"],"horse_id":h["horse_id"]} for h in selected]}),flush=True)
     before=reviews(selected,overlaps,ev) if selected else {v:[] for v in T.VIEWS}
     actions=[];errors=[];requests=[]
-    if selected:
-        # Exact identity repair and reuse of complete eligible fields across DBs.
-        for v in T.VIEWS:actions.append({"view":v,"identity_repairs":T.enrich_identity(DB/v/"candidate.sqlite",selected,ev)})
-        for d in dates:
-            current=monthly_tasks(reviews(selected,overlaps,ev),scoped)
-            for v,o in ((T.VIEWS[0],T.VIEWS[1]),(T.VIEWS[1],T.VIEWS[0])):
-                wanted=[r for r in current[v] if gap(r) and r.get("expected")==d]
-                actions.extend({"view":v,"route":"EXACT_EXISTING_DATABASE_TRANSFER","date":d,**a} for a in T.mirror(DB/o/"candidate.sqlite",DB/o/"candidate-reference.csv",DB/v/"candidate.sqlite",DB/v/"candidate-reference.csv",wanted,selected))
-        # Existing bounded archive/provider recovery, with the original 401
-        # suppression and source verification. No whole-card monthly re-index.
-        try:
-            _,_,more,errors,requests=recover(selected,overlaps,ev,scoped)
-            actions+=more
-        except (OSError,ValueError,KeyError,RuntimeError,subprocess.SubprocessError) as e:
-            errors.append({"stage":"TARGETED_BATCH","error":type(e).__name__,"detail":str(e)[:180]})
+    try:
+        actions,errors,requests=dec4_fast_repair(selected,overlaps,ev,scoped,dates,impact,byid,before)
+    except (OSError,ValueError,KeyError,RuntimeError,subprocess.SubprocessError) as e:
+        errors.append({"stage":"TARGETED_FAST_BATCH","error":type(e).__name__,"detail":str(e)[:180]})
     after=reviews(selected,overlaps,ev) if selected else {v:[] for v in T.VIEWS}
     index=T.read(DB/"stage248-monthly-source-index.json",{})
     source_readback={}
