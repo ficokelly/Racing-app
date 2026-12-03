@@ -38,7 +38,11 @@ def monday_public_repairs(doc,active,remaining):
             matches=[x for x in archive if T.S.trusted(x) and A.keycourse(x.get("course"))==A.keycourse(course) and T.off(x)==clock and set(T.states(x["runners"]))==set(st)]
             assert len(matches)==1,"NO_UNIQUE_ARCHIVED_FINAL_FIELD"
             actual=matches[0];oldst=T.states(actual["runners"])
-            assert all(v==st[k] or (v[0]=="UNKNOWN" and st[k][1] is None) for k,v in oldst.items()),"ARCHIVED_OUTCOME_CONFLICT"
+            reviewed_unknown={V.n(n) for n in evidence.get("archive_unknown_finish_verified",[])}
+            from urllib.parse import urlparse
+            if reviewed_unknown:
+                assert len({urlparse(u).hostname.removeprefix("www.").removeprefix("m.") for u in evidence["sources"]})>=2,"TWO_SOURCES_REQUIRED_FOR_MISSING_FINISH"
+            assert all(v==st[k] or (v[0]=="UNKNOWN" and (st[k][1] is None or k in reviewed_unknown)) for k,v in oldst.items()),"ARCHIVED_OUTCOME_CONFLICT"
             options=[]
             def consider(field,stamp,proof):
                 try:
