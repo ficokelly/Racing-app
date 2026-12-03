@@ -117,7 +117,14 @@ def sweep(m,ev,active,ov):
         print("STAGE248_DEC4_SWEEP_TIER1",json.dumps(summary(after1,month1,entries1)),flush=True)
     else:
         after1,month1,remaining,entries1=before,month_before,tasks,entries
-    remaining={v:[r for r in rows if (str(r["horse_id"]),r["expected"]) not in processed] for v,rows in remaining.items()}
+    verified_doc=T.read(DATA/("stage248-evidence-"+TARGET+".json"),{})
+    verified_pairs={tuple(x) for x in verified_doc.get("verified_pairs",[])}
+    assert verified_pairs and all(T.source_urls(e) and e.get("verified_by")=="external_review" for e in verified_doc["fields"])
+    remaining={v:[r for r in rows if (str(r["horse_id"]),r["expected"]) in verified_pairs] for v,rows in remaining.items()}
+    scoped_cards=[h for h in active if any(str(h["horse_id"])==hid for hid,d in verified_pairs)]
+    try:actions+=R.recent_archive_recovery(scoped_cards,remaining)
+    except (OSError,ValueError,KeyError,RuntimeError) as e:errors.append({"stage":"VERIFIED_RECENT_ARCHIVE","error":type(e).__name__})
+    print("STAGE248_EXTERNAL_VERIFIED_REPAIR_PAIRS",json.dumps(sorted(verified_pairs)),flush=True)
     dates=sorted({r["expected"] for rows in remaining.values() for r in rows},reverse=True)
     # Cache the complete candidate fields once, then scope every batch to its
     # exact runner/date pairs and exact source race IDs when available.
@@ -125,7 +132,12 @@ def sweep(m,ev,active,ov):
     if dates:
         for rows in remaining.values():
             for r in rows:impact[r["expected"]].add(str(r["horse_id"]))
-        try:groups,metas=R.dec4_source_field_cache(impact,byid,index)
+        try:
+            cached=T.read(DB/"stage248-dec4-candidate-fields.json",{})
+            if cached.get("version")==135 and cached.get("digest")==T.digest({"groups":cached.get("groups"),"meta":cached.get("meta")}):
+                groups,metas=cached["groups"],cached["meta"]
+                print("STAGE248_VERIFIED_REPAIR_CACHE_REUSED",len(groups),flush=True)
+            else:groups,metas=R.dec4_source_field_cache(impact,byid,index)
         except (OSError,ValueError,KeyError,RuntimeError,subprocess.SubprocessError) as e:
             errors.append({"stage":"SOURCE_CACHE","error":type(e).__name__,"detail":str(e)[:180]})
     qfile=DB/"stage248-provider-queue.json";q=T.read(qfile,{})
@@ -146,16 +158,13 @@ def sweep(m,ev,active,ov):
         info={"batch":len(batches)+1,"dates":sorted(batch),"horse_dates":[{"horse_id":hid,"horse":byid[hid]["horse"],"date":d} for hid,d in sorted(pairs)],"candidate_fields":sorted(picked),"status":"STARTED"}
         print("STAGE248_DEC4_SWEEP_BATCH",json.dumps(info),flush=True)
         try:
-            ext,errs=T.fetch_external(batch,{});errors+=errs
-            if not q.get("official_denied"):
-                official,errs=T.fetch_racing_api(batch,cards,limit);errors+=errs
-                if any(e.get("http") in (401,402,403,429) for e in errs):q["official_denied"]=True
-                for d,rows in official.items():ext[d].extend(rows)
+            ext={d:[] for d in batch}
             ext={d:[r for r in ext.get(d,[]) if any(T.V.n(h.get("horse")) in names[d] for h in r.get("runners",[]))] for d in batch}
             # Prior manually added public evidence still requires independent
             # validation. For this sweep use trusted archive and provider fields;
             # never automatically promote an unverified manual correction.
-            scoped_ev={**ev,"fields":[]}
+            scoped_ev={**ev,"fields":[e for e in verified_doc["fields"] if e["date"] in batch]}
+            assert scoped_ev["fields"],"EXTERNAL_REVIEW_REQUIRED"
             def cached_download(handle,*args,**kwargs):
                 if handle!="deltaromeo/horse-racing-results-ukireland-2015-2025/versions/134":raise RuntimeError("UNAPPROVED_KAGGLE_VERSION")
                 return str(DB)
@@ -189,7 +198,7 @@ def sweep(m,ev,active,ov):
     # Preserve the exact progress ledger in the encrypted checkpoint. The
     # controller stops after all eligible pairs have been attempted once.
     max_batches=32
-    chain_next=bool(pending_pairs and len(batches)<max_batches and len(batches)>len(progress["batches"]))
+    chain_next=False # successor requires new externally validated evidence
     progress.update(batches=batches,processed=sorted(processed),attempted=sorted(attempted),actions=actions,requests=requests,errors=errors)
     T.dump(progress_path,progress)
     state={"target":TARGET,"result_day":PREV,"status":"EXACT_TARGETED_SWEEP_COMPLETE" if not pending_pairs else "EXACT_TARGETED_SWEEP_PARTIAL","scope":"EXACT_HORSE_DATE_WORKLIST","source_audit_run":int(run),
