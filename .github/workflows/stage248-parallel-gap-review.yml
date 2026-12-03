@@ -1,0 +1,71 @@
+name: Stage248 - Parallel read-only gap review
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/stage248-parallel-gap-review.yml'
+      - 'scripts/stage248_parallel_gap_review.py'
+      - 'data/stage248-evidence-2026-12-03.json'
+      - 'data/stage248-targeted-plan-2026-12-03.json'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  review:
+    # Deliberately independent of the checkpoint writer's concurrency group.
+    # No job writes a database, decrypts history, edits evidence, or scores.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        lane: [references, scope, recent-results]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TARGET_DAY: '2026-12-03'
+      REVIEW_LANE: ${{ matrix.lane }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/stage248_parallel_gap_review.py
+            data/stage248-evidence-2026-12-03.json
+            data/racecards.json
+          sparse-checkout-cone-mode: false
+      - name: Locate latest successful full-census report and verify receipt metadata
+        run: |
+          set -euo pipefail
+          mkdir -p review-input review-output
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/artifacts?name=stage248-form-report-$TARGET_DAY&per_page=100" --jq '.artifacts[] | select(.expired==false) | [.workflow_run.id,.created_at] | @tsv' | sort -rk2 > "$RUNNER_TEMP/candidates.tsv"
+          found=false
+          while read -r run stamp; do
+            test -n "$run" || continue
+            if ! gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .path==".github/workflows/stage248-form-hpr.yml"' >/dev/null; then continue; fi
+            rm -rf review-input; mkdir review-input
+            if ! timeout 45s gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "stage248-form-report-$TARGET_DAY" --dir review-input; then continue; fi
+            test -s review-input/jumps-form-audit.json && test -s review-input/form-review-requests.json && test -s review-input/checkpoint-receipt.json && test -s review-input/checkpoint-manifest.json || continue
+            jq -e --arg d "$TARGET_DAY" '.target==$d and .monthly_source_audit.status=="ALL_RUNNERS_AUDITED" and .monthly_source_audit.version==135' review-input/state.json >/dev/null || continue
+            jq -e --arg d "$TARGET_DAY" '.target_exclusive==$d and .production_changed==false' review-input/checkpoint-manifest.json >/dev/null || continue
+            jq -e --argjson r "$run" '.source_run==$r and .status=="ENCRYPTED_ACTIONS_ARTIFACT_SAVED" and .production_changed==false' review-input/checkpoint-receipt.json >/dev/null || continue
+            aid=$(jq -er '.artifact_id' review-input/checkpoint-receipt.json)
+            digest=$(jq -er '.artifact_digest' review-input/checkpoint-receipt.json)
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg digest "$digest" --argjson r "$run" '.expired==false and .digest==$digest and .workflow_run.id==$r' >/dev/null || continue
+            echo "REVIEW_SOURCE_RUN=$run" >> "$GITHUB_ENV"
+            found=true; break
+          done < "$RUNNER_TEMP/candidates.tsv"
+          test "$found" = true
+      - name: Build exact read-only recovery candidates
+        run: python scripts/stage248_parallel_gap_review.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage248-parallel-review-${{ matrix.lane }}-${{ github.run_id }}
+          path: review-output/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Clean up
+        if: always()
+        run: rm -rf review-input
