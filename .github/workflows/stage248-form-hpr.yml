@@ -18,6 +18,11 @@ on:
         description: Optional target date YYYY-MM-DD
         required: false
         type: string
+      exact_sweep:
+        description: Continue the bounded December 4 exact form-gap sweep
+        required: false
+        type: boolean
+        default: false
   schedule:
     - cron: '12 11-23 * * *'
       timezone: 'Europe/Dublin'
@@ -27,7 +32,7 @@ on:
       timezone: 'Europe/Dublin'
 permissions:
   contents: write # required to read private draft releases; no release mutation in this job
-  actions: read
+  actions: write # dispatch the next exact sweep batch after its verified checkpoint is uploaded
 concurrency:
   group: stage248-form-hpr
   cancel-in-progress: false
@@ -46,6 +51,7 @@ jobs:
       RACING_API_PASSWORD: ${{ secrets.RACING_API_PASSWORD }}
       PUNTERSEDGE_API_KEY: ${{ secrets.PUNTERSEDGE_API_KEY }}
       REQUESTED_TARGET: ${{ inputs.target_day }}
+      STAGE248_EXACT_SWEEP: ${{ (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'Stage248 tomorrow kickoff: targeted batch sweep')) || (github.event_name == 'workflow_dispatch' && inputs.exact_sweep == true) }}
       STAGE248_TARGETED: ${{ github.event_name == 'push' && startsWith(github.event.head_commit.message, 'Stage248 targeted:') }}
     steps:
       - uses: actions/checkout@v4
@@ -154,7 +160,7 @@ jobs:
           HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
         run: |
           set -euo pipefail
-          if [ "$TARGET_DAY" = 2026-12-04 ] && [ "${{ startsWith(github.event.head_commit.message, 'Stage248 tomorrow kickoff: targeted batch sweep') }}" = true ]; then
+          if [ "$TARGET_DAY" = 2026-12-04 ] && [ "$STAGE248_EXACT_SWEEP" = true ]; then
             python -m py_compile scripts/stage248_dec4_exact_sweep.py
             python scripts/stage248_dec4_exact_sweep.py
           else
@@ -202,6 +208,7 @@ jobs:
           P.Path('stage239-output/checkpoint-receipt.json').write_text(json.dumps(r,indent=2))
           PY
       - name: Persist recovery reports
+        id: report
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -212,3 +219,16 @@ jobs:
       - name: Remove restored private datasets
         if: always()
         run: rm -rf stage239-work "$RUNNER_TEMP/stage248-gnupg"
+      - name: Dispatch next exact recovery batch only after durable checkpoint
+        if: success() && steps.sealed.outcome == 'success' && steps.report.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          if [ "$STAGE248_EXACT_SWEEP" != true ] || [ "$TARGET_DAY" != 2026-12-04 ]; then exit 0; fi
+          if jq -e '.target=="2026-12-04" and .sweep_chain==true and .chain_next==true and .batch_count < .chain_batch_limit and .score_ready==false' stage239-output/state.json >/dev/null; then
+            jq -e '.status=="ENCRYPTED_ACTIONS_ARTIFACT_SAVED" and .artifact_id>0 and (.artifact_digest|length)>0' stage239-output/checkpoint-receipt.json >/dev/null
+            gh workflow run stage248-form-hpr.yml --repo "$GITHUB_REPOSITORY" --ref main -f target_day=2026-12-04 -f exact_sweep=true
+            echo "NEXT_EXACT_BATCH_DISPATCHED_AFTER_VERIFIED_CHECKPOINT"
+          else
+            echo "EXACT_SWEEP_STOPPED: no unprocessed pairs, limit reached, or no batch progress"
+          fi
