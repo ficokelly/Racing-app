@@ -1073,6 +1073,89 @@ def targeted_repair(m,ev,active,ov):
     T.dump(OUT/"targeted-form-repair.json",{"plan":plan,"before":before,"after":after,"actions":actions,"requests":requests,"full_audit_required":True})
     print("STAGE248_TARGETED_READBACK",json.dumps(state,default=str),flush=True)
 
+
+def tomorrow_targeted_batch(m,ev,active,ov):
+    """Dec 4 follow-up: bounded repair from the saved verified gap report.
+    No full monthly source rescan or HPR/selection generation."""
+    assert TARGET=="2026-12-04"
+    audit=W/"dec4-targeted-audit";audit.mkdir(exist_ok=True)
+    run="47127066886"
+    repo=os.environ["GITHUB_REPOSITORY"]
+    meta=json.loads(subprocess.check_output(["gh","api","repos/"+repo+"/actions/runs/"+run],text=True,timeout=30))
+    assert meta["conclusion"]=="success" and meta["head_branch"]=="main" and meta["path"]==".github/workflows/stage248-form-hpr.yml"
+    subprocess.run(["gh","run","download",run,"--repo",repo,"--name","stage248-form-report-"+TARGET,"--dir",str(audit)],check=True,timeout=60)
+    proof=T.read(audit/"state.json")
+    assert proof["target"]==TARGET and proof["monthly_source_audit"]["status"]=="ALL_RUNNERS_AUDITED" and proof["monthly_source_audit"]["version"]==135
+    byid={str(h["horse_id"]):h for h in active}
+    old={v:T.read(audit/(v+"-pre-day-form-review.json")) for v in T.VIEWS}
+    monthly={v:T.read(audit/(v+"-monthly-source-after.json")) for v in T.VIEWS}
+    assert all(len(rr)==proof["active_runners"] for rr in monthly.values())
+    impact=C.defaultdict(set)
+    for v in T.VIEWS:
+        for r in old[v]:
+            hid=str(r["horse_id"]);d=r.get("expected")
+            if hid in byid and gap(r) and d and d<PREV:impact[d].add(hid)
+        for r in monthly[v]:
+            hid=str(r["horse_id"])
+            if hid in byid:
+                for x in r["missing_starts"]:
+                    if x["date"]<PREV:impact[x["date"]].add(hid)
+    q=T.read(DB/"stage248-provider-queue.json",{})
+    attempts=q.get("attempts",{}) if q.get("target")==TARGET else {}
+    dates=sorted(impact,key=lambda d:(attempts.get(d,0),-len(impact[d]),-D.date.fromisoformat(d).toordinal()))[:2]
+    selected_ids=set()
+    for d in dates:
+        for hid in sorted(impact[d]):
+            if len(selected_ids)<12:selected_ids.add(hid)
+    selected=[h for h in active if str(h["horse_id"]) in selected_ids]
+    overlaps=[r for r in ov if str(r["horse_id"]) in selected_ids]
+    scoped={v:[{**r,"missing_starts":[x for x in r["missing_starts"] if x["date"] in dates],"richer_source_fields":[]} for r in monthly[v] if str(r["horse_id"]) in selected_ids] for v in T.VIEWS}
+    print("STAGE248_DEC4_TARGETED_SCOPE",json.dumps({"source_audit_run":int(run),"dates":dates,"horses":[{"horse":h["horse"],"horse_id":h["horse_id"]} for h in selected]}),flush=True)
+    before=reviews(selected,overlaps,ev) if selected else {v:[] for v in T.VIEWS}
+    actions=[];errors=[];requests=[]
+    if selected:
+        # Exact identity repair and reuse of complete eligible fields across DBs.
+        for v in T.VIEWS:actions.append({"view":v,"identity_repairs":T.enrich_identity(DB/v/"candidate.sqlite",selected,ev)})
+        for d in dates:
+            current=monthly_tasks(reviews(selected,overlaps,ev),scoped)
+            for v,o in ((T.VIEWS[0],T.VIEWS[1]),(T.VIEWS[1],T.VIEWS[0])):
+                wanted=[r for r in current[v] if gap(r) and r.get("expected")==d]
+                actions.extend({"view":v,"route":"EXACT_EXISTING_DATABASE_TRANSFER","date":d,**a} for a in T.mirror(DB/o/"candidate.sqlite",DB/o/"candidate-reference.csv",DB/v/"candidate.sqlite",DB/v/"candidate-reference.csv",wanted,selected))
+        # Existing bounded archive/provider recovery, with the original 401
+        # suppression and source verification. No whole-card monthly re-index.
+        try:
+            _,_,more,errors,requests=recover(selected,overlaps,ev,scoped)
+            actions+=more
+        except (OSError,ValueError,KeyError,RuntimeError,subprocess.SubprocessError) as e:
+            errors.append({"stage":"TARGETED_BATCH","error":type(e).__name__,"detail":str(e)[:180]})
+    after=reviews(selected,overlaps,ev) if selected else {v:[] for v in T.VIEWS}
+    index=T.read(DB/"stage248-monthly-source-index.json",{})
+    source_readback={}
+    if index.get("version")==135 and index.get("cutoff")==PREV and selected:
+        source_readback={v:Monthly.compare(T,index,selected,DB/v/"candidate.sqlite",DB/v/"candidate-reference.csv",PREV) for v in T.VIEWS}
+    for v,rows in source_readback.items():T.dump(OUT/(v+"-targeted-monthly-readback.json"),rows)
+    prior=T.read(W/"prior/state.json",{})
+    last_full=prior.get("last_full_form_gaps",prior.get("form_gaps",proof["form_gaps"]))
+    state={"target":TARGET,"result_day":PREV,"status":"TARGETED_FORM_REPAIR_ONLY","scope":"BOUNDED_SAVED_AUDIT_WORKLIST","source_audit_run":int(run),"targeted_dates":dates,"targeted_horses":len(selected),
+        "targeted_before":{v:sum(gap(r) for r in rr) for v,rr in before.items()},"targeted_after":{v:sum(gap(r) for r in rr) for v,rr in after.items()},"targeted_readback":after,
+        "targeted_monthly_readback":{v:Monthly.summary(rows) for v,rows in source_readback.items()},"last_full_form_gaps":last_full,"form_gaps":last_full,"form_gaps_current":False,
+        "active_runners":len(active),"races":len({r["race_id"] for r in active}),"form_actions":actions,"external_errors":errors,"external_requests":requests,"stage_errors":[],
+        "monthly_source_audit":{"status":"FULL_CENSUS_REAUDIT_REQUIRED"},"hpr":{"status":"BLOCKED_PENDING_FULL_FORM_AND_INTAKE_AUDIT"},"checkpoint_status":"VERIFIED_PARTIAL","score_ready":False,"production_changed":False}
+    views={}
+    for v in T.VIEWS:
+        db=DB/v/"candidate.sqlite";ref=DB/v/"candidate-reference.csv"
+        with sqlite3.connect(db) as c:
+            assert c.execute("pragma quick_check").fetchone()==("ok",) and not c.execute("pragma foreign_key_check").fetchone()
+            d,n=c.execute("select max(race_date),count(*) from historical_races").fetchone()
+            nr=c.execute("select count(*) from historical_runs").fetchone()[0]
+            assert d<TARGET
+        views[v]={"through":d,"races":n,"runners":nr,"database_sha256":T.sha(db),"reference_sha256":T.sha(ref)}
+    new={**m,"target_exclusive":TARGET,"views":views,"candidate_hpr_sha256":T.sha(CAND) if CAND.is_file() else None,"monday_census_sha256":None,"monday_final_sha256":None,"production_changed":False}
+    T.dump(DB/"manifest.json",new);T.dump(OUT/"checkpoint-manifest.json",new)
+    T.dump(OUT/"state.json",state);T.dump(DB/"stage248-state.json",state)
+    T.dump(OUT/"targeted-form-repair.json",{"before":before,"after":after,"actions":actions,"requests":requests,"full_audit_required":True})
+    print("STAGE248_DEC4_TARGETED_READBACK",json.dumps(state,default=str),flush=True)
+
 def main():
     if TARGET=="2026-12-03":jumps_source_self_test()
     m=restore();ev=evidence()
@@ -1090,6 +1173,10 @@ def main():
         earlier={T.E.expected(p,PREV) for p in options if T.E.expected(p,PREV)}
         if len(earlier)==1:
             d=next(iter(earlier));r["last_run"]=(D.date.fromisoformat(TARGET)-D.date.fromisoformat(d)).days
+    event=T.read(os.environ.get("GITHUB_EVENT_PATH","/nonexistent"),{})
+    if TARGET=="2026-12-04" and (event.get("head_commit") or {}).get("message","").startswith("Stage248 tomorrow kickoff: targeted batch"):
+        tomorrow_targeted_batch(m,ev,active,ov)
+        return
     if os.environ.get("STAGE248_TARGETED")=="true":
         targeted_repair(m,ev,active,ov)
         return
