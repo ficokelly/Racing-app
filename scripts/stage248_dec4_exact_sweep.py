@@ -10,6 +10,92 @@ W,DB,OUT,DATA=R.W,R.DB,R.OUT,R.DATA
 TARGET,PREV=R.TARGET,R.PREV
 assert TARGET=="2026-12-04"
 
+
+def monday_public_repairs(doc,active,remaining):
+    """Port Monday Stage246E: verified result + pinned pre-off identity, direct merge.
+    Use no generic source repair, no full Kaggle scan, and never guess identities."""
+    import hashlib
+    from zoneinfo import ZoneInfo
+    V,E,A,S,I=T.V,T.E,T.A,T.S,T.I
+    wanted={(str(x["horse_id"]),x["expected"]) for rows in remaining.values() for x in rows}
+    cards={str(x["horse_id"]):x for x in active}
+    actions=[];held=[];snapshots={};commit_lists={}
+    repo=os.environ["GITHUB_REPOSITORY"]
+    def gh(args):
+        return json.loads(subprocess.check_output(["gh","api",*args],text=True,timeout=60))
+    for evidence in doc["fields"]:
+        day=evidence["date"];res=T.external_field(evidence);course=res["course"]
+        rr={V.n(h["horse"]):h for h in res["runners"]}
+        st=T.states(res["runners"])
+        focus=[cards[hid] for hid,d in wanted if d==day and hid in cards and V.n(cards[hid]["horse"]) in st]
+        if not focus:continue
+        detail={"date":day,"course":course,"off":res["race_time"],"horses":[{"horse_id":h["horse_id"],"horse":h["horse"]} for h in focus],"sources":evidence["sources"]}
+        try:
+            assert T.rank_complete(st) and T.source_urls(evidence)
+            clock=T.off(res);assert clock is not None
+            cutoff=D.datetime.combine(D.date.fromisoformat(day),D.time(clock//60,clock%60),ZoneInfo("Europe/Dublin"))
+            archive=T.read(DATA/"racing-results"/(day+".json"),{}).get("results",[])
+            matches=[x for x in archive if T.S.trusted(x) and A.keycourse(x.get("course"))==A.keycourse(course) and T.off(x)==clock and set(T.states(x["runners"]))==set(st)]
+            assert len(matches)==1,"NO_UNIQUE_ARCHIVED_FINAL_FIELD"
+            actual=matches[0];oldst=T.states(actual["runners"])
+            assert all(v==st[k] or (v[0]=="UNKNOWN" and st[k][1] is None) for k,v in oldst.items()),"ARCHIVED_OUTCOME_CONFLICT"
+            options=[]
+            def consider(field,stamp,proof):
+                try:
+                    if D.datetime.fromisoformat(str(stamp).replace("Z","+00:00"))>=cutoff:return
+                except (TypeError,ValueError):return
+                by={V.n(h["horse"]):h for h in field if V.n(h["horse"]) in st}
+                if len(by)!=sum(V.n(h["horse"]) in st for h in field) or set(by)!=set(st):return
+                if not all(h.get("horse_id") and h.get("sire") and h.get("dam") and h.get("race_id") for h in by.values()):return
+                if len({h["horse_id"] for h in by.values()})!=len(by) or len({h["race_id"] for h in by.values()})!=1:return
+                if any(not E.exact(card,by[V.n(card["horse"])]) or card["horse_id"]!=by[V.n(card["horse"])]["horse_id"] or E.parent(card["sire"])!=E.parent(by[V.n(card["horse"])]["sire"]) or E.parent(card["dam"])!=E.parent(by[V.n(card["horse"])]["dam"]) for card in focus):return
+                options.append((by,proof))
+            def from_snapshot(doc,proof):
+                by=C.defaultdict(list)
+                for h in doc.get("runners",[]):
+                    if h.get("date")==day and A.keycourse(h.get("course"))==A.keycourse(course) and T.off(h)==clock:by[h.get("race_id")].append(h)
+                for field in by.values():consider(field,doc.get("collected_at"),{**proof,"source_sha256":V.digest(field)})
+            local=T.read(DATA/"stage178-history-evidence"/(day+".json"),{})
+            for e in local.get("races",[]):
+                k=e.get("key",[])
+                if len(k)==3 and k[0]==day and A.keycourse(k[1])==A.keycourse(course) and T.off({"race_time":k[2]})==clock and e.get("source_commit"):
+                    consider(e.get("declared_field",[]),e.get("source_asof"),{"type":"pinned_stage178","commit":e["source_commit"],"source_sha256":V.digest(e)})
+            if not options:
+                key=cutoff.isoformat()
+                if key not in commit_lists:
+                    commit_lists[key]=gh(["--method","GET","repos/"+repo+"/commits","-f","path=data/racecards.json","-f","until="+cutoff.isoformat(),"-f","since="+(cutoff-D.timedelta(days=3)).isoformat(),"-F","per_page=100"])
+                for c in commit_lists[key]:
+                    sha=c["sha"]
+                    if sha not in snapshots:
+                        try:snapshots[sha]=gh(["-H","Accept: application/vnd.github.raw+json","repos/"+repo+"/contents/data/racecards.json?ref="+sha])
+                        except (subprocess.SubprocessError,ValueError):continue
+                    from_snapshot(snapshots[sha],{"type":"pinned_preoff_git","commit":sha})
+                    if options:break
+            assert options,"NO_EXACT_PREOFF_IDENTITY_FIELD"
+            signatures={V.digest(sorted((k,h["horse_id"],E.parent(h["sire"]),E.parent(h["dam"])) for k,h in by.items())) for by,_ in options}
+            assert len(signatures)==1,"AMBIGUOUS_IDENTITY_FIELDS"
+            by,proof=options[0];raw=next(iter(by.values()))["race_id"]
+            rid="stage248-dec4-public:"+day+":"+hashlib.sha256(raw.encode()).hexdigest()[:24]
+            # Monday used publicly confirmed final fields, not guessed declaration values.
+            runs=[]
+            for name,(status,pos) in st.items():
+                h=by[name];p=rr[name];hid=h["horse_id"]
+                assert all(p.get(k) for k in ("trainer","jockey","lbs","sp")),"MISSING_PUBLIC_RUNNER_METADATA"
+                price=S.M.sp_decimal(p["sp"]);assert price is not None
+                runs.append([rid,"id:"+hid,hid,h["horse"],I.normname(h["horse"]),h.get("country"),None,pos,status,p["trainer"],p["jockey"],p.get("ofr"),p["lbs"],price,p.get("draw"),I.number(h.get("age")),h.get("sex"),h["sire"],h["dam"],None,None,None,None])
+            race=[rid,day,course,res["type"],res["surface"],res["distance_f"],res["going"],res.get("class"),"STAGE248_PUBLIC_CORROBORATED"]
+            data=(race,sorted(runs,key=lambda x:x[1]),res["race_name"],raw)
+            assert T.valid_field(data),"INVALID_RECONSTRUCTED_FIELD"
+            for v in T.VIEWS:
+                db=DB/v/"candidate.sqlite";ref=DB/v/"candidate-reference.csv"
+                status=T.merge_field(db,ref,data)
+                actions.append({**detail,"view":v,"route":"MONDAY_STAGE246E_DIRECT_PUBLIC_FIELD","race_id":rid,"source_race_id":raw,"status":status,"archive_sha256":V.digest(actual),"identity_proof":proof,"candidate_sha256":V.digest(data)})
+            print("STAGE248_MONDAY_DIRECT_FIELD",json.dumps(actions[-len(T.VIEWS):],default=str),flush=True)
+        except (AssertionError,KeyError,TypeError,ValueError,OSError,RuntimeError,subprocess.SubprocessError) as e:
+            held.append({**detail,"reason":str(e)[:250],"error":type(e).__name__})
+            print("STAGE248_MONDAY_DIRECT_HELD",json.dumps(held[-1]),flush=True)
+    return actions,held
+
 def sweep(m,ev,active,ov):
     started=time.monotonic()
     index=T.read(DB/"stage248-monthly-source-index.json",{})
@@ -88,112 +174,32 @@ def sweep(m,ev,active,ov):
     batches=list(progress["batches"]);attempted={tuple(x) for x in progress["attempted"]}
     processed={tuple(x) for x in progress["processed"]}
     target_ids={str(r["horse_id"]) for rows in tasks.values() for r in rows}
-    if not progress["batches"]:
-        # Include no-date cases for exact identity/scope evidence, without assuming
-        # a debut or excluding a start merely because history is missing.
-        evidence_ids={str(r["horse_id"]) for r in entries if r["action"]!="PENDING_RESULT"}
-        selected=[h for h in active if str(h["horse_id"]) in evidence_ids]
-        for v in T.VIEWS:
-            actions.append({"view":v,"route":"IDENTITY","repaired":T.enrich_identity(DB/v/"candidate.sqlite",selected,ev)})
-        try:actions+=R.recent_archive_recovery(selected,tasks)
-        except (OSError,ValueError,KeyError,RuntimeError) as e:errors.append({"stage":"LOCAL_ARCHIVE","error":type(e).__name__,"detail":str(e)[:150]})
-        # One scan per source DB; retain every exact horse/date pair (the ordinary
-        # mirror helper retains only one expected date per horse).
-        for v,o in ((T.VIEWS[0],T.VIEWS[1]),(T.VIEWS[1],T.VIEWS[0])):
-            wanted={(str(r["horse_id"]),r["expected"]) for r in tasks[v]}
-            cards=[h for h in selected if str(h["horse_id"]) in {a for a,d in wanted}]
-            if not cards:continue
-            hits,_=T.E.scan(DB/o/"candidate.sqlite",cards,PREV)
-            refs=T.refmap(DB/o/"candidate-reference.csv")
-            with sqlite3.connect(DB/o/"candidate.sqlite") as c:
-                rids={x["race_id"] for hid,rows in hits.items() for x in rows if (str(hid),x["date"]) in wanted}
-                for rid in sorted(rids):
-                    ref=refs.get(rid);f=T.get_full(c,rid)
-                    if not T.eligible_ref(ref) or not f:continue
-                    race,runs=f;data=(race,[x for x in runs if T.V.st(x)[0]!="NR"],ref.get("race_name"),ref.get("source_race_id"))
-                    actions.append({"view":v,"route":"EXACT_EXISTING_DATABASE_TRANSFER","race_id":rid,"status":T.merge_field(DB/v/"candidate.sqlite",DB/v/"candidate-reference.csv",data)})
-        after1,month1=snapshot();remaining,entries1=worklist(after1,month1)
-        T.dump(OUT/"exact-gap-worklist-after-tier1.json",entries1)
-        print("STAGE248_DEC4_SWEEP_TIER1",json.dumps(summary(after1,month1,entries1)),flush=True)
-    else:
-        after1,month1,remaining,entries1=before,month_before,tasks,entries
+    # Reconstruct only explicitly reviewed cases, never run another unverified sweep.
     verified_doc=T.read(DATA/("stage248-evidence-"+TARGET+".json"),{})
     verified_pairs={tuple(x) for x in verified_doc.get("verified_pairs",[])}
-    assert verified_pairs and all(T.source_urls(e) and e.get("verified_by")=="external_review" for e in verified_doc["fields"])
-    remaining={v:[r for r in rows if (str(r["horse_id"]),r["expected"]) in verified_pairs] for v,rows in remaining.items()}
-    scoped_cards=[h for h in active if any(str(h["horse_id"])==hid for hid,d in verified_pairs)]
-    try:actions+=R.recent_archive_recovery(scoped_cards,remaining)
-    except (OSError,ValueError,KeyError,RuntimeError) as e:errors.append({"stage":"VERIFIED_RECENT_ARCHIVE","error":type(e).__name__})
-    print("STAGE248_EXTERNAL_VERIFIED_REPAIR_PAIRS",json.dumps(sorted(verified_pairs)),flush=True)
-    dates=sorted({r["expected"] for rows in remaining.values() for r in rows},reverse=True)
-    # Cache the complete candidate fields once, then scope every batch to its
-    # exact runner/date pairs and exact source race IDs when available.
-    groups={};metas={}
-    if dates:
-        for rows in remaining.values():
-            for r in rows:impact[r["expected"]].add(str(r["horse_id"]))
-        try:
-            cached=T.read(DB/"stage248-dec4-candidate-fields.json",{})
-            if cached.get("version")==135 and cached.get("digest")==T.digest({"groups":cached.get("groups"),"meta":cached.get("meta")}):
-                groups,metas=cached["groups"],cached["meta"]
-                print("STAGE248_VERIFIED_REPAIR_CACHE_REUSED",len(groups),flush=True)
-            else:groups,metas=R.dec4_source_field_cache(impact,byid,index)
-        except (OSError,ValueError,KeyError,RuntimeError,subprocess.SubprocessError) as e:
-            errors.append({"stage":"SOURCE_CACHE","error":type(e).__name__,"detail":str(e)[:180]})
-    qfile=DB/"stage248-provider-queue.json";q=T.read(qfile,{})
-    if q.get("target")!=TARGET:q={"target":TARGET,"attempts":{}}
-    q.setdefault("attempts",{})
-    import kagglehub
-    orig_load=T.V.load_source;orig_archives=T.V.archives;orig_download=kagglehub.dataset_download
-    for start in range(0,min(len(dates),4),4):
-        # Keep a generous reserve to reconcile and seal completed work. Any
-        # remaining pairs are explicitly reported rather than silently skipped.
-        if time.monotonic()-started>75*60:break
-        batch=set(dates[start:start+4]);limit={v:[x for x in rows if x["expected"] in batch] for v,rows in remaining.items()}
-        pairs={(str(r["horse_id"]),r["expected"]) for rows in limit.values() for r in rows}
-        cards=[h for h in active if any(str(h["horse_id"])==hid for hid,d in pairs)]
-        names={d:{T.V.n(byid[hid]["horse"]) for hid,dd in pairs if dd==d} for d in batch}
-        picked={rid:rows for rid,rows in groups.items() if metas[rid][0][1] in batch and any(T.E.exact(byid[hid],T.V.aid(x)) for hid,d in pairs if d==metas[rid][0][1] for x in T.A.source_field(groups,rid).get(T.V.n(byid[hid]["horse"]),[]))}
-        picked_meta={rid:metas[rid] for rid in picked}
-        info={"batch":len(batches)+1,"dates":sorted(batch),"horse_dates":[{"horse_id":hid,"horse":byid[hid]["horse"],"date":d} for hid,d in sorted(pairs)],"candidate_fields":sorted(picked),"status":"STARTED"}
-        print("STAGE248_DEC4_SWEEP_BATCH",json.dumps(info),flush=True)
-        try:
-            ext={d:[] for d in batch}
-            ext={d:[r for r in ext.get(d,[]) if any(T.V.n(h.get("horse")) in names[d] for h in r.get("runners",[]))] for d in batch}
-            # Prior manually added public evidence still requires independent
-            # validation. For this sweep use trusted archive and provider fields;
-            # never automatically promote an unverified manual correction.
-            scoped_ev={**ev,"fields":[e for e in verified_doc["fields"] if e["date"] in batch]}
-            assert scoped_ev["fields"],"EXTERNAL_REVIEW_REQUIRED"
-            def cached_download(handle,*args,**kwargs):
-                if handle!="deltaromeo/horse-racing-results-ukireland-2015-2025/versions/134":raise RuntimeError("UNAPPROVED_KAGGLE_VERSION")
-                return str(DB)
-            def cached_load(src,requested):
-                chosen={rid:rows for rid,rows in picked.items() if picked_meta[rid][0][1] in requested}
-                return chosen,{rid:picked_meta[rid] for rid in chosen}
-            def scoped_archives(root,requested):
-                original=orig_archives(root,set(requested)&batch)
-                return {d:[(r,af) for r,af in rr if any(T.V.n(h.get("horse")) in names[d] for h in r.get("runners",[]))] for d,rr in original.items()}
-            kagglehub.dataset_download=cached_download;T.V.load_source=cached_load;T.V.archives=scoped_archives
-            changed,req=T.recover_fields(cards,limit,ext,scoped_ev,PREV)
-            actions+=changed;requests+=req
-            attempted|=pairs
-            info.update(status="ATTEMPTED",actions=len(changed),requests=len(req))
-        except (OSError,ValueError,KeyError,RuntimeError,AssertionError,subprocess.SubprocessError) as e:
-            info.update(status="HELD_ERROR",error=type(e).__name__,detail=str(e)[:150]);errors.append({"stage":"BATCH","batch":info["batch"],"error":type(e).__name__})
-        finally:
-            kagglehub.dataset_download=orig_download;T.V.load_source=orig_load;T.V.archives=orig_archives
-        for d in batch:q["attempts"][d]=q["attempts"].get(d,0)+1
-        T.dump(qfile,q);batches.append(info);processed|=pairs
-        T.dump(OUT/"sweep-batches.json",batches)
-        print("STAGE248_DEC4_SWEEP_BATCH_DONE",json.dumps(info),flush=True)
+    assert verified_pairs and verified_doc.get("repair_method")=="stage246e_public_full_field_preoff_identity"
+    assert all(T.source_urls(e) and e.get("verified_by")=="external_review" for e in verified_doc["fields"])
+    remaining={v:[x for x in rows if (str(x["horse_id"]),x["expected"]) in verified_pairs] for v,rows in tasks.items()}
+    pairs={(str(x["horse_id"]),x["expected"]) for rows in remaining.values() for x in rows}
+    repair_key=T.digest({"method":verified_doc["repair_method"],"fields":verified_doc["fields"],"pairs":sorted(verified_pairs)})
+    if pairs and progress.get("last_public_repair_key")!=repair_key:
+        changed,req=monday_public_repairs(verified_doc,active,remaining)
+        actions+=changed;requests+=req;attempted|=pairs;processed|=pairs
+        progress["last_public_repair_key"]=repair_key
+        info={"batch":len(batches)+1,"method":"MONDAY_STAGE246E","horse_dates":sorted(pairs),"actions":len(changed),"requests":len(req),"status":"ATTEMPTED"}
+        batches.append(info)
+        T.dump(OUT/"monday-direct-repair.json",{"actions":changed,"held":req})
+        print("STAGE248_MONDAY_DIRECT_BATCH",json.dumps(info),flush=True)
+    else:
+        print("STAGE248_MONDAY_DIRECT_NO_NEW_VERIFIED_EVIDENCE",json.dumps(sorted(pairs)),flush=True)
+    T.dump(OUT/"sweep-batches.json",batches)
     final,monthly_final=snapshot();final_tasks,final_entries=worklist(final,monthly_final)
     for x in final_entries:
         pair=(x["horse_id"],x["missing_date"])
         x["attempt_status"]="ATTEMPTED_STILL_HELD" if pair in attempted else "FAILED_ATTEMPT" if pair in processed else "NOT_ATTEMPTED" if x["action"]=="REPAIR" else "REQUIRES_SEPARATE_VALIDATION"
     T.dump(OUT/"exact-gap-worklist-after.json",final_entries)
     end_summary=summary(final,monthly_final,final_entries)
-    pending_pairs=sorted({(str(x["horse_id"]),x["expected"]) for rows in final_tasks.values() for x in rows}-processed)
+    pending_pairs=sorted({(str(x["horse_id"]),x["expected"]) for rows in final_tasks.values() for x in rows})
     failed_pairs=sorted({(str(x["horse_id"]),x["expected"]) for rows in final_tasks.values() for x in rows}&(processed-attempted))
     # Preserve the exact progress ledger in the encrypted checkpoint. The
     # controller stops after all eligible pairs have been attempted once.

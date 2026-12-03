@@ -1256,7 +1256,7 @@ def main():
         if len(earlier)==1:
             d=next(iter(earlier));r["last_run"]=(D.date.fromisoformat(TARGET)-D.date.fromisoformat(d)).days
     event=T.read(os.environ.get("GITHUB_EVENT_PATH","/nonexistent"),{})
-    if TARGET=="2026-12-04" and (event.get("head_commit") or {}).get("message","").startswith("Stage248 tomorrow kickoff: targeted batch"):
+    if TARGET=="2026-12-04" and (os.environ.get("STAGE248_DEC4_RECONCILE")=="true" or (event.get("head_commit") or {}).get("message","").startswith("Stage248 tomorrow kickoff: targeted batch")):
         tomorrow_targeted_batch(m,ev,active,ov)
         return
     if os.environ.get("STAGE248_TARGETED")=="true":
