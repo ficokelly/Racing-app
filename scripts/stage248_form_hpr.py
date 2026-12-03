@@ -551,6 +551,58 @@ def jumps_report(active,review,monthly):
     print("STAGE248_JUMPS_AUDIT",json.dumps(summary),flush=True)
     T.dump(OUT/"jumps-summary.json",summary)
 
+def pinned_declaration_identities(reviewed,groups,meta,index):
+    """Use immutable pre-off declarations to resolve missing Kaggle IDs only.
+    Full archive starters/positions, source race ID, both parents and clock must agree.
+    No name-only match, no overwrite and no invented IDs."""
+    plan=T.read(DATA/"stage248-targeted-plan-2026-12-03.json",{})
+    reports=[]
+    for spec in plan.get("identity_snapshots",[]):
+        report={"date":spec["date"],"course":spec["course"],"status":"HELD","commit":spec["commit"]}
+        reports.append(report)
+        try:
+            day=spec["date"]; clock=T.off({"race_time":spec["off"]})
+            matches=[r for r in reviewed if r["date"]==day and T.venue(r["course"])==T.venue(spec["course"]) and T.off(r)==clock]
+            if len(matches)!=1:report["status"]="HELD_REVIEW_NOT_UNIQUE";continue
+            r=matches[0]; expected=T.states(r["runners"])
+            archived=T.read(DATA/"racing-results"/(day+".json"),{}).get("results",[])
+            # Match all starters and every known final position; explicitly
+            # reviewed outcomes may resolve an unknown nonfinisher, never change a known one.
+            archives=[]
+            for a in archived:
+                if a.get("status")!="final" or T.venue(a.get("course"))!=T.venue(r["course"]) or T.off(a)!=clock:continue
+                ar=T.states(a["runners"])
+                if set(ar)==set(expected) and all(st[0]=="UNKNOWN" or st==expected[n] for n,st in ar.items()):
+                    archives.append(a)
+            if len(archives)!=1:report["status"]="HELD_ARCHIVE_FIELD_OR_OUTCOME";continue
+            raw=subprocess.check_output(["gh","api","-H","Accept: application/vnd.github.raw+json",
+                "repos/"+os.environ["GITHUB_REPOSITORY"]+"/contents/data/racecards.json?ref="+spec["commit"]],text=True,timeout=60)
+            doc=json.loads(raw); stamp=D.datetime.fromisoformat(doc["collected_at"].replace("Z","+00:00"))
+            scheduled=D.datetime.fromisoformat(day+"T"+spec["off"]+":00+00:00")
+            if stamp.tzinfo is None or stamp>=scheduled:report["status"]="HELD_NOT_PREOFF";continue
+            cards=C.defaultdict(list)
+            for h in doc["runners"]:
+                if h.get("date")==day and T.venue(h.get("course"))==T.venue(r["course"]) and T.off(h)==clock and h.get("race_id"):
+                    cards[str(h["race_id"])].append(h)
+            declared=[rr for rr in cards.values() if len({T.V.n(h["horse"]) for h in rr})==len(rr) and set(expected)<={T.V.n(h["horse"]) for h in rr}]
+            if len(declared)!=1:report["status"]="HELD_DECLARATION_NOT_UNIQUE";continue
+            by={T.V.n(h["horse"]):h for h in declared[0] if T.V.n(h["horse"]) in expected}
+            if not all(jumps_identity_key(h) and h.get("horse_id") for h in by.values()) or len({str(h["horse_id"]) for h in by.values()})!=len(by):
+                report["status"]="HELD_DECLARATION_IDENTITY";continue
+            source_ids=[rid for rid in groups if str(meta[rid][0][10])==str(spec["source_race_id"]) and meta[rid][0][1]==day and T.venue(meta[rid][0][2])==T.venue(r["course"]) and set(T.A.source_field(groups,rid))==set(expected)]
+            if len(source_ids)!=1:report["status"]="HELD_KAGGLE_FIELD_NOT_UNIQUE";continue
+            source=T.A.source_field(groups,source_ids[0]); updates=[]
+            for name,variants in source.items():
+                h=by[name];key=jumps_identity_key(h);hid=str(h["horse_id"])
+                if not all(jumps_identity_key(T.V.aid(x))==key and (T.blank(x[2]) or str(x[2])==hid) for x in variants):continue
+                updates.append((key,hid))
+            for key,hid in updates:index[key].add(hid)
+            report.update(status="VERIFIED_PREOFF_IDENTITIES",matched=len(updates),starters=len(expected),source_race_id=spec["source_race_id"],conflicting_or_missing=len(expected)-len(updates))
+        except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError) as exc:
+            report.update(status="HELD_SNAPSHOT_READ",error=type(exc).__name__)
+    T.dump(OUT/"pinned-declaration-identity-review.json",reports)
+    print("STAGE248_PINNED_DECLARATIONS",json.dumps(reports),flush=True)
+
 def reviewed_field_repairs(active, review):
     """Use only the exact independently reviewed fields for unresolved runners."""
     doc=T.read(DATA/("stage248-evidence-"+TARGET+".json"),{})
@@ -571,6 +623,8 @@ def reviewed_field_repairs(active, review):
     if TARGET=="2026-12-03":
         relevant={rid:gg for rid,gg in groups.items() if any(meta[rid][0][1]==r["date"] and T.venue(meta[rid][0][2])==T.venue(r["course"]) and set(T.A.source_field(groups,rid))==set(T.states(r["runners"])) for r in reviewed)}
         ids=jumps_identity_index(active,relevant)
+        if os.environ.get("STAGE248_TARGETED")=="true":
+            pinned_declaration_identities(reviewed,relevant,meta,ids)
         patched,filled=jumps_fill_source_ids(relevant,ids)
         groups.update(patched)
         print("STAGE248_REVIEWED_FIELD_VERIFIED_IDS",filled,flush=True)
