@@ -96,136 +96,63 @@ def monday_public_repairs(doc,active,remaining):
             print("STAGE248_MONDAY_DIRECT_HELD",json.dumps(held[-1]),flush=True)
     return actions,held
 
-def sweep(m,ev,active,ov):
-    started=time.monotonic()
-    index=T.read(DB/"stage248-monthly-source-index.json",{})
-    assert index.get("version")==135 and index.get("cutoff")==PREV and index.get("key"),"MISSING_VERIFIED_V135_INDEX"
-    byid={str(h["horse_id"]):h for h in active}
-    audit=W/"dec4-sweep-original";audit.mkdir(exist_ok=True)
-    run="47127066886";repo=os.environ["GITHUB_REPOSITORY"]
-    meta=json.loads(subprocess.check_output(["gh","api","repos/"+repo+"/actions/runs/"+run],text=True,timeout=30))
-    assert meta["conclusion"]=="success" and meta["head_branch"]=="main" and meta["path"]==".github/workflows/stage248-form-hpr.yml"
-    subprocess.run(["gh","run","download",run,"--repo",repo,"--name","stage248-form-report-"+TARGET,"--dir",str(audit)],check=True,timeout=60)
-    proof=T.read(audit/"state.json");assert proof["target"]==TARGET and proof["monthly_source_audit"]["status"]=="ALL_RUNNERS_AUDITED" and proof["monthly_source_audit"]["version"]==135
-    initial={v:T.read(audit/(v+"-pre-day-form-review.json")) for v in T.VIEWS}
-    initial_monthly={v:T.read(audit/(v+"-monthly-source-after.json")) for v in T.VIEWS}
-    assert all(len(rr)==proof["active_runners"] for rr in initial_monthly.values())
-    impact=C.defaultdict(set)
-    # Match the first targeted run's cache key where declarations are unchanged.
-    for v in T.VIEWS:
-        for r in initial[v]:
-            hid=str(r["horse_id"]);d=r.get("expected")
-            if hid in byid and R.gap(r) and d and d<PREV:impact[d].add(hid)
-        for r in initial_monthly[v]:
-            hid=str(r["horse_id"])
-            if hid in byid:
-                for x in r["missing_starts"]:
-                    if x["date"]<PREV:impact[x["date"]].add(hid)
 
-    def snapshot():
-        rr=R.reviews(active,ov,ev)
-        mm=R.monthly_compare(active,index)
-        return rr,mm
-    def worklist(rr,mm):
-        dated={v:[] for v in T.VIEWS};held=[];entries={}
+def sweep(m,ev,active,ov):
+    doc=T.read(DATA/("stage248-evidence-"+TARGET+".json"),{})
+    assert doc["target"]==TARGET and doc["repair_method"]=="stage246e_public_full_field_preoff_identity"
+    pairs={tuple(x) for x in doc["verified_pairs"]}
+    assert pairs and all(T.source_urls(e) and e.get("verified_by")=="external_review" for e in doc["fields"])
+    cards=[h for h in active if str(h["horse_id"]) in {hid for hid,d in pairs}]
+    index=T.read(DB/"stage248-monthly-source-index.json",{})
+    assert index.get("version")==135 and index.get("cutoff")==PREV
+    def audit():
+        rr=R.reviews(cards,[o for o in ov if str(o["horse_id"]) in {str(h["horse_id"]) for h in cards}],ev)
+        mm=R.monthly_compare(cards,index)
+        pending={v:[] for v in T.VIEWS}
         for v in T.VIEWS:
-            def add(r,d,reason,detail=None,action="REPAIR"):
-                hid=str(r["horse_id"]);k=(v,hid,d or "",reason,str((detail or {}).get("source_race_id","")))
-                entries[k]={"database":v,"horse":r["horse"],"horse_id":hid,"meeting":byid[hid].get("course"),"race_time":byid[hid].get("race_time"),"missing_date":d,"reason":reason,"details":detail or {},"action":action}
-            rec={str(r["horse_id"]):r for r in rr[v]}
+            byid={str(x["horse_id"]):x for x in rr[v]}
             seen=set()
-            for r in rr[v]:
-                if not R.gap(r):continue
-                d=r.get("expected");reason=r["status"]
-                repair=reason in ("MISSING_FORM","MISSING_EARLIER_FORM","MISSING_MONDAY_START") and bool(d and d<PREV)
-                add(r,d,reason,{"eligible_latest":r.get("eligible_latest"),"eligible_starts":r.get("eligible_starts"),"outside_events":r.get("outside_events",[]),"unmatched_same_name_events":r.get("unmatched_same_name_events")}, "REPAIR" if repair else "EXTERNAL_SCOPE_OR_IDENTITY_REVIEW")
-                if repair:
-                    k=(str(r["horse_id"]),d)
-                    if k not in seen:dated[v].append({**r,"status":"MISSING_FORM"});seen.add(k)
-            for x in mm[v]:
-                hid=str(x["horse_id"]);r=rec[hid]
-                for f in x["missing_starts"]:
-                    d=f["date"];add(r,d,"MISSING_MONTHLY_START",f,"REPAIR" if d<PREV else "PENDING_RESULT")
-                    k=(hid,d)
-                    if d<PREV and k not in seen:dated[v].append({**r,"expected":d,"status":"MISSING_FORM","monthly_candidate":True});seen.add(k)
-                for f in x["conflicts"]:add(r,f.get("date"),f["reason"],f,"EXTERNAL_CONFLICT_REVIEW")
-                if x.get("unresolved_identity_or_scope_rows"):
-                    add(r,None,"UNRESOLVED_SOURCE_IDENTITY_OR_SCOPE",{"source_rows":x["unresolved_identity_or_scope_rows"]},"EXTERNAL_SCOPE_OR_IDENTITY_REVIEW")
-            for r in rr[v]:
-                if r["status"]=="PENDING_SAME_DAY_RESULT":
-                    add(r,PREV,"PENDING_SAME_DAY_RESULT",{},"PENDING_RESULT")
-        return dated,list(entries.values())
-    def summary(rr,mm,entries):
-        gated=R.monthly_gate({v:[dict(r) for r in rows] for v,rows in rr.items()},mm)
-        gs={v:{str(r["horse_id"]) for r in rows if R.gap(r)} for v,rows in gated.items()}
-        return {"runners":len(active),"races":len({h["race_id"] for h in active}),"form_gaps":{v:len(ids) for v,ids in gs.items()},"unique_horses_with_form_gaps":len(set().union(*gs.values())),"monthly":{v:R.Monthly.summary(rows) for v,rows in mm.items()},"worklist_rows":len(entries)}
-    before,month_before=snapshot()
-    tasks,entries=worklist(before,month_before)
-    T.dump(OUT/"exact-gap-worklist-before.json",entries)
-    base_summary=summary(before,month_before,entries)
-    print("STAGE248_DEC4_SWEEP_BEFORE",json.dumps(base_summary),flush=True)
-    # Each invocation handles one bounded batch; the normal workflow uploads
-    # a verified encrypted checkpoint and report before dispatching its successor.
-    progress_path=DB/"stage248-dec4-sweep-progress.json"
-    progress=T.read(progress_path,{})
-    if progress.get("target")!=TARGET or progress.get("index_key")!=index["key"]:
-        progress={"target":TARGET,"index_key":index["key"],"batches":[],"processed":[],"attempted":[],"actions":[],"requests":[],"errors":[],"baseline":base_summary}
-    actions=list(progress["actions"]);requests=list(progress["requests"]);errors=list(progress["errors"])
-    batches=list(progress["batches"]);attempted={tuple(x) for x in progress["attempted"]}
-    processed={tuple(x) for x in progress["processed"]}
-    target_ids={str(r["horse_id"]) for rows in tasks.values() for r in rows}
-    # Reconstruct only explicitly reviewed cases, never run another unverified sweep.
-    verified_doc=T.read(DATA/("stage248-evidence-"+TARGET+".json"),{})
-    verified_pairs={tuple(x) for x in verified_doc.get("verified_pairs",[])}
-    assert verified_pairs and verified_doc.get("repair_method")=="stage246e_public_full_field_preoff_identity"
-    assert all(T.source_urls(e) and e.get("verified_by")=="external_review" for e in verified_doc["fields"])
-    remaining={v:[x for x in rows if (str(x["horse_id"]),x["expected"]) in verified_pairs] for v,rows in tasks.items()}
-    pairs={(str(x["horse_id"]),x["expected"]) for rows in remaining.values() for x in rows}
-    repair_key=T.digest({"method":verified_doc["repair_method"],"fields":verified_doc["fields"],"pairs":sorted(verified_pairs)})
-    if pairs and progress.get("last_public_repair_key")!=repair_key:
-        changed,req=monday_public_repairs(verified_doc,active,remaining)
-        actions+=changed;requests+=req;attempted|=pairs;processed|=pairs
-        progress["last_public_repair_key"]=repair_key
-        info={"batch":len(batches)+1,"method":"MONDAY_STAGE246E","horse_dates":sorted(pairs),"actions":len(changed),"requests":len(req),"status":"ATTEMPTED"}
-        batches.append(info)
-        T.dump(OUT/"monday-direct-repair.json",{"actions":changed,"held":req})
-        print("STAGE248_MONDAY_DIRECT_BATCH",json.dumps(info),flush=True)
+            for x in R.monthly_tasks(rr,mm)[v]:
+                k=(str(x["horse_id"]),x.get("expected"))
+                if k in pairs and R.gap(x) and k not in seen:
+                    pending[v].append(x);seen.add(k)
+        return pending,rr,mm
+    before,rr,mm=audit()
+    T.dump(OUT/"targeted-before.json",before)
+    print("STAGE248_TARGETED_BEFORE",json.dumps({v:len(x) for v,x in before.items()}),flush=True)
+    key=T.digest({"method":doc["repair_method"],"fields":doc["fields"],"pairs":sorted(pairs)})
+    # A changed implementation permits one new attempt; later identical evidence cannot loop.
+    progress=T.read(DB/"stage248-dec4-sweep-progress.json",{})
+    key=T.digest({"evidence":key,"implementation":"monday-lightweight-v1"})
+    if progress.get("last_lightweight_repair_key")==key:
+        actions=[];held=[{"reason":"UNCHANGED_EVIDENCE_PREVIOUSLY_ATTEMPTED"}]
     else:
-        print("STAGE248_MONDAY_DIRECT_NO_NEW_VERIFIED_EVIDENCE",json.dumps(sorted(pairs)),flush=True)
-    T.dump(OUT/"sweep-batches.json",batches)
-    final,monthly_final=snapshot();final_tasks,final_entries=worklist(final,monthly_final)
-    for x in final_entries:
-        pair=(x["horse_id"],x["missing_date"])
-        x["attempt_status"]="ATTEMPTED_STILL_HELD" if pair in attempted else "FAILED_ATTEMPT" if pair in processed else "NOT_ATTEMPTED" if x["action"]=="REPAIR" else "REQUIRES_SEPARATE_VALIDATION"
-    T.dump(OUT/"exact-gap-worklist-after.json",final_entries)
-    end_summary=summary(final,monthly_final,final_entries)
-    pending_pairs=sorted({(str(x["horse_id"]),x["expected"]) for rows in final_tasks.values() for x in rows})
-    failed_pairs=sorted({(str(x["horse_id"]),x["expected"]) for rows in final_tasks.values() for x in rows}&(processed-attempted))
-    # Preserve the exact progress ledger in the encrypted checkpoint. The
-    # controller stops after all eligible pairs have been attempted once.
-    max_batches=32
-    chain_next=False # successor requires new externally validated evidence
-    progress.update(batches=batches,processed=sorted(processed),attempted=sorted(attempted),actions=actions,requests=requests,errors=errors)
-    T.dump(progress_path,progress)
-    state={"target":TARGET,"result_day":PREV,"status":"EXACT_TARGETED_SWEEP_COMPLETE" if not pending_pairs else "EXACT_TARGETED_SWEEP_PARTIAL","scope":"EXACT_HORSE_DATE_WORKLIST","source_audit_run":int(run),
-        "before":progress["baseline"],"after":end_summary,"sweep_chain":True,"chain_next":chain_next,"chain_batch_limit":max_batches,"processed_horse_dates":len(processed),"failed_horse_dates":[{"horse_id":hid,"horse":byid[hid]["horse"],"date":d} for hid,d in failed_pairs],"batch_count":len(batches),"attempted_horse_dates":len(attempted),"unattempted_horse_dates":[{"horse_id":hid,"horse":byid[hid]["horse"],"date":d} for hid,d in pending_pairs],
-        "active_runners":len(active),"races":end_summary["races"],"form_gaps":end_summary["form_gaps"],"last_full_form_gaps":end_summary["form_gaps"],"form_gaps_current":True,
-        "form_actions":actions,"external_requests":requests,"external_errors":errors,"stage_errors":[],"monthly_source_audit":{"status":"REUSED_V135_INDEX_RECONCILED","version":135,"after":end_summary["monthly"]},
-        "hpr":{"status":"BLOCKED_PENDING_FULL_FORM_AND_INTAKE_AUDIT"},"checkpoint_status":"VERIFIED_PARTIAL","score_ready":False,"production_changed":False}
+        actions,held=monday_public_repairs(doc,cards,before)
+        progress["last_lightweight_repair_key"]=key
+    after,rr2,mm2=audit()
+    report={}
+    for v in T.VIEWS:
+        b={(str(x["horse_id"]),x["expected"]) for x in before[v]}
+        a={(str(x["horse_id"]),x["expected"]) for x in after[v]}
+        report[v]={"before":len(b),"after":len(a),"cleared":sorted(b-a),"remaining":sorted(a)}
+        with sqlite3.connect(DB/v/"candidate.sqlite") as c:
+            assert c.execute("pragma quick_check").fetchone()==("ok",) and not c.execute("pragma foreign_key_check").fetchone()
+    T.dump(OUT/"targeted-after.json",after)
+    T.dump(OUT/"monday-direct-repair.json",{"actions":actions,"held":held,"targeted":report})
+    T.dump(DB/"stage248-dec4-sweep-progress.json",progress)
+    print("STAGE248_TARGETED_RESULT",json.dumps({"targeted":report,"actions":actions,"held":held},default=str),flush=True)
     views={}
     for v in T.VIEWS:
         db=DB/v/"candidate.sqlite";ref=DB/v/"candidate-reference.csv"
         with sqlite3.connect(db) as c:
-            assert c.execute("pragma quick_check").fetchone()==("ok",) and not c.execute("pragma foreign_key_check").fetchone()
             d,n=c.execute("select max(race_date),count(*) from historical_races").fetchone()
             nr=c.execute("select count(*) from historical_runs").fetchone()[0]
             assert d<TARGET
         views[v]={"through":d,"races":n,"runners":nr,"database_sha256":T.sha(db),"reference_sha256":T.sha(ref)}
     new={**m,"target_exclusive":TARGET,"views":views,"candidate_hpr_sha256":T.sha(R.CAND) if R.CAND.is_file() else None,"monday_census_sha256":None,"monday_final_sha256":None,"production_changed":False}
     T.dump(DB/"manifest.json",new);T.dump(OUT/"checkpoint-manifest.json",new)
+    state={"target":TARGET,"result_day":PREV,"status":"TARGETED_PUBLIC_FIELD_REPAIR_CANDIDATE","scope":"TARGETED_ONLY_FULL_CENSUS_REQUIRED","targeted":report,"form_gaps_current":False,"score_ready":False,"production_changed":False,"chain_next":False,"hpr":{"status":"BLOCKED_PENDING_FULL_FORM_AND_INTAKE_AUDIT"}}
     T.dump(OUT/"state.json",state);T.dump(DB/"stage248-state.json",state)
-    T.dump(OUT/"form-review-requests.json",{v:[r for r in rr if R.gap(r)] for v,rr in R.monthly_gate(final,monthly_final).items()})
-    print("STAGE248_DEC4_SWEEP_FINAL",json.dumps({k:v for k,v in state.items() if k not in ("form_actions","external_requests")},default=str),flush=True)
 
 if __name__=="__main__":
     R.tomorrow_targeted_batch=sweep

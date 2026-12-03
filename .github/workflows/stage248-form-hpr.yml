@@ -4,14 +4,8 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/stage248-form-hpr.yml'
-      - 'scripts/stage248_form_hpr.py'
-      - 'scripts/stage248_monthly_source_audit.py'
-      - 'data/stage248-evidence-*.json'
-      - 'data/stage248-targeted-plan-*.json'
-  workflow_run:
-    workflows: ['Stage248 - Hourly all-discipline results reconciliation']
-    types: [completed]
-    branches: [main]
+      - 'scripts/stage248_dec4_exact_sweep.py'
+      - 'data/stage248-evidence-2026-12-04.json'
   workflow_dispatch:
     inputs:
       target_day:
@@ -23,24 +17,17 @@ on:
         required: false
         type: boolean
         default: false
-  schedule:
-    - cron: '12 11-23 * * *'
-      timezone: 'Europe/Dublin'
-    - cron: '47 19 * * *'
-      timezone: 'Europe/Dublin'
-    - cron: '17,47 20-23 * * *'
-      timezone: 'Europe/Dublin'
+  # Automatic recovery temporarily paused for Friday targeted reconciliation.
 permissions:
   contents: write # required to read private draft releases; no release mutation in this job
-  actions: write # dispatch the next exact sweep batch after its verified checkpoint is uploaded
+  actions: read # pinned checkpoint and pre-off evidence
 concurrency:
   group: stage248-form-hpr
   cancel-in-progress: false
 jobs:
   recover:
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 90
     env:
       GH_TOKEN: ${{ github.token }}
       PYTHONPATH: .:scripts
@@ -61,69 +48,27 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Confirm corrected recovery configuration
-        run: echo 'Stage248 v135 draft restore enabled; full-census audit required'
-      - name: Determine target and result dates
+      - name: Set Friday target and guard date
         run: |
           set -euo pipefail
-          day=$(TZ=Europe/Dublin date -d tomorrow +%F)
-          # Dec 3 manual recovery only: code/evidence pushes retain today's card
-          # even if a queued job starts after 09:00. Normal schedules unchanged.
-          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$(TZ=Europe/Dublin date +%F)" = 2026-12-03 ]; then day=2026-12-03; fi
-          if [ "$STAGE248_TARGETED" = true ]; then day=2026-12-03; fi
-          # Explicit next-day kickoff takes the normal rolling recovery path, not the Dec 3 targeted exception.
-          if [ "$GITHUB_EVENT_NAME" = push ] && [ "${{ startsWith(github.event.head_commit.message, 'Stage248 tomorrow kickoff:') }}" = true ]; then day=2026-12-04; fi
-          if [ -n "$REQUESTED_TARGET" ]; then day=$(python -c 'import datetime,os; print(datetime.date.fromisoformat(os.environ["REQUESTED_TARGET"]))'); fi
-          prev=$(date -u -d "$day -1 day" +%F)
-          echo "TARGET_DAY=$day" >> "$GITHUB_ENV"
-          echo "ASKED_DATE=$day" >> "$GITHUB_ENV"
-          echo "RESULT_DAY=$prev" >> "$GITHUB_ENV"
+          today=$(TZ=Europe/Dublin date +%F)
+          [[ "$today" == 2026-12-03 || "$today" == 2026-12-04 ]]
+          echo "TARGET_DAY=2026-12-04" >> "$GITHUB_ENV"
+          echo "ASKED_DATE=2026-12-04" >> "$GITHUB_ENV"
+          echo "RESULT_DAY=2026-12-03" >> "$GITHUB_ENV"
           mkdir -p stage239-work/{sealed,restored,evidence,prior} stage239-output stage248-intake
-      - name: Discover newest compatible private checkpoint and verified hourly intake
+      - name: Restore receipt from pinned verified checkpoint
         id: source
         run: |
           set -euo pipefail
-          # Select newest completed successful run with an actual receipt, never
-          # simply the latest green status. Prefer current target then prior target.
           w=stage239-work
-          chosen=false
-          for day in "$TARGET_DAY" "$RESULT_DAY"; do
-            gh api --paginate "repos/$GITHUB_REPOSITORY/actions/artifacts?name=stage248-form-report-$day&per_page=100" --jq '.artifacts[] | select(.expired==false) | [.workflow_run.id,.created_at] | @tsv' > "$RUNNER_TEMP/form-candidates.tsv"
-            sort -rk2 "$RUNNER_TEMP/form-candidates.tsv" > "$RUNNER_TEMP/form-sorted.tsv"
-            while read -r run stamp; do
-              test -n "$run" || continue
-              if ! gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .path==".github/workflows/stage248-form-hpr.yml"' >/dev/null; then continue; fi
-              rm -rf "$w/prior";mkdir -p "$w/prior"
-              if timeout 60s gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "stage248-form-report-$day" --dir "$w/prior" && test -s "$w/prior/checkpoint-receipt.json" && test -s "$w/prior/checkpoint-manifest.json"; then
-                chosen=true;break
-              fi
-            done < "$RUNNER_TEMP/form-sorted.tsv"
-            if [ "$chosen" = true ]; then break; fi
-          done
-          if [ "$chosen" = false ]; then
-            # One-time audited migration source; do not silently reuse on future dates.
-            test "$TARGET_DAY" = 2026-12-03
-            run=46866176656
-            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .path==".github/workflows/stage247-hpr-exceptions.yml" and .head_sha=="a425c70a6cb557c21d544c3e81aac9042dde7cb7"' >/dev/null
-            rm -rf "$w/prior";mkdir -p "$w/prior"
-            timeout 60s gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "stage247-recovery-$run" --dir "$w/prior"
-            jq -e '.source_run==46866176656 and .artifact_id==15598245292 and (.artifact_digest|sub("^sha256:";""))=="6596960571eff26719c2d05757c7674c6532ac5e3bfd05fbbcd122a65b30f88a"' "$w/prior/checkpoint-receipt.json" >/dev/null
-          fi
-          jq -e --arg t "$TARGET_DAY" --arg p "$RESULT_DAY" '.target_exclusive==$t or .target_exclusive==$p' "$w/prior/checkpoint-manifest.json" >/dev/null
+          run=47211205309
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .path==".github/workflows/stage248-form-hpr.yml"' >/dev/null
+          timeout 60s gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "stage248-form-report-2026-12-04" --dir "$w/prior"
+          jq -e '.source_run==47211205309 and .artifact_id==15778463100 and (.artifact_digest|sub("^sha256:";""))=="af1216bc57118ac50e3d3921bd31e946954178f3db5177e90e0bab9a65ead3f9"' "$w/prior/checkpoint-receipt.json" >/dev/null
+          jq -e '.target_exclusive=="2026-12-04"' "$w/prior/checkpoint-manifest.json" >/dev/null
           cp "$w/prior/checkpoint-manifest.json" "$w/evidence/manifest.json"
           cp "$w/prior/checkpoint-receipt.json" "$w/checkpoint-input-receipt.json"
-          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/artifacts?name=stage248-intake-$RESULT_DAY&per_page=100" --jq '.artifacts[] | select(.expired==false) | [.workflow_run.id,.created_at] | @tsv' > "$RUNNER_TEMP/intake-candidates.tsv"
-          sort -rk2 "$RUNNER_TEMP/intake-candidates.tsv" > "$RUNNER_TEMP/intake-sorted.tsv"
-          while read -r irun stamp; do
-            test -n "$irun" || continue
-            if ! gh api "repos/$GITHUB_REPOSITORY/actions/runs/$irun" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .path==".github/workflows/stage248-incremental-results.yml"' >/dev/null; then continue; fi
-            rm -rf stage248-intake;mkdir -p stage248-intake
-            if timeout 60s gh run download "$irun" --repo "$GITHUB_REPOSITORY" --name "stage248-intake-$RESULT_DAY" --dir stage248-intake && test -s stage248-intake/checkpoint.json && test -s stage248-intake/verified-results.json; then
-              echo "INTAKE_RUN=$irun" >> "$GITHUB_ENV";break
-            fi
-          done < "$RUNNER_TEMP/intake-sorted.tsv"
-          echo "SOURCE_RUN=$run" >> "$GITHUB_ENV"
-          echo "Verified checkpoint report from $run"
       - name: Install pinned dependencies and refresh declarations
         timeout-minutes: 6
         run: |
@@ -131,7 +76,7 @@ jobs:
           pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7' 'beautifulsoup4>=4.12,<5'
           python -m py_compile scripts/stage248_form_hpr.py
           timeout 150s python collect-racecards.py
-      - name: Restore encrypted verified history and HPR
+      - name: Restore encrypted history checkpoint (HPR unchanged)
         timeout-minutes: 30
         env:
           HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
@@ -153,19 +98,15 @@ jobs:
           mkdir -p -m 700 "$GNUPGHOME"
           cat "$w"/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$w/restored"
           rm -rf "$w/sealed"
-      - name: Audit pre-day form, repair exact gaps and incrementally replay HPR
+      - name: Reconcile verified fields and audit targeted horse dates only
         id: recovery
-        timeout-minutes: 100
+        timeout-minutes: 35
         env:
           HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
         run: |
           set -euo pipefail
-          if [ "$TARGET_DAY" = 2026-12-04 ] && [ -f data/stage248-evidence-2026-12-04.json ]; then
-            python -m py_compile scripts/stage248_dec4_exact_sweep.py
-            STAGE248_DEC4_RECONCILE=true python scripts/stage248_dec4_exact_sweep.py
-          else
-            python scripts/stage248_form_hpr.py
-          fi
+          python -m py_compile scripts/stage248_dec4_exact_sweep.py
+          STAGE248_DEC4_RECONCILE=true python scripts/stage248_dec4_exact_sweep.py
       - name: Encrypt and validate reusable private checkpoint
         if: steps.recovery.outcome == 'success'
         timeout-minutes: 16
@@ -219,16 +160,3 @@ jobs:
       - name: Remove restored private datasets
         if: always()
         run: rm -rf stage239-work "$RUNNER_TEMP/stage248-gnupg"
-      - name: Dispatch next exact recovery batch only after durable checkpoint
-        if: success() && steps.sealed.outcome == 'success' && steps.report.outcome == 'success'
-        continue-on-error: true
-        run: |
-          set -euo pipefail
-          if [ "$STAGE248_EXACT_SWEEP" != true ] || [ "$TARGET_DAY" != 2026-12-04 ]; then exit 0; fi
-          if jq -e '.target=="2026-12-04" and .sweep_chain==true and .chain_next==true and .batch_count < .chain_batch_limit and .score_ready==false' stage239-output/state.json >/dev/null; then
-            jq -e '.status=="ENCRYPTED_ACTIONS_ARTIFACT_SAVED" and .artifact_id>0 and (.artifact_digest|length)>0' stage239-output/checkpoint-receipt.json >/dev/null
-            gh workflow run stage248-form-hpr.yml --repo "$GITHUB_REPOSITORY" --ref main -f target_day=2026-12-04 -f exact_sweep=true
-            echo "NEXT_EXACT_BATCH_DISPATCHED_AFTER_VERIFIED_CHECKPOINT"
-          else
-            echo "EXACT_SWEEP_STOPPED: no unprocessed pairs, limit reached, or no batch progress"
-          fi
