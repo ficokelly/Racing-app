@@ -35,9 +35,43 @@ def monday_public_repairs(doc,active,remaining):
             clock=T.off(res);assert clock is not None
             cutoff=D.datetime.combine(D.date.fromisoformat(day),D.time(clock//60,clock%60),ZoneInfo("Europe/Dublin"))
             archive=T.read(DATA/"racing-results"/(day+".json"),{}).get("results",[])
-            matches=[x for x in archive if T.S.trusted(x) and A.keycourse(x.get("course"))==A.keycourse(course) and T.off(x)==clock and set(T.states(x["runners"]))==set(st)]
-            assert len(matches)==1,"NO_UNIQUE_ARCHIVED_FINAL_FIELD"
-            actual=matches[0];oldst=T.states(actual["runners"])
+            pin=evidence.get("pinned_archive")
+            if pin:
+                # The public result was checked against BOTH the current
+                # repository archive and Stage178 settlement before queueing.
+                # Independently re-read the immutable archive and exact
+                # declaration/settlement here. No name-only or ambiguous merge.
+                assert pin["path"]=="data/racing-results/"+day+".json"
+                assert len(pin["commit"])==40
+                def unique_outcomes(rows):
+                    out={}
+                    for h in rows:
+                        k=V.n(h["horse"]);v=S.state(h)
+                        if v[0]=="NR":continue
+                        if k in out:
+                            assert pin.get("allow_exact_duplicate_rows") and out[k]==v,"DUPLICATE_ARCHIVE_OUTCOME_CONFLICT"
+                        out[k]=v
+                    return out
+                def exact_archive(rows):
+                    out=[]
+                    for x in rows:
+                        if x.get("status")!="final" or A.keycourse(x.get("course"))!=A.keycourse(course) or T.off(x)!=clock:continue
+                        if pin.get("race_id") and x.get("race_id")!=pin["race_id"]:continue
+                        if unique_outcomes(x["runners"])==st:out.append(x)
+                    assert len(out)==1,"NO_UNIQUE_PINNED_FULL_ARCHIVE"
+                    return out[0]
+                pinned=gh(["-H","Accept: application/vnd.github.raw+json","repos/"+repo+"/contents/"+pin["path"]+"?ref="+pin["commit"]])
+                actual=exact_archive(archive)
+                assert V.digest(actual)==V.digest(exact_archive(pinned["results"])),"PINNED_ARCHIVE_FIELD_CHANGED"
+                identity=evidence["pinned_identity"]
+                ledger=T.read(DATA/"stage178-history-evidence"/(day+".json"),{})
+                ee=[x for x in ledger.get("races",[]) if x.get("source_commit")==identity["commit"] and x.get("source_asof")==identity["source_asof"] and x.get("key")==[day,A.keycourse(course),res["race_time"]] and all(h.get("race_id")==identity["race_id"] for h in x.get("declared_field",[]))]
+                assert len(ee)==1 and T.states(ee[0]["settlement"]["starters"])==st,"PINNED_SETTLEMENT_MISMATCH"
+                oldst=unique_outcomes(actual["runners"])
+            else:
+                matches=[x for x in archive if T.S.trusted(x) and A.keycourse(x.get("course"))==A.keycourse(course) and T.off(x)==clock and set(T.states(x["runners"]))==set(st)]
+                assert len(matches)==1,"NO_UNIQUE_ARCHIVED_FINAL_FIELD"
+                actual=matches[0];oldst=T.states(actual["runners"])
             reviewed_unknown={V.n(n) for n in evidence.get("archive_unknown_finish_verified",[])}
             from urllib.parse import urlparse
             if reviewed_unknown:
@@ -171,8 +205,8 @@ def sweep(m,ev,active,ov):
     cards=[h for h in active if str(h["horse_id"]) in {hid for hid,d in pairs}]
     index=T.read(DB/"stage248-monthly-source-index.json",{})
     assert index.get("version")==135 and index.get("cutoff")==PREV
-    def audit():
-        rr=R.reviews(cards,[o for o in ov if str(o["horse_id"]) in {str(h["horse_id"]) for h in cards}],ev)
+    def audit(review_ev=ev):
+        rr=R.reviews(cards,[o for o in ov if str(o["horse_id"]) in {str(h["horse_id"]) for h in cards}],review_ev)
         mm=R.monthly_compare(cards,index)
         pending={v:[] for v in T.VIEWS}
         for v in T.VIEWS:
@@ -183,7 +217,9 @@ def sweep(m,ev,active,ov):
                 if k in pairs and R.gap(x) and k not in seen:
                     pending[v].append(x);seen.add(k)
         return pending,rr,mm
-    before,rr,mm=audit()
+    scope_case=batch["method"]=="scope_review"
+    before_ev={**ev,"scope":[x for x in ev.get("scope",[]) if (str(x["horse_id"]),x.get("date")) not in pairs]} if scope_case else ev
+    before,rr,mm=audit(before_ev)
     T.dump(OUT/"targeted-before.json",before)
     print("STAGE248_TARGETED_BEFORE",json.dumps({v:len(x) for v,x in before.items()}),flush=True)
     key=T.digest({"method":doc["repair_method"],"fields":doc["fields"],"pairs":sorted(pairs)})
@@ -193,7 +229,17 @@ def sweep(m,ev,active,ov):
     if progress.get("last_lightweight_repair_key")==key:
         actions=[];held=[{"reason":"UNCHANGED_EVIDENCE_PREVIOUSLY_ATTEMPTED"}]
     else:
-        actions,held=monday_public_repairs(doc,cards,before)
+        if scope_case:
+            actions=[];held=[]
+            for h in cards:
+                es=[x for x in doc["scope"] if (str(x["horse_id"]),x["date"]) in pairs and x["horse_id"]==h["horse_id"]]
+                if len(es)!=1 or not T.source_urls(es[0]) or es[0].get("verified_by")!="external_review" or not es[0].get("earlier_rules_reviewed") or T.V.n(es[0]["horse"])!=T.V.n(h["horse"]) or any(not h.get(k) or T.E.parent(h[k])!=T.E.parent(es[0][k]) for k in ("sire","dam")):
+                    held.append({"horse_id":h["horse_id"],"reason":"SCOPE_IDENTITY_OR_EVIDENCE_CONFLICT"})
+                else:
+                    actions.append({"horse_id":h["horse_id"],"status":"VERIFIED_SCOPE_EVIDENCE","classification":es[0]["classification"],"date":es[0]["date"],"sources":es[0]["sources"]})
+            assert not held,"SCOPE_IDENTITY_CONFLICT"
+        else:
+            actions,held=monday_public_repairs(doc,cards,before)
         progress["last_lightweight_repair_key"]=key
     after,rr2,mm2=audit()
     report={}
