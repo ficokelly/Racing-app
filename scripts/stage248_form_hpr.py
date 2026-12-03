@@ -406,9 +406,9 @@ def jumps_reconcile_metadata(db,ref,data,key):
     status=T.merge_field(db,ref,(adjusted,runs,title,raw))
     return status,{"sources":sources,"preserved_existing_metadata":True}
 
-def jumps_monthly_merge(active,monthly,source,version):
+def jumps_monthly_merge(active,monthly,source,version,allowed_courses=None):
     assert TARGET=="2026-12-03" and version==135
-    cards={str(x["horse_id"]):x for x in active if x.get("course") in JUMPS_PRIORITY}
+    cards={str(x["horse_id"]):x for x in active if x.get("course") in (allowed_courses or JUMPS_PRIORITY)}
     assert cards,"EMPTY_JUMPS_CENSUS"
     wanted={v:C.defaultdict(dict) for v in T.VIEWS}
     for v in T.VIEWS:
@@ -589,7 +589,7 @@ def pinned_declaration_identities(reviewed,groups,meta,index):
             by={T.V.n(h["horse"]):h for h in declared[0] if T.V.n(h["horse"]) in expected}
             if not all(jumps_identity_key(h) and h.get("horse_id") for h in by.values()) or len({str(h["horse_id"]) for h in by.values()})!=len(by):
                 report["status"]="HELD_DECLARATION_IDENTITY";continue
-            source_ids=[rid for rid in groups if str(meta[rid][0][10])==str(spec["source_race_id"]) and meta[rid][0][1]==day and T.venue(meta[rid][0][2])==T.venue(r["course"]) and set(T.A.source_field(groups,rid))==set(expected)]
+            source_ids=[rid for rid in groups if (not spec.get("source_race_id") or str(meta[rid][0][10])==str(spec["source_race_id"])) and meta[rid][0][1]==day and T.venue(meta[rid][0][2])==T.venue(r["course"]) and set(T.A.source_field(groups,rid))==set(expected)]
             if len(source_ids)!=1:report["status"]="HELD_KAGGLE_FIELD_NOT_UNIQUE";continue
             source=T.A.source_field(groups,source_ids[0]); updates=[]
             for name,variants in source.items():
@@ -597,7 +597,7 @@ def pinned_declaration_identities(reviewed,groups,meta,index):
                 if not all(jumps_identity_key(T.V.aid(x))==key and (T.blank(x[2]) or str(x[2])==hid) for x in variants):continue
                 updates.append((key,hid))
             for key,hid in updates:index[key].add(hid)
-            report.update(status="VERIFIED_PREOFF_IDENTITIES",matched=len(updates),starters=len(expected),source_race_id=spec["source_race_id"],conflicting_or_missing=len(expected)-len(updates))
+            report.update(status="VERIFIED_PREOFF_IDENTITIES",matched=len(updates),starters=len(expected),source_race_id=str(meta[source_ids[0]][0][10]),conflicting_or_missing=len(expected)-len(updates))
         except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError) as exc:
             report.update(status="HELD_SNAPSHOT_READ",error=type(exc).__name__)
     T.dump(OUT/"pinned-declaration-identity-review.json",reports)
@@ -893,14 +893,30 @@ def targeted_repair(m,ev,active,ov):
     assert TARGET==plan["target"]=="2026-12-03" and plan["schema"]=="stage248-targeted-v1"
     ids={str(x["horse_id"]):x["expected"] for x in plan["horses"]}
     assert ids and len(ids)<=12 and all(D.date.fromisoformat(d)<D.date.fromisoformat(PREV) for d in ids.values())
-    selected=[r for r in active if str(r["horse_id"]) in ids]
-    scoped_overlap=[x for x in ov if str(x["horse_id"]) in ids]
+    aw_only=plan.get("mode")=="aw_batch"
+    aw_courses={"Chelmsford (AW)","Southwell (AW)"}
+    selected=[r for r in active if r.get("course") in aw_courses] if aw_only else [r for r in active if str(r["horse_id"]) in ids]
+    selected_ids={str(r["horse_id"]) for r in selected}
+    scoped_overlap=[x for x in ov if str(x["horse_id"]) in selected_ids]
     before=reviews(selected,scoped_overlap,ev) if selected else {v:[] for v in T.VIEWS}
     # Scope the existing verified-field repair to explicit horse/date pairs.
     # Do not silently process older unrelated evidence or retry all jumps.
-    tasks={v:[r for r in rr if r.get("expected")==ids[str(r["horse_id"])] and gap(r)] for v,rr in before.items()}
+    tasks={v:[r for r in rr if str(r["horse_id"]) in ids and r.get("expected")==ids[str(r["horse_id"])] and gap(r)] for v,rr in before.items()}
     if plan.get("mode")=="existing_reference_only":
         actions,requests=targeted_reference_repairs(plan,selected),[]
+    elif aw_only and selected:
+        # Use the verified audit as a worklist, not proof of current coverage.
+        audit=W/"aw-last-full-audit";audit.mkdir(exist_ok=True)
+        run=str(plan["audit_run"])
+        meta=json.loads(subprocess.check_output(["gh","api","repos/"+os.environ["GITHUB_REPOSITORY"]+"/actions/runs/"+run],text=True,timeout=30))
+        assert meta["conclusion"]=="success" and meta["head_branch"]=="main" and meta["path"]==".github/workflows/stage248-form-hpr.yml"
+        subprocess.run(["gh","run","download",run,"--repo",os.environ["GITHUB_REPOSITORY"],"--name","stage248-form-report-"+TARGET,"--dir",str(audit)],check=True,timeout=60)
+        proof=T.read(audit/"state.json");assert proof["target"]==TARGET and proof["monthly_source_audit"]["status"]=="ALL_RUNNERS_AUDITED" and proof["monthly_source_audit"]["version"]==135
+        worklist={v:[x for x in T.read(audit/(v+"-monthly-source-after.json")) if str(x["horse_id"]) in selected_ids] for v in T.VIEWS}
+        src=retained_kaggle_source();assert (W/"retained-kaggle"/"verified").read_text().endswith("/135")
+        actions,requests=reviewed_field_repairs(selected,tasks)
+        actions+=jumps_monthly_merge(selected,worklist,src,135,aw_courses)
+        T.dump(OUT/"aw-targeted-worklist.json",{v:[{"horse":x["horse"],"horse_id":x["horse_id"],"missing_starts":x["missing_starts"]} for x in rr if x["missing_starts"]] for v,rr in worklist.items()})
     else:
         actions,requests=reviewed_field_repairs(selected,tasks) if selected else ([],[])
     after=reviews(selected,scoped_overlap,ev) if selected else {v:[] for v in T.VIEWS}
@@ -908,7 +924,7 @@ def targeted_repair(m,ev,active,ov):
     target_gaps={v:sum(gap(r) for r in rr) for v,rr in after.items()}
     prior=T.read(W/"prior/state.json",{})
     last_full=prior.get("last_full_form_gaps",prior.get("form_gaps"))
-    state={"target":TARGET,"result_day":PREV,"status":"TARGETED_FORM_REPAIR_ONLY","scope":"EXPLICIT_HORSES_AND_DATES",
+    state={"target":TARGET,"result_day":PREV,"status":"TARGETED_FORM_REPAIR_ONLY","scope":"AW_ONLY_RECENT_AND_AUDITED_CAREER_GAPS" if aw_only else "EXPLICIT_HORSES_AND_DATES",
         "targeted_before":{v:sum(gap(r) for r in rr) for v,rr in before.items()},"targeted_after":target_gaps,
         "targeted_readback":readback,"targeted_horses_not_active":sorted(set(ids)-{str(r["horse_id"]) for r in selected}),
         "last_full_form_gaps":last_full,"form_gaps":last_full,"form_gaps_current":False,
