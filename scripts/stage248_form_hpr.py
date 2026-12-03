@@ -886,6 +886,130 @@ def targeted_reference_repairs(plan,selected):
             action.update(status="VERIFIED_EXISTING_RULES_REFERENCE",sources=case["sources"],existing_field_sha256=T.digest(full))
     return report
 
+
+def aw_exact_remaining_fields(active, review):
+    """Dec 3 only: independently reviewed final results + immutable provider IDs.
+    Repair exact existing references or merge complete fields, no Kaggle download.
+    All nonblank historical values and conflict gates remain authoritative."""
+    assert TARGET=="2026-12-03"
+    specs=[
+        ("2026-11-26","Chelmsford (AW)","18:00","950412","fbbc5f24da1f0910c17d8c9eb08bed8cb163cfc0","hrs_17391389505","Class 5",
+         ["2/1","66/1","5/2","3/1","7/1","7/1","66/1"],
+         ["Billy Loughnane","Kieran O'Neill","Hector Crouch","David Egan","Paddy Bradley","Ethan Tindall(5)","Charles Bishop"]),
+        ("2026-11-26","Chelmsford (AW)","20:00","950416","fbbc5f24da1f0910c17d8c9eb08bed8cb163cfc0","hrs_48112323","Class 5",
+         ["15/2","14/1","14/1","12/1","13/8","3/1","7/2","100/1"],
+         ["Laura Pearson","Chloe Lyons(7)","Billy Loughnane","William Carver","Marco Ghiani","David Egan","Rose Dawes(3)","John Egan"]),
+        ("2026-11-04","Nottingham","12:15","947464","a5598d7b0c0789f4003b80c28c5fe6281216746f","hrs_17394897114","Class 4",
+         ["4/11","9/1","25/1","4/1"],
+         ["Sean Levey","Clifford Lee","George Downing","Josephine Gordon"]),
+        ("2026-10-09","Kempton (AW)","18:15","942527",None,"hrs_65451645","Class 4",
+         ["4/1","4/5","12/1","16/1","11/4","28/1","150/1","200/1","100/1","250/1"],
+         ["David Probert","Billy Loughnane","Charles Bishop","Alec Voikhansky","Callum Shepherd","Sean Levey","Taylor Fisher","Kieren Fox","William Carson","Joe Leavy"])
+    ]
+    doc=T.read(DATA/("stage248-evidence-"+TARGET+".json"),{})
+    cards={str(h["horse_id"]):h for h in active}
+    wanted={str(r["horse_id"]) for rr in review.values() for r in rr if gap(r)}
+    report=[];requests=[];snapshots={}
+    for day,course,off,raw,pin,hid,klass,prices,jockeys in specs:
+        if hid not in wanted or hid not in cards:continue
+        try:
+            clock=T.off({"race_time":off})
+            evidence=[e for e in doc.get("fields",[]) if e.get("date")==day and e.get("verified_by")=="external_review" and T.source_urls(e) and T.venue(e["result"]["course"])==T.venue(course) and T.off(e["result"])==clock]
+            assert len(evidence)==1,"EXACT_REVIEW_NOT_UNIQUE"
+            result=T.external_field(evidence[0]);expected=T.states(result["runners"])
+            ordered=sorted(expected,key=lambda k:expected[k][1])
+            assert len(ordered)==len(prices)==len(jockeys) and all(expected[k]==("FINISHED",i) for i,k in enumerate(ordered,1)),"FIELD_ORDER"
+            archive=T.read(DATA/"racing-results"/(day+".json"),{}).get("results",[])
+            matching=[a for a in archive if T.venue(a.get("course"))==T.venue(course) and T.off(a)==clock and T.states(a.get("runners",[]))==expected]
+            assert len(matching)==1,"FINAL_ARCHIVE_MISMATCH"
+            final=matching[0];af={T.V.n(h["horse"]):h for h in final["runners"] if T.S.state(h)[0]!="NR"}
+            if pin:
+                if pin not in snapshots:
+                    snapshots[pin]=json.loads(subprocess.check_output(["gh","api","-H","Accept: application/vnd.github.raw+json","repos/"+os.environ["GITHUB_REPOSITORY"]+"/contents/data/racecards.json?ref="+pin],text=True,timeout=60))
+                snap=snapshots[pin]
+                assert D.datetime.fromisoformat(snap["collected_at"].replace("Z","+00:00"))<D.datetime.fromisoformat(day+"T"+off+":00+00:00"),"NOT_PREOFF"
+                grouped=C.defaultdict(list)
+                for h in snap["runners"]:
+                    if h.get("date")==day and T.venue(h.get("course"))==T.venue(course) and T.off(h)==clock and h.get("race_id"):grouped[h["race_id"]].append(h)
+                candidates=[rr for rr in grouped.values() if set(expected)<={T.V.n(h["horse"]) for h in rr} and len({T.V.n(h["horse"]) for h in rr})==len(rr)]
+                assert len(candidates)==1,"DECLARATION_NOT_UNIQUE"
+                rr=candidates[0];first=rr[0];source=str(first["race_id"])
+                assert all(str(h.get(k))==str(first.get(k)) for h in rr for k in ("course","type","surface","distance_f","going","race_name")),"DECLARATION_METADATA_CONFLICT"
+                by={T.V.n(h["horse"]):h for h in rr if T.V.n(h["horse"]) in expected}
+                # Extra declared horse must be explicitly scratched in final result.
+                assert {T.V.n(h["horse"]) for h in rr}-set(expected)=={T.V.n(h["horse"]) for h in final["runners"] if T.S.state(h)[0]=="NR"},"UNVERIFIED_NONRUNNER"
+                meta=(first["type"],first["surface"],T.I.number(first["distance_f"]),first["going"],first["race_name"])
+            else:
+                by=af;source=str(final["race_id"])
+                meta=(final["type"],final["surface"],T.I.number(str(final["dist_f"]).rstrip("fF")),final["going"],final["race_name"])
+            assert source.startswith("rac_") and len(by)==len(expected) and set(by)==set(expected),"FIELD_IDENTITY"
+            assert all(jumps_identity_key(h) and h.get("horse_id") and h.get("trainer") and h.get("jockey") for h in by.values()),"INCOMPLETE_IDENTITY"
+            assert len({h["horse_id"] for h in by.values()})==len(by),"DUPLICATE_ID"
+            assert sum(str(h["horse_id"])==hid and T.E.exact(cards[hid],h) for h in by.values())==1,"CURRENT_TARGET_IDENTITY"
+            def person(x):return re.sub(r"[^a-z]","",str(x).lower())
+            rid="stage248-aw:"+day+":"+hashlib.sha256(source.encode()).hexdigest()[:24]
+            race=[rid,day,course,meta[0],meta[1],meta[2],meta[3],klass,"STAGE248_EXACT_FINAL_FIELD"]
+            rows=[]
+            for n,price,jockey in zip(ordered,prices,jockeys):
+                h=by[n];a=af[n]
+                assert person(h["jockey"])==person(jockey),"ACTUAL_JOCKEY_CONFLICT"
+                sp=T.S.M.sp_decimal(price)
+                assert not a.get("sp") or T.S.M.sp_decimal(a["sp"])==sp,"ARCHIVED_PRICE_CONFLICT"
+                key=str(h["horse_id"])
+                rows.append([rid,"id:"+key,key,h["horse"],T.I.normname(h["horse"]),None,None,expected[n][1],"FINISHED",h["trainer"],h["jockey"],T.I.number(h.get("ofr") or h.get("or")),T.I.weight_lbs(h.get("lbs") or h.get("weight_lbs") or h.get("weight")),sp,T.I.number(h.get("draw")),T.I.number(h.get("age")),h.get("sex"),h["sire"],h["dam"],None,None,None,None])
+            data=(race,rows,meta[4],raw)
+            assert T.valid_field(data),"INVALID_RECONSTRUCTED_FIELD"
+            for v in T.VIEWS:
+                db=DB/v/"candidate.sqlite";ref=DB/v/"candidate-reference.csv";refs=T.refmap(ref)
+                action={"view":v,"route":"AW_EXACT_ARCHIVED_FINAL_AND_IDENTITY","date":day,"course":course,"horse_id":hid,"source_race_id":raw,"declaration_commit":pin,"evidence":evidence[0]["sources"]}
+                report.append(action)
+                # Existing field: if all starters/outcomes and identities match,
+                # restore a missing/ineligible reference without replacing data.
+                matches=[];overlap=[]
+                with sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True) as c:
+                    for oid,co in c.execute("select id,course from historical_races where race_date=?",(day,)):
+                        if T.venue(co)!=T.venue(course):continue
+                        oldrace,oldrows=T.get_full(c,oid);oldrows=[x for x in oldrows if T.V.st(x)[0]!="NR"]
+                        names={T.V.n(x[3]) for x in oldrows}
+                        if not names or not names&set(expected):continue
+                        overlap.append(oid)
+                        if len(names)!=len(oldrows) or names!=set(expected):continue
+                        if any(T.V.st(x)!=expected[T.V.n(x[3])] or not T.E.exact(T.V.aid(x),by[T.V.n(x[3])]) for x in oldrows):continue
+                        matches.append((oid,oldrace,oldrows))
+                if len(matches)==1 and len(overlap)==1:
+                    oid,oldrace,oldrows=matches[0];oldref=refs.get(oid)
+                    if oldref and T.eligible_ref(oldref):
+                        action["status"]="EXISTING_ELIGIBLE_FIELD";continue
+                    if oldref and (oldref.get("date") not in ("",None,day) or (oldref.get("course") and T.venue(oldref["course"])!=T.venue(course)) or str(oldref.get("region_scope") or "").upper() not in ("","UNKNOWN","UNCLASSIFIED","GB") or "pointtopoint" in T.V.n(oldref.get("race_name"))):
+                        action["status"]="HELD_EXISTING_REFERENCE_CONFLICT";continue
+                    if not all(oldrace[i] for i in (3,4,5,6)) or T.V.n(oldrace[3])!="flat":
+                        action["status"]="HELD_EXISTING_METADATA";continue
+                    fields,_=T.V.refs(ref)
+                    if oldref:
+                        tmp=ref.with_suffix(".aw-tmp")
+                        with ref.open(encoding="utf-8-sig",newline="") as f,tmp.open("w",encoding="utf8",newline="") as o:
+                            rd=csv.DictReader(f);wr=csv.DictWriter(o,fieldnames=rd.fieldnames);wr.writeheader()
+                            for row in rd:
+                                if row["stage2_race_id"]==oid:
+                                    row["region_scope"]="GB"
+                                    if not row.get("race_name"):row["race_name"]=meta[4]
+                                wr.writerow(row)
+                        tmp.replace(ref)
+                    else:
+                        T.V.write_refs(ref,fields,[{"stage2_race_id":oid,"date":day,"course":oldrace[2],"race_type":oldrace[3],"race_name":meta[4],"region_scope":"GB","source_race_id":raw}])
+                    assert T.eligible_ref(T.refmap(ref)[oid])
+                    action["status"]="REPAIRED_EXACT_EXISTING_REFERENCE"
+                elif overlap:
+                    # Do not insert a second field if existing same-day rows conflict.
+                    action["status"]="HELD_EXISTING_FIELD_OVERLAP";action["matches"]=len(matches)
+                else:
+                    action["status"]=T.merge_field(db,ref,data)
+        except (AssertionError,KeyError,ValueError,TypeError,OSError,subprocess.SubprocessError) as exc:
+            requests.append({"horse_id":hid,"date":day,"course":course,"reason":str(exc) or type(exc).__name__})
+    T.dump(OUT/"aw-exact-field-repairs.json",{"actions":report,"requests":requests})
+    print("STAGE248_AW_EXACT_FIELDS",json.dumps({"actions":report,"requests":requests}),flush=True)
+    return report,requests
+
 def targeted_repair(m,ev,active,ov):
     # This path deliberately does NOT certify whole-card form or HPR. The
     # rolling workflow must subsequently run the full census/intake gate.
@@ -904,6 +1028,8 @@ def targeted_repair(m,ev,active,ov):
     tasks={v:[r for r in rr if str(r["horse_id"]) in ids and r.get("expected")==ids[str(r["horse_id"])] and gap(r)] for v,rr in before.items()}
     if plan.get("mode")=="existing_reference_only":
         actions,requests=targeted_reference_repairs(plan,selected),[]
+    elif aw_only and selected and TARGET=="2026-12-03":
+        actions,requests=aw_exact_remaining_fields(selected,before)
     elif aw_only and selected:
         # Use the verified audit as a worklist, not proof of current coverage.
         audit=W/"aw-last-full-audit";audit.mkdir(exist_ok=True)
