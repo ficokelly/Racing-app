@@ -92,7 +92,10 @@ def monday_public_repairs(doc,active,remaining):
             assert T.valid_field(data),"INVALID_RECONSTRUCTED_FIELD"
             for v in T.VIEWS:
                 db=DB/v/"candidate.sqlite";ref=DB/v/"candidate-reference.csv"
-                status=T.merge_field(db,ref,data)
+                if doc.get("batch_method")=="existing_exact_reference":
+                    status=existing_reference_repair(db,ref,data,detail,evidence)
+                else:
+                    status=T.merge_field(db,ref,data)
                 actions.append({**detail,"view":v,"route":"MONDAY_STAGE246E_DIRECT_PUBLIC_FIELD","race_id":rid,"source_race_id":raw,"status":status,"archive_sha256":V.digest(actual),"identity_proof":proof,"candidate_sha256":V.digest(data)})
             print("STAGE248_MONDAY_DIRECT_FIELD",json.dumps(actions[-len(T.VIEWS):],default=str),flush=True)
         except (AssertionError,KeyError,TypeError,ValueError,OSError,RuntimeError,subprocess.SubprocessError) as e:
@@ -101,10 +104,69 @@ def monday_public_repairs(doc,active,remaining):
     return actions,held
 
 
+
+def existing_reference_repair(db,ref,data,detail,evidence):
+    # Monday B/C: exact full existing field, never insert a duplicate or overwrite
+    # a nonempty contradictory outcome. Repair missing/unclassified Rules reference
+    # only if independently confirmed as a Rules race and identity is exact.
+    import csv
+    race,runs,title,raw=data
+    wanted={T.V.n(x[3]):x for x in runs}
+    states={k:T.V.st(x) for k,x in wanted.items()}
+    with sqlite3.connect(db) as c:
+        matches=[]
+        for rid,course in c.execute("select id,course from historical_races where race_date=?",(race[1],)):
+            if T.venue(course)!=T.venue(race[2]):continue
+            rr,uu=T.get_full(c,rid)
+            by={T.V.n(x[3]):x for x in uu if T.V.st(x)[0]!="NR"}
+            if len(by)!=sum(T.V.st(x)[0]!="NR" for x in uu) or set(by)!=set(wanted):continue
+            if any(T.V.st(x)!=states[k] or not T.E.exact(T.V.aid(x),T.V.aid(wanted[k])) or T.V.conflict(T.V.aid(x),T.V.aid(wanted[k])) for k,x in by.items()):continue
+            matches.append((rid,rr,by))
+        if len(matches)!=1:
+            print("STAGE248_EXACT_EXISTING_MATCH_HELD",json.dumps({"view":db.parent.name,"count":len(matches),"detail":detail}),flush=True)
+            return "HELD_NO_UNIQUE_EXACT_EXISTING_FIELD"
+        rid,old,by=matches[0]
+        oldref=T.refmap(ref).get(rid)
+        diff={str(i):{"old":old[i],"verified":race[i]} for i in range(3,8) if str(old[i])!=str(race[i])}
+        print("STAGE248_EXISTING_FIELD_DIFFERENCES",json.dumps({"view":db.parent.name,"race_id":rid,"differences":diff,"reference":oldref},default=str),flush=True)
+        if T.V.n(old[3]).lower()!=T.V.n(race[3]).lower() or T.R.region(old[2])!="GB":
+            return "HELD_EXISTING_RACE_TYPE_OR_REGION_CONFLICT"
+        if oldref and (oldref.get("date") not in ("",None,race[1]) or (oldref.get("course") and T.venue(oldref["course"])!=T.venue(race[2])) or "pointtopoint" in T.V.n(oldref.get("race_name")).lower() or oldref.get("region_scope","").upper() not in ("","GB","UNKNOWN","UNCLASSIFIED")):
+            return "HELD_EXISTING_REFERENCE_CONFLICT"
+        # Preserve nonblank historical metadata; differing representation of the
+        # verified conditions does not prevent adding the missing Rules reference.
+        if oldref and T.eligible_ref(oldref):return "HELD_REFERENCE_ALREADY_ELIGIBLE_REVIEW_METADATA"
+        entry={"stage2_race_id":rid,"date":race[1],"course":old[2],"race_type":old[3],"race_name":title,"region_scope":"GB","source_race_id":raw}
+        if not oldref:
+            fields,_=T.V.refs(ref);T.V.write_refs(ref,fields,[entry])
+        else:
+            tmp=ref.with_suffix(".tmp")
+            with ref.open(encoding="utf-8-sig",newline="") as f,tmp.open("w",encoding="utf8",newline="") as o:
+                rd=csv.DictReader(f);wr=csv.DictWriter(o,fieldnames=rd.fieldnames);wr.writeheader()
+                for row in rd:
+                    if row["stage2_race_id"]==rid:
+                        row["region_scope"]="GB"
+                        for k in ("race_name","source_race_id"):
+                            if not row.get(k):row[k]=entry[k]
+                    wr.writerow(row)
+            tmp.replace(ref)
+        assert T.eligible_ref(T.refmap(ref)[rid])
+        assert c.execute("pragma quick_check").fetchone()==("ok",) and not c.execute("pragma foreign_key_check").fetchone()
+        return "VERIFIED_EXISTING_RULES_REFERENCE"
+
 def sweep(m,ev,active,ov):
     doc=T.read(DATA/("stage248-evidence-"+TARGET+".json"),{})
     assert doc["target"]==TARGET and doc["repair_method"]=="stage246e_public_full_field_preoff_identity"
-    pairs={tuple(x) for x in doc["verified_pairs"]}
+    progress=T.read(DB/"stage248-dec4-sweep-progress.json",{})
+    completed=set(progress.get("completed_queue_ids",[]))
+    queue=doc.get("queue",[])
+    assert len({q["id"] for q in queue})==len(queue),"DUPLICATE_QUEUE_ID"
+    batch=next((q for q in queue if q["id"] not in completed),None)
+    assert batch,"NO_NEW_VERIFIED_BATCH"
+    doc["batch_method"]=batch["method"]
+    pairs={tuple(x) for x in batch["pairs"]}
+    doc["verified_pairs"]=batch["pairs"]
+    print("STAGE248_VERIFIED_QUEUE_BATCH",json.dumps(batch),flush=True)
     assert pairs and all(T.source_urls(e) and e.get("verified_by")=="external_review" for e in doc["fields"])
     cards=[h for h in active if str(h["horse_id"]) in {hid for hid,d in pairs}]
     index=T.read(DB/"stage248-monthly-source-index.json",{})
@@ -143,6 +205,8 @@ def sweep(m,ev,active,ov):
             assert c.execute("pragma quick_check").fetchone()==("ok",) and not c.execute("pragma foreign_key_check").fetchone()
     T.dump(OUT/"targeted-after.json",after)
     T.dump(OUT/"monday-direct-repair.json",{"actions":actions,"held":held,"targeted":report})
+    completed.add(batch["id"])
+    progress["completed_queue_ids"]=sorted(completed)
     T.dump(DB/"stage248-dec4-sweep-progress.json",progress)
     print("STAGE248_TARGETED_RESULT",json.dumps({"targeted":report,"actions":actions,"held":held},default=str),flush=True)
     views={}
@@ -155,7 +219,7 @@ def sweep(m,ev,active,ov):
         views[v]={"through":d,"races":n,"runners":nr,"database_sha256":T.sha(db),"reference_sha256":T.sha(ref)}
     new={**m,"target_exclusive":TARGET,"views":views,"candidate_hpr_sha256":T.sha(R.CAND) if R.CAND.is_file() else None,"monday_census_sha256":None,"monday_final_sha256":None,"production_changed":False}
     T.dump(DB/"manifest.json",new);T.dump(OUT/"checkpoint-manifest.json",new)
-    state={"target":TARGET,"result_day":PREV,"status":"TARGETED_PUBLIC_FIELD_REPAIR_CANDIDATE","scope":"TARGETED_ONLY_FULL_CENSUS_REQUIRED","targeted":report,"form_gaps_current":False,"score_ready":False,"production_changed":False,"chain_next":False,"hpr":{"status":"BLOCKED_PENDING_FULL_FORM_AND_INTAKE_AUDIT"}}
+    state={"target":TARGET,"result_day":PREV,"status":"TARGETED_PUBLIC_FIELD_REPAIR_CANDIDATE","scope":"TARGETED_ONLY_FULL_CENSUS_REQUIRED","targeted":report,"form_gaps_current":False,"score_ready":False,"production_changed":False,"queue_batch":batch["id"],"chain_next":any(q["id"] not in completed for q in queue),"remaining_queue":[q["id"] for q in queue if q["id"] not in completed],"hpr":{"status":"BLOCKED_PENDING_FULL_FORM_AND_INTAKE_AUDIT"}}
     T.dump(OUT/"state.json",state);T.dump(DB/"stage248-state.json",state)
 
 if __name__=="__main__":
