@@ -1,0 +1,109 @@
+name: Stage248 - Dec 3 AW Combined 14D partial-input paper forecasts
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/stage248-aw-priority.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+jobs:
+  aw:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TARGET_DAY: '2026-12-03'
+      ASKED_DATE: '2026-12-03'
+      RESULT_DAY: '2026-12-02'
+      SOURCE_RUN: '47122617109'
+      JUMPS_MEETING: 'AW'
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      RACING_API_USERNAME: ${{ secrets.RACING_API_USERNAME }}
+      RACING_API_PASSWORD: ${{ secrets.RACING_API_PASSWORD }}
+      PUNTERSEDGE_API_KEY: ${{ secrets.PUNTERSEDGE_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Check target and pin the latest confirmed recovered checkpoint
+        run: |
+          set -euo pipefail
+          test "$(TZ=Europe/Dublin date +%F)" = "$TARGET_DAY"
+          mkdir -p stage239-work/{prior,evidence,restored,sealed} stage239-output
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .path==".github/workflows/stage248-form-hpr.yml"' >/dev/null
+          timeout 60s gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name "stage248-form-report-$TARGET_DAY" --dir stage239-work/prior
+          jq -e --arg d "$TARGET_DAY" '.target_exclusive==$d and .production_changed==false' stage239-work/prior/checkpoint-manifest.json >/dev/null
+          jq -e --argjson r "$SOURCE_RUN" '.source_run==$r and .status=="ENCRYPTED_ACTIONS_ARTIFACT_SAVED" and .artifact_id>0' stage239-work/prior/checkpoint-receipt.json >/dev/null
+          cp stage239-work/prior/checkpoint-manifest.json stage239-work/evidence/manifest.json
+          cp stage239-work/prior/checkpoint-receipt.json stage239-work/checkpoint-input-receipt.json
+          pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7' 'beautifulsoup4>=4.12,<5'
+          python -m py_compile scripts/stage248_aw_priority.py
+      - name: Restore encrypted verified history and HPR
+        timeout-minutes: 30
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          w=stage239-work
+          aid=$(jq -er '.artifact_id' "$w/checkpoint-input-receipt.json")
+          expected=$(jq -er '.artifact_digest' "$w/checkpoint-input-receipt.json" | sed 's/^sha256://')
+          source=$(jq -er '.source_run' "$w/checkpoint-input-receipt.json")
+          timeout 30s gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" > "$w/artifact-meta.json"
+          jq -e --arg sha "sha256:$expected" --argjson source "$source" '.expired==false and .digest==$sha and .workflow_run.id==$source' "$w/artifact-meta.json" >/dev/null
+          timeout --kill-after=5s 1500s curl --fail --location --show-error --progress-bar --connect-timeout 15 --max-time 1100 --speed-time 45 --speed-limit 32768 --retry 1 --retry-all-errors --retry-delay 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$w/sealed.zip.part" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          mv "$w/sealed.zip.part" "$w/sealed.zip"
+          echo "$expected  $w/sealed.zip" | sha256sum --check
+          unzip -q "$w/sealed.zip" -d "$w/sealed";rm "$w/sealed.zip"
+          (cd "$w/sealed" && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage248-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          cat "$w"/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$w/restored"
+          rm -rf "$w/sealed"
+      - name: Fresh declarations and partial-input pre-off scoring scope
+        id: scope
+        run: |
+          set -euo pipefail
+          timeout 150s python collect-racecards.py
+          python scripts/stage248_aw_priority.py prepare
+      - name: Run existing frozen Combined 14D specialist engine
+        if: steps.scope.outputs.ready == 'true'
+        run: |
+          set -euo pipefail
+          python scripts/stage248_aw_priority.py materialize
+          python -u stage196-work/engine.py
+      - name: Recover valid specialist output and compute direct routes
+        if: steps.scope.outputs.ready == 'true' && (success() || failure())
+        id: ranks
+        run: |
+          set -euo pipefail
+          git restore --source "$GITHUB_SHA" --worktree -- '*.py' data/strategy-historical-model.json data/strategy-model-b-historical.json data/strategy-model-c-historical.json data/roi-racetype-route-map.json reports/stage30/stage30-summary.json
+          cp stage239-work/effective-cards.json data/racecards.json
+          python scripts/stage248_aw_priority.py score
+      - name: Refresh declarations and publish only still pre-off valid rankings
+        if: steps.ranks.outputs.ready == 'true'
+        run: |
+          set -euo pipefail
+          timeout 150s python collect-racecards.py
+          python scripts/stage248_aw_priority.py publish
+      - name: Retain audit and explicit unresolved-input report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage248-aw-priority-${{ github.run_id }}
+          path: |
+            stage239-output/
+            stage196-output/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Remove private datasets
+        if: always()
+        run: rm -rf stage239-work stage196-work "$RUNNER_TEMP/stage248-gnupg"
