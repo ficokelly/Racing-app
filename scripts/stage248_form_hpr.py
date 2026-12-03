@@ -293,7 +293,72 @@ def jumps_source_self_test():
         row=next(x for x in runs if x[2]=="id1")
         assert T.E.exact({"horse":"Fixture One","horse_id":"id1","sire":"Sire A","dam":"Dam A"},T.V.aid(row)),"JUMPS_IDENTITY_TEST"
         assert row[19:23]==[120.0,100.0,"Led late","0"],"JUMPS_FEATURE_TEST"
+        key=jumps_identity_key(T.V.aid(row));blankrow=list(row);blankrow[2]=None;blankrow[1]="name:fixtureone"
+        fixture={rid:{"one":[blankrow]}}
+        resolved,n=jumps_fill_source_ids(fixture,{key:{"id1"}})
+        assert n==1 and resolved[rid]["one"][0][2]=="id1" and fixture[rid]["one"][0][2] is None,"JUMPS_VERIFIED_ID_FILL_TEST"
+        unresolved,n=jumps_fill_source_ids(fixture,{key:{"id1","id2"}})
+        assert n==0 and unresolved[rid]["one"][0][2] is None,"JUMPS_AMBIGUOUS_ID_HOLD_TEST"
     print("STAGE248_JUMPS_CSV_SELF_TEST_PASS",flush=True)
+
+def jumps_identity_key(h):
+    # IDs may be recovered only from the same name AND both exact parents.
+    key=(T.V.n(h.get("horse")),T.E.parent(h.get("sire")),T.E.parent(h.get("dam")))
+    return key if all(key) else None
+
+def jumps_identity_index(active,groups):
+    names={T.I.normname(row[3]) for gg in groups.values() for vv in gg.values() for row in vv if T.blank(row[2]) and jumps_identity_key(T.V.aid(row))}
+    index=C.defaultdict(set)
+    def add(h):
+        key=jumps_identity_key(h)
+        if key and h.get("horse_id"):index[key].add(str(h["horse_id"]))
+    for h in active:add(h)
+    for view in T.VIEWS:
+        db=DB/view/"candidate.sqlite";refs=T.refmap(DB/view/"candidate-reference.csv")
+        with sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True) as c:
+            for name in sorted(names):
+                for horse,hid,sire,dam,rid in c.execute("select u.horse_name,u.horse_source_id,u.sire,u.dam,u.race_id from historical_runs u join historical_races r on r.id=u.race_id where u.horse_name_norm=? and u.horse_source_id is not null and r.race_date<?",(name,TARGET)):
+                    if T.eligible_ref(refs.get(rid)):add({"horse":horse,"horse_id":hid,"sire":sire,"dam":dam})
+    return index
+
+def jumps_fill_source_ids(groups,index):
+    # Preserve source rows and provenance; never invent or overwrite an ID.
+    out={};filled=0
+    for rid,gg in groups.items():
+        out[rid]={}
+        for key,vv in gg.items():
+            rows=[]
+            for original in vv:
+                row=list(original)
+                ids=index.get(jumps_identity_key(T.V.aid(row)),set())
+                if T.blank(row[2]) and len(ids)==1:
+                    row[2]=next(iter(ids));row[1]="id:"+row[2];filled+=1
+                rows.append(row)
+            out[rid][key]=rows
+    return out,filled
+
+def jumps_archive_exact(rid,groups,meta,archives):
+    # A trusted archived final field can independently corroborate outcomes
+    # even if its own identity metadata is incomplete. Source IDs must have
+    # been independently resolved; reject explicit pedigree or SP conflicts.
+    race,md=T.V.merge_values(meta[rid])
+    if md:return None,["SOURCE_RACE_CONFLICT"]
+    by=T.A.source_field(groups,rid);options=[];reasons=[]
+    for actual,af in archives.get(race[1],[]):
+        if T.venue(actual.get("course"))!=T.venue(race[2]) or set(af)!=set(by):continue
+        if not T.S.trusted(actual) or not T.V.verify_archive(actual,af,{}):continue
+        if any(T.V.conflict(T.V.aid(row),af[name]) for name,vv in by.items() for row in vv):
+            reasons.append("ARCHIVE_PEDIGREE_CONFLICT");continue
+        if any(row[13] is not None and T.V.M.sp_decimal(af[name].get("sp")) is not None and abs(row[13]-T.V.M.sp_decimal(af[name].get("sp")))>1e-7 for name,vv in by.items() for row in vv):
+            reasons.append("ARCHIVE_PRICE_CONFLICT");continue
+        data,why=T.V.build_source(rid,groups,meta,actual,af,{})
+        if data and T.valid_field(data) and "pointtopoint" not in T.V.n(str(data[2])+" "+str(data[0][3])):
+            options.append(data)
+        else:reasons.append(str(why).split(":")[0])
+    unique={T.digest(x):x for x in options}
+    if len(unique)==1:return next(iter(unique.values())),reasons
+    if len(unique)>1:reasons.append("AMBIGUOUS_ARCHIVED_FIELD")
+    return None,reasons
 
 def jumps_monthly_merge(active,monthly,source,version):
     assert TARGET=="2026-12-03" and version==135
@@ -310,10 +375,18 @@ def jumps_monthly_merge(active,monthly,source,version):
                     wanted[v][key].setdefault(hid,set()).add(kind)
     keys=set().union(*(set(x) for x in wanted.values()))
     groups,meta=jumps_source_fields(source,keys)
+    # Work on missing-start fields only, using the existing verified checkpoints.
+    missing_keys={key for v in T.VIEWS for key,focus in wanted[v].items() if any("missing_starts" in kinds for kinds in focus.values())}
+    targeted={rid:gg for rid,gg in groups.items() if (meta[rid][0][1],T.venue(meta[rid][0][2]),str(meta[rid][0][10])) in missing_keys}
+    known=jumps_identity_index(active,targeted)
+    patched,filled=jumps_fill_source_ids(targeted,known)
+    groups.update(patched)
+    archives=T.V.archives(DATA,{key[0] for key in missing_keys})
+    print("STAGE248_JUMPS_VERIFIED_SOURCE_IDS",filled,flush=True)
     bykey=C.defaultdict(list)
     for rid,rows in meta.items():
         first=rows[0];bykey[(first[1],T.venue(first[2]),str(first[10]))].append(rid)
-    report=[];archive_cache={}
+    report=[];archive_cache={};exact_archive_cache={}
     for v in T.VIEWS:
         db=DB/v/"candidate.sqlite";ref=DB/v/"candidate-reference.csv"
         # First use the existing complete-field merge and its collision checks.
@@ -361,6 +434,13 @@ def jumps_monthly_merge(active,monthly,source,version):
                         candidate=option[1]
                         if T.valid_field(candidate) and "pointtopoint" not in T.V.n(str(candidate[2])+" "+str(candidate[0][3])):
                             data=candidate;rows=data[1];valid=True;route="V135_ARCHIVE_CORROBORATED_FIELD"
+                if not valid:
+                    if rid not in exact_archive_cache:
+                        exact_archive_cache[rid]=jumps_archive_exact(rid,groups,meta,archives)
+                    candidate,reasons=exact_archive_cache[rid]
+                    diagnostics["exact_archive_reasons"]=reasons
+                    if candidate:
+                        data=candidate;rows=data[1];valid=True;route="V135_VERIFIED_IDS_EXACT_ARCHIVE"
                 if not valid:
                     status="HELD_INCOMPLETE_OR_CONFLICTING_KAGGLE_FIELD"
                 elif not all(sum(T.E.exact(cards[hid],T.V.aid(row)) for row in rows)==1 for hid in missing):
