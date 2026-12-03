@@ -277,7 +277,7 @@ def jumps_source_self_test():
     # historical identity checks before processing millions of source rows.
     with tempfile.TemporaryDirectory() as tmp:
         p=Path(tmp)/"fixture.csv"
-        header=["race_date","race_id","course","horse","horse_id","finish","race_name","race_type","surface","distance_f","going","trainer","jockey","sire","dam","rpr","ts","comment","beaten"]
+        header=["race_date","race_id","course","horse","horse_id","finish","race_name","race_type","surface","distance_f","going","trainer","jockey","sire","dam","rpr","ts","comment","beaten_lengths"]
         rows=[
             ["2026-10-08","test-1","Thurles","Fixture One","id1","1","Fixture Hurdle","Hurdle","Turf","16","Good","Trainer A","Jockey A","Sire A","Dam A","120","100","Led late","0"],
             ["2026-10-08","test-1","Thurles","Fixture Two","id2","2","Fixture Hurdle","Hurdle","Turf","16","Good","Trainer B","Jockey B","Sire B","Dam B","118","98","Stayed on","2"],
