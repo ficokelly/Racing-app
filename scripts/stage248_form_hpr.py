@@ -566,6 +566,14 @@ def reviewed_field_repairs(active, review):
     if not reviewed:return actions,requests
     source=retained_kaggle_source()
     groups,meta=T.V.load_source(source,{r["date"] for r in reviewed})
+    # Resolve missing source IDs only for exact reviewed fields, using the
+    # already tested unique name + both parents identity index. No name-only IDs.
+    if TARGET=="2026-12-03":
+        relevant={rid:gg for rid,gg in groups.items() if any(meta[rid][0][1]==r["date"] and T.venue(meta[rid][0][2])==T.venue(r["course"]) and set(T.A.source_field(groups,rid))==set(T.states(r["runners"])) for r in reviewed)}
+        ids=jumps_identity_index(active,relevant)
+        patched,filled=jumps_fill_source_ids(relevant,ids)
+        groups.update(patched)
+        print("STAGE248_REVIEWED_FIELD_VERIFIED_IDS",filled,flush=True)
     for r in reviewed:
         candidates=[]
         for rid in groups:
