@@ -774,6 +774,64 @@ def rate(active,reviews,profiles,ev,prior):
     T.dump(OUT/"hpr-review.json",detail)
     return {"affected":len(affected),"verified":sum(r["status"]=="VERIFIED" for r in detail),"gaps":sum(r["status"]=="HPR_GAP" for r in detail),"form_blocked":len(badids),"changes":changes,"replay":why,"scan":scan,"status":"HPR_PARTIAL" if any(r["status"]=="HPR_GAP" for r in detail) or badids else "HPR_VERIFIED_SCOPE"}
 
+def targeted_reference_repairs(plan,selected):
+    """Monday's exact existing-field repair. No source download or new race insertion."""
+    cards={str(x["horse_id"]):x for x in selected}
+    report=[]
+    for case in plan["references"]:
+        day,course,rid=case["date"],case["course"],case["race_id"]
+        exp={T.V.n(h):("FINISHED",p) for h,p in case["order"]}
+        assert T.source_urls(case) and len(case["sources"])>=2 and len(exp)==len(case["order"]) and T.rank_complete(exp)
+        assert case["region"] in ("GB","IRELAND") and case["type"] in ("hurdle","nhflat")
+        assert day<PREV
+        active_focus=[(name,hid) for name,hid in case["horses"] if hid in cards]
+        if not active_focus:continue
+        for v in T.VIEWS:
+            db=DB/v/"candidate.sqlite";ref=DB/v/"candidate-reference.csv"
+            action={"view":v,"route":"EXACT_EXISTING_RULES_REFERENCE","race_id":rid,"date":day,"source_race_id":case["source_race_id"],"horse_ids":[h for _,h in active_focus],"status":"HELD"}
+            report.append(action)
+            with sqlite3.connect(db) as c:
+                full=T.get_full(c,rid)
+                if not full:action["status"]="HELD_MISSING_EXISTING_FIELD";continue
+                race,rows=full
+                actual=[x for x in rows if T.V.st(x)[0]!="NR"]
+                by={T.V.n(x[3]):x for x in actual}
+                if race[1]!=day or T.venue(race[2])!=T.venue(course) or len(by)!=len(actual) or {k:T.V.st(x) for k,x in by.items()}!=exp:
+                    action["status"]="HELD_FIELD_OUTCOME_CONFLICT";continue
+                if any(T.V.n(n) not in by or not T.E.exact(cards[h],T.V.aid(by[T.V.n(n)])) for n,h in active_focus):
+                    action["status"]="HELD_TARGET_IDENTITY_CONFLICT";continue
+                allowed={"hurdle":{"hurdle"},"nhflat":{"nhflat","nationalhuntflat","nhf"}}[case["type"]]
+                if T.V.n(race[3]).lower() not in allowed:
+                    action["status"]="HELD_RACE_TYPE_CONFLICT";continue
+                matches=[]
+                for other,co in c.execute("select id,course from historical_races where race_date=?",(day,)):
+                    if T.venue(co)!=T.venue(course):continue
+                    other_full=T.get_full(c,other)
+                    if other_full and {T.V.n(x[3]):T.V.st(x) for x in other_full[1] if T.V.st(x)[0]!="NR"}==exp:matches.append(other)
+                if matches!=[rid]:action["status"]="HELD_NONUNIQUE_FIELD";continue
+                old=T.refmap(ref).get(rid)
+                if old and (old.get("date") not in ("",None,day) or (old.get("course") and T.venue(old["course"])!=T.venue(course)) or str(old.get("region_scope") or "").upper() not in ("",case["region"],"UNKNOWN","UNCLASSIFIED") or "pointtopoint" in T.V.n(old.get("race_name")).lower()):
+                    action["status"]="HELD_EXISTING_REFERENCE_CONFLICT";continue
+                assert c.execute("pragma quick_check").fetchone()==("ok",) and not c.execute("pragma foreign_key_check").fetchone()
+            if old and T.eligible_ref(old):
+                action["status"]="ALREADY_ELIGIBLE";continue
+            fields,_=T.V.refs(ref)
+            entry={"stage2_race_id":rid,"date":day,"course":race[2],"race_type":race[3],"race_name":case["title"],"region_scope":case["region"],"source_race_id":case["source_race_id"]}
+            if not old:
+                T.V.write_refs(ref,fields,[entry])
+            else:
+                tmp=ref.with_suffix(".tmp")
+                with ref.open(encoding="utf-8-sig",newline="") as f,tmp.open("w",encoding="utf8",newline="") as o:
+                    rd=csv.DictReader(f);wr=csv.DictWriter(o,fieldnames=rd.fieldnames);wr.writeheader()
+                    for row in rd:
+                        if row["stage2_race_id"]==rid:
+                            row["region_scope"]=entry["region_scope"]
+                        wr.writerow(row)
+                tmp.replace(ref)
+            assert T.eligible_ref(T.refmap(ref)[rid])
+            action.update(status="VERIFIED_EXISTING_RULES_REFERENCE",sources=case["sources"],existing_field_sha256=T.digest(full))
+    return report
+
 def targeted_repair(m,ev,active,ov):
     # This path deliberately does NOT certify whole-card form or HPR. The
     # rolling workflow must subsequently run the full census/intake gate.
@@ -787,7 +845,10 @@ def targeted_repair(m,ev,active,ov):
     # Scope the existing verified-field repair to explicit horse/date pairs.
     # Do not silently process older unrelated evidence or retry all jumps.
     tasks={v:[r for r in rr if r.get("expected")==ids[str(r["horse_id"])] and gap(r)] for v,rr in before.items()}
-    actions,requests=reviewed_field_repairs(selected,tasks) if selected else ([],[])
+    if plan.get("mode")=="existing_reference_only":
+        actions,requests=targeted_reference_repairs(plan,selected),[]
+    else:
+        actions,requests=reviewed_field_repairs(selected,tasks) if selected else ([],[])
     after=reviews(selected,scoped_overlap,ev) if selected else {v:[] for v in T.VIEWS}
     readback={v:[{"horse":r["horse"],"horse_id":r["horse_id"],"expected":r.get("expected"),"status":r["status"],"eligible_latest":r.get("eligible_latest"),"eligible_starts":r.get("eligible_starts")} for r in rr] for v,rr in after.items()}
     target_gaps={v:sum(gap(r) for r in rr) for v,rr in after.items()}
