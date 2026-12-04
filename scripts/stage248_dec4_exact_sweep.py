@@ -101,6 +101,33 @@ def monday_public_repairs(doc,active,remaining):
                 k=e.get("key",[])
                 if len(k)==3 and k[0]==day and A.keycourse(k[1])==A.keycourse(course) and T.off({"race_time":k[2]})==clock and e.get("source_commit"):
                     consider(e.get("declared_field",[]),e.get("source_asof"),{"type":"pinned_stage178","commit":e["source_commit"],"source_sha256":V.digest(e)})
+            # Only these independently reviewed historical final fields may
+            # supply identities when their pre-off snapshots are unavailable.
+            # Their immutable archived results precede today's target; no
+            # current-race outcome or guessed identity is admitted.
+            if not options and evidence.get("pinned_final_identity"):
+                pin=evidence["pinned_final_identity"]
+                assert (day,pin["race_id"]) in {("2026-10-13","rac_32300865194"),("2026-10-11","rac_32300594014")}
+                assert day<TARGET and len(pin["commit"])==40
+                assert len({urlparse(u).hostname.removeprefix("www.") for u in evidence["sources"]})>=2
+                pdoc=gh(["-H","Accept: application/vnd.github.raw+json","repos/"+repo+"/contents/data/racing-results/"+day+".json?ref="+pin["commit"]])
+                records=[x for x in pdoc["results"] if x.get("race_id")==pin["race_id"] and T.S.trusted(x) and T.off(x)==clock and T.venue(x["course"])==T.venue(course)]
+                assert len(records)==1 and V.digest(records[0])==V.digest(actual),"PINNED_FINAL_FIELD_CHANGED"
+                archived=records[0]
+                field=[dict(h,race_id=pin["race_id"]) for h in archived["runners"] if S.state(h)[0]!="NR"]
+                assert T.states(field)==st and len(field)==len(st),"FINAL_FIELD_OUTCOME_CONFLICT"
+                by={V.n(h["horse"]):h for h in field}
+                assert len(by)==len(st) and all(h.get("horse_id") and h.get("sire") and h.get("dam") for h in field)
+                assert len({h["horse_id"] for h in field})==len(field)
+                index=T.read(DB/"stage248-monthly-source-index.json",{})
+                assert index.get("version")==135 and index.get("cutoff")==PREV
+                for card in focus:
+                    h=by[V.n(card["horse"])]
+                    assert E.exact(card,h) and not V.conflict(card,h) and card["horse_id"]==h["horse_id"]
+                    assert all(E.parent(card[k])==E.parent(h[k]) for k in ("sire","dam"))
+                    facts=[f for variants in index["events"].get(card["horse_id"],{}).values() if len(variants)==1 for f in variants.values() if f["date"]==day and T.venue(f["course"])==T.venue(course)]
+                    assert len(facts)==1 and facts[0]["outcome"]==list(st[V.n(card["horse"])]),"MONTHLY_SLOT_OR_OUTCOME_CONFLICT"
+                options.append((by,{"type":"pinned_final_archive_exact_identity","commit":pin["commit"],"source_sha256":V.digest(archived)}))
             if not options:
                 key=cutoff.isoformat()
                 if key not in commit_lists:
