@@ -125,7 +125,33 @@ jobs:
           assert prior["target"]==R.TARGET and prior["monthly_source_audit"]=="ALL_RUNNERS_AUDITED_V135"
           cards={str(h["horse_id"]):h for h in active}
           monthly={v:T.read(R.W/"prior"/(v+"-monthly-source-audit.json")) for v in T.VIEWS}
-          assert all(isinstance(rr,list) and {str(r["horse_id"]) for r in rr}==set(cards) for rr in monthly.values()),"DECLARATIONS_CHANGED_REAUDIT_REQUIRED"
+          assert all(isinstance(rr,list) for rr in monthly.values()),"INVALID_SAVED_MONTHLY_REPORT"
+          old_by_view={v:{str(r["horse_id"]):r for r in rr} for v,rr in monthly.items()}
+          old_ids=set.intersection(*(set(rr) for rr in old_by_view.values()))
+          assert len(old_ids)==prior["active_runners"] and all(set(rr)==old_ids for rr in old_by_view.values()),"INCOMPLETE_PRIOR_AUDIT"
+          identity=lambda h:[str(h.get(k)) for k in ("horse","sire","dam")]
+          previous_identity=index.get("saturday_identities",{})
+          delta_ids={hid for hid,h in cards.items() if hid not in old_ids or any(T.V.n(rr[hid]["horse"])!=T.V.n(h["horse"]) for rr in old_by_view.values()) or (hid in previous_identity and previous_identity[hid]!=identity(h))}
+          removed=old_ids-set(cards)
+          declaration_delta={"previous":len(old_ids),"current":len(cards),"removed":sorted(removed),"new_or_changed":sorted(delta_ids)}
+          T.dump(R.OUT/"declaration-delta.json",declaration_delta)
+          print("SATURDAY_DECLARATION_DELTA",json.dumps(declaration_delta),flush=True)
+          if delta_ids:
+              src=R.retained_kaggle_source()
+              version=int((R.W/"retained-kaggle"/"verified").read_text().rsplit("/",1)[1])
+              assert version==135,"PINNED_V135_REQUIRED"
+              delta=R.Monthly.source_index(T,src,[cards[hid] for hid in sorted(delta_ids)],R.PREV,version,R.W/"saturday-delta-source-index.json")
+              for k in ("events","uncertain","excluded"):
+                  dest=index.setdefault(k,{})
+                  for hid in delta_ids:
+                      dest.pop(hid,None)
+                      if hid in delta[k]:dest[hid]=delta[k][hid]
+              assert delta["source_latest_eligible_date"]==index["source_latest_eligible_date"],"SOURCE_VERSION_DRIFT"
+              index["key"]=T.digest({"prior_key":index["key"],"delta_key":delta["key"]})
+          index["saturday_identities"]={hid:identity(h) for hid,h in cards.items()}
+          T.dump(R.DB/"stage248-monthly-source-index.json",index)
+          monthly=R.monthly_compare(active,index)
+          assert all({str(r["horse_id"]) for r in rr}==set(cards) for rr in monthly.values()),"CURRENT_AUDIT_INCOMPLETE"
           impact=C.defaultdict(set)
           for v in T.VIEWS:
               for r in before[v]:
@@ -134,7 +160,9 @@ jobs:
               for r in monthly[v]:
                   for x in r["missing_starts"]:
                       if x["date"]<R.PREV:impact[x["date"]].add(str(r["horse_id"]))
-          dates=sorted(impact,key=lambda d:(-len(impact[d]),-D.date.fromisoformat(d).toordinal()))[:2]
+          q=T.read(R.DB/"stage248-provider-queue.json",{})
+          attempts=q.get("attempts",{}) if q.get("target")==R.TARGET else {}
+          dates=sorted(impact,key=lambda d:(attempts.get(d,0),-len(impact[d]),-D.date.fromisoformat(d).toordinal()))[:2]
           selected_ids=set()
           for d in dates:
               for hid in sorted(impact[d]):
