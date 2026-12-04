@@ -10,7 +10,7 @@ from scripts import stage246nh_priority as N, stage246nl_targeted as NL
 W,DB,OUT,DATA=R.W,R.DB,R.OUT,R.DATA
 DAY=R.TARGET
 MEETING=os.environ["JUMPS_MEETING"]
-assert DAY=="2026-12-04" and MEETING=="ALL"
+assert DAY=="2026-12-04" and MEETING in ("ALL","AW")
 def emit(k,v):
     if os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"],"a") as f:print(f"{k}={str(v).lower()}",file=f)
@@ -366,8 +366,14 @@ def chronological_cached():
     m=R.restore();ev=R.evidence()
     index=T.read(DB/"stage248-monthly-source-index.json",{})
     assert index.get("version")==135 and index.get("cutoff")==R.PREV
-    audit=T.read(W/"prior/jumps-final-readback.json",{})
-    assert set(audit)==set(T.VIEWS) and all(x["races"]==20 and x["gap_horses"]==1 for x in audit.values())
+    aw=MEETING=="AW"
+    courses=("Newcastle (AW)","Dundalk (AW)") if aw else ("Exeter","Sandown","Uttoxeter")
+    audit=T.read(W/"prior"/("aw-final-readback.json" if aw else "jumps-final-readback.json"),{})
+    assert set(audit)==set(T.VIEWS),"MISSING_FORM_READBACK"
+    if aw:
+        assert all(x["runners"]==194 and x["gap_horses"]==0 and not x["gaps"] for x in audit.values()),"AW_FORM_NOT_RECONCILED"
+    else:
+        assert all(x["races"]==20 and x["gap_horses"]==1 for x in audit.values())
     conf=A.read(A.CONF);bundle=A.read(DATA/"stage225-calibration-parameters.json")
     assert bundle["parity"]["status"]=="PASS" and bundle["history_through"]<DAY
     source=P.Path(".github/workflows/stage196f-route-first-combined.yml").read_text()
@@ -397,7 +403,7 @@ def chronological_cached():
     def fields(z):
         d=C.defaultdict(list)
         for h in z["runners"]:
-            if h.get("date")==DAY and h.get("course") in ("Exeter","Sandown","Uttoxeter") and T.active_runner(h):d[str(h["race_id"])].append(h)
+            if h.get("date")==DAY and h.get("course") in courses and T.active_runner(h):d[str(h["race_id"])].append(h)
         return d
     def family(typ):
         override=conf["overrides"].get(typ,{})
@@ -430,7 +436,7 @@ def chronological_cached():
     original_process=A.process
     def base(rr,typ):
         h=rr[0]
-        return {"date":DAY,"race_id":h["race_id"],"race_time":h["race_time"],"course":h["course"],"time":clock(h).strftime("%H:%M"),"race_name":h["race_name"],"race_type":typ,"race_group":"jumps","field_size":len(rr),"runners":[{"horse":x["horse"],"horse_id":x["horse_id"],"trainer":x.get("trainer"),"jockey":x.get("jockey"),"official_rating":x.get("ofr"),"age":x.get("age"),"weight":x.get("lbs"),"draw":x.get("draw")} for x in rr],"candidate_history":True,"probability_calibration_source_run":bundle["source_run"]}
+        return {"date":DAY,"race_id":h["race_id"],"race_time":h["race_time"],"course":h["course"],"time":clock(h).strftime("%H:%M"),"race_name":h["race_name"],"race_type":typ,"race_group":"aw" if aw else "jumps","field_size":len(rr),"runners":[{"horse":x["horse"],"horse_id":x["horse_id"],"trainer":x.get("trainer"),"jockey":x.get("jockey"),"official_rating":x.get("ofr"),"age":x.get("age"),"weight":x.get("lbs"),"draw":x.get("draw")} for x in rr],"candidate_history":True,"probability_calibration_source_run":bundle["source_run"]}
     def writecsv(path,rows,cols):
         with path.open("w",newline="") as f:
             w=csv.DictWriter(f,fieldnames=cols);w.writeheader();w.writerows(rows)
@@ -554,14 +560,14 @@ def chronological_cached():
                     print("CACHED_FAMILY_HELD",group,repr(exc)[:350],flush=True)
             if rid not in cache:raise RuntimeError(errors.get(rid,"NO_VERIFIED_CACHED_RANKS"))
             race=cache[rid];assert race["source_model"]==model and race["alternate_status"]!="FALLBACK"
-            current=fresh(force=True);rr=fields(current).get(rid,[])
+            current=fresh(force=not aw);rr=fields(current).get(rid,[])
             assert rr and clock(rr[0])>now()+D.timedelta(seconds=45)
             fp=PUBLISH.fingerprint(current)
             assert fp.get(rid)==batch_fps.get(rid),"DECLARATIONS_CHANGED_SINCE_SCORING"
             person=stats(rr)
             gap=[h["horse"] for h in rr if h["horse_id"]=="hrs_19877732"]
             hs=ledger_status if uses_ledger(model) else ("APPROVED_ADAPTER_HPR" if model.startswith(("D137_HPR","D142_")) or group=="classifier" else "NOT_REQUIRED")
-            race.update(input_coverage_status="PARTIAL_NOT_CERTIFIED",form_recovery_status="IDENTIFIED_GAP_USER_AUTHORIZED" if gap else "NO_IDENTIFIED_GAP_IN_1121_AUDIT",form_gap_horses=gap,hpr_recovery_status=hs,people_coverage_status="PARTIAL_NOT_CERTIFIED",source_checkpoint_run=int(os.environ["SOURCE_RUN"]),nap_nb=None)
+            race.update(input_coverage_status="PARTIAL_NOT_CERTIFIED",form_recovery_status="NO_IDENTIFIED_AW_FORM_GAPS" if aw else ("IDENTIFIED_GAP_USER_AUTHORIZED" if gap else "NO_IDENTIFIED_GAP_IN_1121_AUDIT"),form_gap_horses=gap,hpr_recovery_status=hs,people_coverage_status="PARTIAL_NOT_CERTIFIED",source_checkpoint_run=int(os.environ["SOURCE_RUN"]),nap_nb=None)
             for h in race["runners"]:
                 h["trainer_14d"]=person[h["horse_id"]]["trainer"];h["jockey_14d"]=person[h["horse_id"]]["jockey"]
             # Rank output is published without the optional commentary scan;
