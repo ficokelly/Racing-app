@@ -69,7 +69,14 @@ jobs:
           set -euo pipefail
           pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7' 'beautifulsoup4>=4.12,<5'
           python -m py_compile scripts/stage248_form_hpr.py
-          timeout 150s python collect-racecards.py
+          # Provider returned HTTP 429; historical reconciliation needs no new provider call.
+          # Reuse the most recent committed declaration snapshot, independently of live odds.
+          pin=2cc3c2a9d937fdda0ccc4227669d883f5f8f3152
+          gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/data/racecards.json?ref=$pin" > stage239-work/pinned-racecards.json
+          jq -e '.collected_at and (.runners|length>0)' stage239-work/pinned-racecards.json >/dev/null
+          cp stage239-work/pinned-racecards.json data/racecards.json
+          jq -n --arg pin "$pin" --arg stamp "$(jq -r .collected_at data/racecards.json)" '{mode:"PINNED_DECLARATIONS_HISTORICAL_ONLY",commit:$pin,collected_at:$stamp,live_refresh:false}' > stage239-output/declaration-source.json
+          cat stage239-output/declaration-source.json
       - name: Restore encrypted history checkpoint (HPR unchanged)
         timeout-minutes: 30
         env:
@@ -106,7 +113,8 @@ jobs:
           ev=R.evidence()
           z=T.read(R.DATA/"racecards.json")
           stamp=D.datetime.fromisoformat(z["collected_at"].replace("Z","+00:00"))
-          assert 0<=(T.now()-stamp).total_seconds()<3600,"STALE_CARD"
+          assert 0<=(T.now()-stamp).total_seconds()<86400,"PINNED_CARD_TOO_OLD"
+          print("SATURDAY_PINNED_DECLARATION_AGE",int((T.now()-stamp).total_seconds()),flush=True)
           active=[r for r in z["runners"] if r.get("date")==R.TARGET and T.active_runner(r)]
           assert active and len({r["horse_id"] for r in active})==len(active),"SATURDAY_DECLARATIONS_UNAVAILABLE_OR_DUPLICATE"
           previous=T.grouped(T.read(R.DATA/"racecards-archive.json",{}).get("runners",[]),R.PREV)
@@ -383,21 +391,20 @@ jobs:
                           c.execute("update historical_runs set horse_source_id=?,sire=?,dam=? where race_id=? and runner_key=?",(hid,h["sire"],h["dam"],r[0],r[1]))
                       assert c.execute("pragma quick_check").fetchone()==("ok",) and not c.execute("pragma foreign_key_check").fetchone()
                       c.commit();act["status"]="REPAIRED_EXACT_CAREER_IDENTITY"
-          # Friday intake: read the latest matching successful hourly checkpoint, never assume completeness.
-          intake_status={"status":"NO_VERIFIED_FRIDAY_INTAKE"}
+          # Read the completed dedicated Friday refresh, pinned by run and artifact digest.
+          intake_status={"status":"FRIDAY_INTAKE_REVIEW_HELD"}
           try:
-              raw=subprocess.check_output(["gh","api","repos/"+os.environ["GITHUB_REPOSITORY"]+"/actions/artifacts?name=stage248-intake-2026-12-04&per_page=100"],text=True,timeout=30)
-              artifacts=json.loads(raw)["artifacts"]
-              for ar in sorted(artifacts,key=lambda x:x["created_at"],reverse=True)[:5]:
-                  if ar["expired"]:continue
-                  run=ar["workflow_run"]["id"];check=json.loads(subprocess.check_output(["gh","api","repos/"+os.environ["GITHUB_REPOSITORY"]+"/actions/runs/"+str(run)],text=True,timeout=30))
-                  if check.get("conclusion")!="success" or check.get("path")!=".github/workflows/stage248-incremental-results.yml":continue
-                  dest=R.W/"friday-intake-check";dest.mkdir(exist_ok=True)
-                  subprocess.run(["gh","run","download",str(run),"--repo",os.environ["GITHUB_REPOSITORY"],"--name","stage248-intake-2026-12-04","--dir",str(dest)],check=True,timeout=60)
-                  st=T.read(dest/"state.json",{});receipt=T.read(dest/"checkpoint.json",{})
-                  assert st["result_day"]==R.PREV and receipt["result_day"]==R.PREV and receipt["payload_sha256"]==R.Intake.digest(receipt["payload"])
-                  intake_status={"run":run,"status":st["status"],"declared":st["declared"],"verified":st["verified"],"pending":st["pending"],"future":st["future"],"abandoned":st["abandoned"],"source_errors":st["source_errors"],"overlaps":st["overlaps"],"missing_metadata":st["missing_metadata"]}
-                  break
+              run=47441621409
+              repo=os.environ["GITHUB_REPOSITORY"]
+              check=json.loads(subprocess.check_output(["gh","api","repos/"+repo+"/actions/runs/"+str(run)],text=True,timeout=30))
+              assert check.get("status")=="completed" and check.get("conclusion")=="success" and check.get("path")==".github/workflows/stage248-friday-final-intake.yml"
+              ar=json.loads(subprocess.check_output(["gh","api","repos/"+repo+"/actions/artifacts/15898653384"],text=True,timeout=30))
+              assert not ar["expired"] and ar["workflow_run"]["id"]==run and ar["digest"]=="sha256:22023d352a9a3afee93f3721f66946888f465ec0a84df8784bedce992b601066"
+              dest=R.W/"friday-intake-check";dest.mkdir(exist_ok=True)
+              subprocess.run(["gh","run","download",str(run),"--repo",repo,"--name","stage248-friday-final-intake-2026-12-04","--dir",str(dest)],check=True,timeout=60)
+              st=T.read(dest/"state.json",{});receipt=T.read(dest/"checkpoint.json",{})
+              assert st["result_day"]==R.PREV and receipt["result_day"]==R.PREV and receipt["payload_sha256"]==R.Intake.digest(receipt["payload"])
+              intake_status={"run":run,"status":st["status"],"declared":st["declared"],"verified":st["verified"],"pending":st["pending"],"future":st["future"],"abandoned":st["abandoned"],"source_errors":st["source_errors"],"overlaps":st["overlaps"],"missing_metadata":st["missing_metadata"]}
           except (AssertionError,KeyError,ValueError,OSError,subprocess.SubprocessError) as e:intake_status={"status":"FRIDAY_INTAKE_REVIEW_HELD","reason":str(e)[:200]}
           T.dump(R.OUT/"friday-intake-readback.json",intake_status);print("SATURDAY_FRIDAY_INTAKE_READBACK",json.dumps(intake_status,default=str),flush=True)
           reviews=R.reviews(active,ov,ev);monthly=R.monthly_compare(active,index);tasks=R.monthly_tasks(reviews,monthly);reviews=R.monthly_gate(reviews,monthly)
@@ -435,7 +442,7 @@ jobs:
               work[v]=outstanding
               counts[v]={"audited":len(rows),"gap_horses":len({str(x["horse_id"]) for x in outstanding}),"status_counts":dict(C.Counter(x["status"] for x in rows))}
               T.dump(R.OUT/(v+"-form-review.json"),rows)
-          summary={"target":R.TARGET,"source_run":47439379075,"status":"EXTERNAL_REVIEWED_FIELD_READBACK","races":len({r["race_id"] for r in active}),"active_runners":len(active),"meetings":dict(C.Counter(r.get("course") for r in active)),"counts":counts,"unique_gap_horses":len({str(x["horse_id"]) for rows in work.values() for x in rows}),"unique_horse_date_pairs":len({(str(x["horse_id"]),x.get("expected")) for rows in work.values() for x in rows}),"overlap":ov,"monthly_source_audit":"ALL_RUNNERS_AUDITED_V135","friday_results":"PENDING_COMPLETE_DAY_INTAKE","hpr":"NOT_RUN","score_ready":False,"production_changed":False}
+          summary={"target":R.TARGET,"source_run":47439379075,"status":"EXTERNAL_REVIEWED_FIELD_READBACK","races":len({r["race_id"] for r in active}),"active_runners":len(active),"meetings":dict(C.Counter(r.get("course") for r in active)),"counts":counts,"unique_gap_horses":len({str(x["horse_id"]) for rows in work.values() for x in rows}),"unique_horse_date_pairs":len({(str(x["horse_id"]),x.get("expected")) for rows in work.values() for x in rows}),"overlap":ov,"monthly_source_audit":"ALL_RUNNERS_AUDITED_V135","friday_results":"PENDING_COMPLETE_DAY_INTAKE","hpr":"NOT_RUN","score_ready":False,"production_changed":False,"declaration_source":"PINNED_HISTORICAL_ONLY","final_live_census_required":True}
           T.dump(R.OUT/"gap-worklist.json",work)
           print("SATURDAY_REMAINING_WORKLIST",json.dumps([{"horse":x["horse"],"id":x["horse_id"],"meeting":x["course_today"],"expected":x.get("expected"),"status":x["status"],"eligible_latest":x.get("eligible_latest"),"outside_events":x.get("outside_events",[])} for x in work["g5-stage167"]],default=str),flush=True)
           print("SATURDAY_SCOPE_REVIEW",json.dumps({v:[x for x in rr if T.V.n(x["horse"]) in (T.V.n("Turn And Finish"),T.V.n("Bellahill"))] for v,rr in reviews.items()},default=str),flush=True)
