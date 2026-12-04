@@ -27,11 +27,30 @@ FRIDAY_RULES_REVIEW={
     "946215": ("2026-10-27", "Bangor-on-Dee", "GB", "Hurdle"),
     "947999": ("2026-11-10", "Fairyhouse (IRE)", "IRELAND", "NH Flat"),
 }
+# Exact licensed races independently corroborated on 4 December 2026.
+SATURDAY_RULES_REVIEW={
+    "891766": ("2025-05-02", "Cheltenham", "GB", "Chase"),
+    "833662": ("2023-03-26", "Exeter", "GB", "NH Flat"),
+    "880285": ("2024-12-01", "Leicester", "GB", "Hurdle"),
+    "809799": ("2022-05-13", "Aintree", "GB", "NH Flat"),
+    "917123": ("2026-05-15", "Aintree", "GB", "NH Flat"),
+    "906422": ("2025-11-18", "Lingfield", "GB", "Chase"),
+    "779949": ("2021-03-12", "Gowran Park", "IRELAND", "NH Flat"),
+    "892995": ("2025-05-16", "Aintree", "GB", "NH Flat"),
+    "780819": ("2021-03-24", "Tipperary", "IRELAND", "NH Flat"),
+    "947999": ("2026-11-10", "Fairyhouse", "IRELAND", "NH Flat"),
+}
 original_eligible_ref=T.eligible_ref
 def rules_eligible_ref(r):
     if original_eligible_ref(r):return True
     if r:
         source=str(r.get("source_race_id") or r.get("stage2_race_id") or "").rsplit(":",1)[-1]
+        reviewed=SATURDAY_RULES_REVIEW.get(source)
+        if reviewed:
+            day,course,region,kind=reviewed
+            actual_kind=T.V.n(r.get("race_type")).lower()
+            kinds={"NH Flat":{"nhflat","nationalhuntflat","nhf"},"Chase":{"chase","steeplechase","hunterchase"},"Hurdle":{"hurdle"}}
+            if r.get("date")==day and T.venue(r.get("course"))==T.venue(course) and str(r.get("region_scope","")).upper()==region and actual_kind in kinds[kind]:return True
         expected=FRIDAY_RULES_REVIEW.get(source)
         if expected and (r.get("date"),r.get("course"),str(r.get("region_scope","")).upper(),r.get("race_type"))==expected:return True
     if not r or str(r.get("region_scope","")).upper()!="GB":return False
