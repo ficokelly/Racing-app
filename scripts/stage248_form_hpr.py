@@ -23,6 +23,9 @@ FRIDAY_RULES_REVIEW={
     "780055": ("2021-03-15", "Punchestown (IRE)", "IRELAND", "NH Flat"),
     "894699": ("2025-05-08", "Tipperary (IRE)", "IRELAND", "NH Flat"),
     "940562": ("2026-09-28", "Newton Abbot", "GB", "Hurdle"),
+    # Independently reviewed licensed Rules events (not actual off-course points).
+    "946215": ("2026-10-27", "Bangor-on-Dee", "GB", "Hurdle"),
+    "947999": ("2026-11-10", "Fairyhouse (IRE)", "IRELAND", "NH Flat"),
 }
 original_eligible_ref=T.eligible_ref
 def rules_eligible_ref(r):
