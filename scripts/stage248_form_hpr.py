@@ -78,6 +78,13 @@ def gap(row):
     return row["status"] in ("MISSING_FORM","MISSING_EARLIER_FORM","MISSING_MONDAY_START","POSSIBLE_DEBUT","OVERLAP_PRIOR_HISTORY_UNVERIFIED","OVERLAP_IDENTITY_CONFLICT","MISSING_MONTHLY_CAREER","MONTHLY_CAREER_CONFLICT")
 
 def reviews(active,ov,ev):
+    # Every scope exception must continue to match the current declaration.
+    # A previous review is not sufficient if a horse ID or pedigree changes.
+    cards={str(h["horse_id"]):h for h in active}
+    def exact_scope(e):
+        h=cards.get(str(e.get("horse_id")))
+        return bool(h and T.V.n(h["horse"])==T.V.n(e.get("horse")) and all(e.get(k) and h.get(k) and T.E.parent(e[k])==T.E.parent(h[k]) for k in ("sire","dam")))
+    ev={**ev,"scope":[e for e in ev.get("scope",[]) if exact_scope(e)]}
     out={}
     for v in T.VIEWS:
         original_scan=T.E.scan
