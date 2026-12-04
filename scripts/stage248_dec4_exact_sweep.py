@@ -312,7 +312,7 @@ def sweep(m,ev,active,ov):
                     if not h:continue
                     try:
                         expected={name(x):("FINISHED",i) for i,x in enumerate(p["order"],1)}
-                        declared=set(expected)|{name(x) for x in p["nonrunners"]}
+                        declared=set(expected)|{name(x) for x in p["nonrunners"]}|{name(x) for x in p.get("extra",[])}
                         assert T.source_urls(p) and name(h["horse"]) in expected
                         facts=[f for variants in index["events"].get(h["horse_id"],{}).values() if len(variants)==1 for f in variants.values() if f["date"]=="2026-09-30" and str(f["slot"][2])==p["slot"]]
                         assert len(facts)==1 and facts[0]["outcome"]==list(expected[name(h["horse"])]),"MONTHLY_SLOT_OR_OUTCOME_CONFLICT"
@@ -336,6 +336,9 @@ def sweep(m,ev,active,ov):
                             # Full rows are retained inside the encrypted checkpoint.
                             for race,runs in others:
                                 rid=race[0];refrow=refs[rid]
+                                if p.get("duplicate_slot"):
+                                    assert str(refrow.get("source_race_id"))==p["duplicate_slot"],"UNEXPECTED_DECLARATION_SOURCE_ID"
+                                    assert {name(u[3]) for u in runs}==declared,"PUBLIC_DECLARATION_FIELD_MISMATCH"
                                 assert name(refrow.get("race_name"))==name(gref.get("race_name")) and refrow.get("race_name"),"DUPLICATE_TITLE_CONFLICT"
                                 assert all(T.V.st(u)[0] in ("UNKNOWN","NR") for u in runs),"DUPLICATE_HAS_ACTUAL_OUTCOME"
                                 assert {name(u[3]) for u in runs}<=declared,"DUPLICATE_FIELD_NAMES_CONFLICT"
