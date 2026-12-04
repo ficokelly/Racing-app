@@ -16,9 +16,21 @@ T.TARGET,T.PREV,T.BASE=TARGET,PREV,BASE
 # These exact GB Rules races are hurdles/NH Flat, not actual point-to-point
 # events; do not broaden the exception to other P2P-labelled fields.
 RULES_RACE_IDS={"903379","880285","941144","887171","892995"}
+# Exact externally reviewed licensed Rules events; no general P2P relaxation.
+FRIDAY_RULES_REVIEW={
+    "862277": ("2024-04-07", "Exeter", "GB", "NH Flat"),
+    "881647": ("2024-11-12", "Fairyhouse (IRE)", "IRELAND", "NH Flat"),
+    "780055": ("2021-03-15", "Punchestown (IRE)", "IRELAND", "NH Flat"),
+    "894699": ("2025-05-08", "Tipperary (IRE)", "IRELAND", "NH Flat"),
+    "940562": ("2026-09-28", "Newton Abbot", "GB", "Hurdle"),
+}
 original_eligible_ref=T.eligible_ref
 def rules_eligible_ref(r):
     if original_eligible_ref(r):return True
+    if r:
+        source=str(r.get("source_race_id") or r.get("stage2_race_id") or "").rsplit(":",1)[-1]
+        expected=FRIDAY_RULES_REVIEW.get(source)
+        if expected and (r.get("date"),r.get("course"),str(r.get("region_scope","")).upper(),r.get("race_type"))==expected:return True
     if not r or str(r.get("region_scope","")).upper()!="GB":return False
     source=str(r.get("source_race_id") or r.get("stage2_race_id") or "").rsplit(":",1)[-1]
     return source in RULES_RACE_IDS and T.V.n(r.get("race_type")) in ("hurdle","nhflat")

@@ -221,7 +221,16 @@ def sweep(m,ev,active,ov):
         return pending,rr,mm
     scope_case=batch["method"]=="scope_review"
     before_ev={**ev,"scope":[x for x in ev.get("scope",[]) if (str(x["horse_id"]),x.get("date")) not in pairs]} if scope_case else ev
-    before,rr,mm=audit(before_ev)
+    rules_case=batch["method"]=="rules_and_mirror"
+    if rules_case:
+        # Measure pre-correction coverage using the previous policy, then reinstate exact reviewed exceptions.
+        old_rules=R.FRIDAY_RULES_REVIEW.copy()
+        try:
+            R.FRIDAY_RULES_REVIEW.clear()
+            before,rr,mm=audit(before_ev)
+        finally:R.FRIDAY_RULES_REVIEW.update(old_rules)
+    else:
+        before,rr,mm=audit(before_ev)
     T.dump(OUT/"targeted-before.json",before)
     print("STAGE248_TARGETED_BEFORE",json.dumps({v:len(x) for v,x in before.items()}),flush=True)
     key=T.digest({"method":doc["repair_method"],"fields":doc["fields"],"pairs":sorted(pairs)})
@@ -231,7 +240,43 @@ def sweep(m,ev,active,ov):
     if progress.get("last_lightweight_repair_key")==key:
         actions=[];held=[{"reason":"UNCHANGED_EVIDENCE_PREVIOUSLY_ATTEMPTED"}]
     else:
-        if scope_case:
+        if rules_case:
+            actions=[];held=[]
+            card_by={str(h["horse_id"]):h for h in cards}
+            # Verify each exact reference and horse identity in the restored field.
+            for e in batch["rules"]:
+                hid=e["horse_id"]
+                for v in T.VIEWS:
+                    db=DB/v/"candidate.sqlite";ref=DB/v/"candidate-reference.csv";refs=T.refmap(ref)
+                    ids=[rid for rid,x in refs.items() if str(x.get("source_race_id"))==e["source_race_id"] and x.get("date")==e["date"] and x.get("course")==e["course"]]
+                    status="HELD_EXACT_RULES_IDENTITY"
+                    if len(ids)==1 and hid in card_by and T.source_urls(e) and T.eligible_ref(refs[ids[0]]):
+                        with sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True) as c:
+                            full=T.get_full(c,ids[0])
+                            if full and sum(T.E.exact(card_by[hid],T.V.aid(u)) and not T.V.conflict(card_by[hid],T.V.aid(u)) for u in full[1])==1:
+                                status="VERIFIED_RULES_ELIGIBILITY_CORRECTION"
+                    actions.append({"view":v,"date":e["date"],"horses":[{"horse_id":hid,"horse":card_by.get(hid,{}).get("horse")}],"status":status,"source_race_id":e["source_race_id"]})
+                    if status.startswith("HELD"):held.append({"view":v,"horse_id":hid,"reason":status})
+            # Exact Shared->G5 transfers only, no source rescan or name-only merge.
+            sv,dv="shared","g5-stage167"
+            sd=DB/sv/"candidate.sqlite";sr=T.refmap(DB/sv/"candidate-reference.csv")
+            seen=set()
+            with sqlite3.connect(sd.resolve().as_uri()+"?mode=ro",uri=True) as c:
+                for e in batch["mirror"]:
+                    hid=e["horse_id"]
+                    ids=[rid for rid,x in sr.items() if str(x.get("source_race_id"))==e["source_race_id"] and x.get("date")==e["date"] and T.eligible_ref(x)]
+                    status="HELD_NO_UNIQUE_VERIFIED_SHARED_FIELD"
+                    if len(ids)==1 and hid in card_by:
+                        rid=ids[0];full=T.get_full(c,rid)
+                        if full:
+                            race,runs=full;data=(race,[u for u in runs if T.V.st(u)[0]!="NR"],sr[rid].get("race_name"),sr[rid].get("source_race_id"))
+                            if T.valid_field(data) and sum(T.E.exact(card_by[hid],T.V.aid(u)) and not T.V.conflict(card_by[hid],T.V.aid(u)) for u in data[1])==1:
+                                if rid in seen:status="ALREADY_TRANSFERRED_THIS_BATCH"
+                                else:
+                                    status=T.merge_field(DB/dv/"candidate.sqlite",DB/dv/"candidate-reference.csv",data);seen.add(rid)
+                    actions.append({"view":dv,"date":e["date"],"horses":[{"horse_id":hid,"horse":card_by.get(hid,{}).get("horse")}],"status":status,"source_race_id":e["source_race_id"]})
+            print("FRIDAY_RULES_AND_MIRROR_ACTIONS",json.dumps(actions),flush=True)
+        elif scope_case:
             actions=[];held=[]
             for h in cards:
                 es=[x for x in doc["scope"] if (str(x["horse_id"]),x["date"]) in pairs and x["horse_id"]==h["horse_id"]]
