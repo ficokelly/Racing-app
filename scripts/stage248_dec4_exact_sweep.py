@@ -276,7 +276,93 @@ def sweep(m,ev,active,ov):
     if progress.get("last_lightweight_repair_key")==key:
         actions=[];held=[{"reason":"UNCHANGED_EVIDENCE_PREVIOUSLY_ATTEMPTED"}]
     else:
-        if batch["method"]=="aw_short_archive":
+        if batch["method"]=="aw_final_exact_records":
+            import re,csv
+            actions=[];held=[];quarantine=[]
+            card_by={str(h["horse_id"]):h for h in cards}
+            def name(x):
+                return T.V.n(re.sub(r"\s*(?:\((?:GB|IRE|FR|USA|GER|AUS|NZ|IT|ITY|JPN|BRZ|SAF|CAN|GR)\)|\s+(?:GB|IRE|FR|USA|GER|AUS|NZ|IT|ITY|JPN|BRZ|SAF|CAN|GR))\s*$","",str(x or ""),flags=re.I))
+            for v in T.VIEWS:
+                db=DB/v/"candidate.sqlite";ref=DB/v/"candidate-reference.csv";refs=T.refmap(ref)
+                p=batch["no_release"];h=card_by.get(p["horse_id"])
+                if h:
+                    try:
+                        with sqlite3.connect(db) as c:
+                            full=T.get_full(c,p["race_id"])
+                            assert full is not None,"NO_RELEASE_FIELD_ABSENT"
+                            print("FRIDAY_NO_RELEASE_FIELD",json.dumps({"view":v,"race":full[0],"reference":refs.get(p["race_id"]),"rows":[{"identity":T.V.aid(u),"state":T.V.st(u),"trainer":u[9],"jockey":u[10]} for u in full[1]]},default=str),flush=True)
+                            assert full[0][1]==p["date"] and T.venue(full[0][2])==T.venue("Stratford") and T.eligible_ref(refs.get(p["race_id"])),"NO_RELEASE_FIELD_SCOPE"
+                            expected={name(x):("FINISHED",i) for i,x in enumerate(["Africa Charm","Stardrop","No Release","Battle Stride"],1)}
+                            expected.update({name(x):("PU",None) for x in ("Pistrucci","Jet Packer")})
+                            assert {name(u[3]):T.V.st(u) for u in full[1] if T.V.st(u)[0]!="NR"}==expected,"NO_RELEASE_FIELD_OUTCOME_CONFLICT"
+                            hit=[u for u in full[1] if name(u[3])==name(h["horse"])]
+                            assert len(hit)==1,"NO_RELEASE_ROW_NOT_UNIQUE"
+                            u=hit[0]
+                            assert all(name(h[k])==name(p[k]) for k in ("sire","dam")) and T.source_urls(p),"NO_RELEASE_PEDIGREE_EVIDENCE"
+                            assert name(u[10])==name("Kielan Woods"),"NO_RELEASE_JOCKEY_CONFLICT"
+                            assert all(not u[i] or name(u[i])==name(h[k]) for i,k in ((17,"sire"),(18,"dam"))),"NO_RELEASE_SUBSTANTIVE_PEDIGREE"
+                            assert not u[2] or u[2]==h["horse_id"],"NO_RELEASE_ID_CONFLICT"
+                            assert not any(x[1]!=u[1] and x[2]==h["horse_id"] for x in full[1])
+                            c.execute("update historical_runs set horse_name=?,horse_name_norm=?,sire=?,dam=?,horse_source_id=? where race_id=? and runner_key=?",(h["horse"],T.I.normname(h["horse"]),h["sire"],h["dam"],h["horse_id"],p["race_id"],u[1]))
+                            assert c.execute("pragma quick_check").fetchone()==("ok",)
+                        actions.append({"view":v,"date":p["date"],"horses":[{"horse_id":h["horse_id"],"horse":h["horse"]}],"status":"EXACT_EXISTING_IDENTITY_REPAIRED","sources":p["sources"]})
+                    except (AssertionError,KeyError,ValueError,TypeError,OSError) as exc:held.append({"view":v,"horse_id":p["horse_id"],"reason":str(exc) or type(exc).__name__})
+                for p in batch["bellewstown"]:
+                    h=card_by.get(p["horse_id"])
+                    if not h:continue
+                    try:
+                        expected={name(x):("FINISHED",i) for i,x in enumerate(p["order"],1)}
+                        declared=set(expected)|{name(x) for x in p["nonrunners"]}
+                        assert T.source_urls(p) and name(h["horse"]) in expected
+                        facts=[f for variants in index["events"].get(h["horse_id"],{}).values() if len(variants)==1 for f in variants.values() if f["date"]=="2026-09-30" and str(f["slot"][2])==p["slot"]]
+                        assert len(facts)==1 and facts[0]["outcome"]==list(expected[name(h["horse"])]),"MONTHLY_SLOT_OR_OUTCOME_CONFLICT"
+                        with sqlite3.connect(db) as c:
+                            c.execute("pragma foreign_keys=ON")
+                            candidates=[]
+                            for rid,co in c.execute("select id,course from historical_races where race_date=?",("2026-09-30",)):
+                                if T.venue(co)!=T.venue("Bellewstown") or not T.eligible_ref(refs.get(rid)):continue
+                                full=T.get_full(c,rid)
+                                if any(T.E.exact(h,T.V.aid(u)) for u in full[1]):candidates.append(full)
+                            print("FRIDAY_BELLEWSTOWN_FIELDS",json.dumps({"view":v,"horse":h["horse"],"fields":[{"race":race,"reference":refs.get(race[0]),"states":[[u[3],T.V.st(u)] for u in runs]} for race,runs in candidates]},default=str),flush=True)
+                            good=[(race,runs) for race,runs in candidates if {name(u[3]):T.V.st(u) for u in runs if T.V.st(u)[0]!="NR"}==expected]
+                            assert len(good)==1,"NO_UNIQUE_COMPLETE_PUBLIC_RESULT"
+                            gr,gu=good[0];gref=refs[gr[0]]
+                            assert len({name(u[3]) for u in gu})==len(gu)
+                            others=[(race,runs) for race,runs in candidates if race[0]!=gr[0]]
+                            assert others,"NO_DUPLICATE_CANDIDATE"
+                            # A duplicate is only removed from the candidate
+                            # database if it has no actual outcomes at all,
+                            # the exact same title, and only known starters/NRs.
+                            # Full rows are retained inside the encrypted checkpoint.
+                            for race,runs in others:
+                                rid=race[0];refrow=refs[rid]
+                                assert name(refrow.get("race_name"))==name(gref.get("race_name")) and refrow.get("race_name"),"DUPLICATE_TITLE_CONFLICT"
+                                assert all(T.V.st(u)[0] in ("UNKNOWN","NR") for u in runs),"DUPLICATE_HAS_ACTUAL_OUTCOME"
+                                assert {name(u[3]) for u in runs}<=declared,"DUPLICATE_FIELD_NAMES_CONFLICT"
+                                assert sum(name(u[3]) in expected for u in runs)>=2,"INSUFFICIENT_DUPLICATE_OVERLAP"
+                                # Cross-check identities for each actual starter
+                                # that appears in the unresulted declaration.
+                                gb={name(u[3]):u for u in gu}
+                                assert all(T.E.exact(T.V.aid(u),T.V.aid(gb[name(u[3])])) for u in runs if name(u[3]) in expected),"DUPLICATE_PEDIGREE_CONFLICT"
+                            for race,runs in others:
+                                rid=race[0]
+                                quarantine.append({"view":v,"race":race,"runners":runs,"reference":refs[rid],"kept":gr[0],"sources":p["sources"]})
+                                c.execute("delete from historical_runs where race_id=?",(rid,))
+                                c.execute("delete from historical_races where id=?",(rid,))
+                            assert c.execute("pragma quick_check").fetchone()==("ok",) and not c.execute("pragma foreign_key_check").fetchone()
+                        # Remove only references whose unresulted duplicate
+                        # rows were quarantined, preserving all settled fields.
+                        removed={q["race"][0] for q in quarantine if q["view"]==v}
+                        with ref.open(newline="",encoding="utf-8-sig") as f:
+                            rd=csv.DictReader(f);columns=rd.fieldnames;rows=list(rd)
+                        assert "stage2_race_id" in columns
+                        with ref.open("w",newline="",encoding="utf-8") as f:
+                            wr=csv.DictWriter(f,fieldnames=columns);wr.writeheader();wr.writerows(x for x in rows if x["stage2_race_id"] not in removed)
+                        actions.append({"view":v,"date":"2026-09-30","horses":[{"horse_id":h["horse_id"],"horse":h["horse"]}],"status":"UNRESULTED_DUPLICATE_QUARANTINED","kept":gr[0],"sources":p["sources"]})
+                    except (AssertionError,KeyError,ValueError,TypeError,OSError,sqlite3.Error) as exc:held.append({"view":v,"horse_id":p["horse_id"],"reason":str(exc) or type(exc).__name__})
+            T.dump(DB/"stage248-aw-quarantined-duplicates.json",quarantine)
+            print("FRIDAY_AW_FINAL_EXACT",json.dumps({"actions":actions,"held":held,"quarantined":len(quarantine)}),flush=True)
+        elif batch["method"]=="aw_short_archive":
             import re,hashlib
             actions=[];held=[]
             card_by={str(h["horse_id"]):h for h in cards}
@@ -589,7 +675,7 @@ def sweep(m,ev,active,ov):
             actions,held=monday_public_repairs(doc,cards,before)
         progress["last_lightweight_repair_key"]=key
     after,rr2,mm2=audit()
-    if batch["method"] in ("aw_exact_monthly_fields","aw_archive_identity","aw_short_archive"):
+    if batch["method"] in ("aw_exact_monthly_fields","aw_archive_identity","aw_short_archive","aw_final_exact_records"):
         aw=[h for h in active if h.get("course") in ("Newcastle (AW)","Dundalk (AW)")]
         awids={str(h["horse_id"]) for h in aw}
         ar=R.reviews(aw,[o for o in ov if str(o["horse_id"]) in awids],ev)
