@@ -1,0 +1,132 @@
+name: Jumps model input parity - read-only launch snapshot audit
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/jumps-model-input-parity-audit.yml'
+      - 'scripts/jumps_model_input_parity_audit.py'
+  workflow_dispatch:
+permissions:
+  contents: write # read access to existing private draft backup; no mutations performed
+  actions: read
+concurrency:
+  group: jumps-model-input-parity-audit
+  cancel-in-progress: false
+jobs:
+  database:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_RUN: '46292321767'
+      TARGET_DAY: '2026-11-30'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Validate audit script before restoring
+        run: python -m py_compile scripts/jumps_model_input_parity_audit.py
+      - name: Verify completed upstream and encrypted snapshot manifest
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_RUN" =~ ^[0-9]+$ ]]
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          mkdir -p stage239-work/{sealed,restored,evidence} stage231-report
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" | jq -e --arg repo "$GITHUB_REPOSITORY" '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .head_repository.full_name==$repo and .path==".github/workflows/stage238d-three-refusal-repairs.yml" and .head_sha=="0f6e67bb400cdb393e34f8401f7c4dd060e1c8ee"' >/dev/null
+          gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name "stage238d-three-refusal-repairs-$SOURCE_RUN" --dir stage239-work/evidence
+          python - <<'PY'
+          import json,pathlib as P,os,re,subprocess
+          w=P.Path('stage239-work');e=w/'evidence';repo=os.environ['GITHUB_REPOSITORY']
+          m=json.loads((e/'manifest.json').read_text());r=json.loads((e/'backup-receipt.json').read_text())
+          assert m['schema']=='stage238d-candidate-v1' and m['status']=='MONDAY_THREE_REFUSALS_REPAIRED_CANDIDATE_NOT_DEPLOYED' and m['model_parity_verified'] is False and set(m['views'])=={'shared','g5-stage167'} and m['production_changed'] is False
+          assert r['status']=='ENCRYPTED_DRAFT_BACKUP_SAVED' and r['tag'].startswith('stage238d-history-'+os.environ['SOURCE_RUN']+'-')
+          rel=json.loads(subprocess.check_output(['gh','api',f'repos/{repo}/releases/{int(r["release_id"])}'],text=True))
+          assert rel['draft'] is True and rel['tag_name']==r['tag']
+          assets={a['name']:a for a in rel['assets']}
+          assert {k:v['size'] for k,v in assets.items()}==r['encrypted_assets']
+          assert 'SHA256SUMS' in assets and len(assets)>1
+          for name,a in assets.items():
+              assert name=='SHA256SUMS' or re.fullmatch(r'history\.tar\.gz\.gpg\.part-[0-9]{3}',name)
+              with (w/'sealed'/name).open('wb') as f:subprocess.run(['gh','api',f'repos/{repo}/releases/assets/{int(a["id"])}','-H','Accept: application/octet-stream'],stdout=f,check=True)
+              assert (w/'sealed'/name).stat().st_size==a['size']
+          PY
+          (cd stage239-work/sealed && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage242-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          cat stage239-work/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage239-work/restored
+          python - <<'PY'
+          import hashlib,json,pathlib as P,datetime as D,sqlite3,os
+          from zoneinfo import ZoneInfo
+          w=P.Path('stage239-work');m=json.loads((w/'evidence/manifest.json').read_text())
+          assert json.loads((w/'restored/manifest.json').read_text())==m
+          target='2026-11-30' # Historical audit only; no live scoring or publication
+          assert m['target_exclusive']==target,'Snapshot is for a different declaration day; do not relabel'
+          for view,v in m['views'].items():
+              for file,k in [('candidate.sqlite','database_sha256'),('candidate-reference.csv','reference_sha256')]:
+                  p=w/'restored'/view/file
+                  with p.open('rb') as f:assert hashlib.file_digest(f,'sha256').hexdigest()==v[k]
+              with sqlite3.connect((w/'restored'/view/'candidate.sqlite').resolve().as_uri()+'?mode=ro',uri=True) as c:
+                  assert c.execute('pragma quick_check').fetchall()==[('ok',)]
+                  assert c.execute('select max(race_date),count(*) from historical_races').fetchone()==(v['through'],v['races'])
+                  assert v['through']<target
+          print('Both encrypted history views restored and verified')
+          PY
+          rm -rf stage239-work/sealed
+      - name: Restore immutable original specialist source and reference
+        run: |
+          set -euo pipefail
+          mkdir -p parity-input/{stage2,stage4} parity-report
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/13887489848" | jq -e '.expired==false and .workflow_run.id==43089770857 and .digest=="sha256:13ad3b63072bf7c104f777e8cd57706a2fe3cfdd2c3ef27a0ccfa12c16a1e504"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/13889536642" | jq -e '.expired==false and .workflow_run.id==43089770857 and .digest=="sha256:7720db3a66af2f918c65c63ab21b4e1f9a3c1bf10ffb97867411a7ebeda06826"' >/dev/null
+          gh run download 43089770857 --repo "$GITHUB_REPOSITORY" --name stage2-historical-staging-database --dir parity-input/stage2
+          gh run download 43089770857 --repo "$GITHUB_REPOSITORY" --name stage4-reference-named-events-and-winners --dir parity-input/stage4
+          df -h .
+      - name: Compare original core against both verified launch views
+        run: python -u scripts/jumps_model_input_parity_audit.py database
+      - name: Upload aggregate comparison only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jumps-model-database-parity-${{ github.run_id }}
+          path: parity-report/
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Remove all private database copies
+        if: always()
+        run: rm -rf stage239-work parity-input "$RUNNER_TEMP/stage242-gnupg"
+  provenance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Retrieve original pre-launch prospective selection provenance
+        run: |
+          set -euo pipefail
+          mkdir -p parity-input/{selection,launch} parity-report
+          gh run download 46307954679 --repo "$GITHUB_REPOSITORY" --name stage240-standalone-performance-46307954679 --dir parity-input/selection
+          gh run download 46312686858 --repo "$GITHUB_REPOSITORY" --name stage241-monday-alternative-preview-46312686858 --dir parity-input/launch
+          python -u scripts/jumps_model_input_parity_audit.py provenance
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: jumps-model-selection-provenance-${{ github.run_id }}
+          path: parity-report/
+          if-no-files-found: warn
+          retention-days: 14
