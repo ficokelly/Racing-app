@@ -443,7 +443,7 @@ def jumps_reconcile_metadata(db,ref,data,key):
     return status,{"sources":sources,"preserved_existing_metadata":True}
 
 def jumps_monthly_merge(active,monthly,source,version,allowed_courses=None):
-    assert TARGET=="2026-12-03" and version==135
+    assert version==135 and (TARGET=="2026-12-03" or (TARGET=="2026-12-04" and set(allowed_courses or ())=={"Newcastle (AW)","Dundalk (AW)"}))
     cards={str(x["horse_id"]):x for x in active if x.get("course") in (allowed_courses or JUMPS_PRIORITY)}
     assert cards,"EMPTY_JUMPS_CENSUS"
     wanted={v:C.defaultdict(dict) for v in T.VIEWS}

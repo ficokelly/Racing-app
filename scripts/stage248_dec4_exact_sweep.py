@@ -276,7 +276,20 @@ def sweep(m,ev,active,ov):
     if progress.get("last_lightweight_repair_key")==key:
         actions=[];held=[{"reason":"UNCHANGED_EVIDENCE_PREVIOUSLY_ATTEMPTED"}]
     else:
-        if batch["method"]=="sandown_identity_void":
+        if batch["method"]=="aw_exact_monthly_fields":
+            assert all(h.get("course") in ("Newcastle (AW)","Dundalk (AW)") for h in cards)
+            slots=set(batch["slots"])
+            # Target only the seven identified historical fields. The existing
+            # validated full-field merger verifies identities, outcomes and
+            # metadata before any insert, and retains unresolved conflicts.
+            scoped={v:[{**x,"missing_starts":[z for z in x["missing_starts"] if str(z["source_race_id"]) in slots and (str(x["horse_id"]),z["date"]) in pairs],"richer_source_fields":[]} for x in rows] for v,rows in mm.items()}
+            actions=[];held=[]
+            if any(x["missing_starts"] for rows in scoped.values() for x in rows):
+                source=R.retained_kaggle_source()
+                actions=R.jumps_monthly_merge(cards,scoped,source,135,allowed_courses={"Newcastle (AW)","Dundalk (AW)"})
+                held=[x for x in actions if str(x.get("status","")).startswith(("HELD","OVERLAP"))]
+            print("FRIDAY_AW_EXACT_MONTHLY",json.dumps(actions,default=str),flush=True)
+        elif batch["method"]=="sandown_identity_void":
             actions=[];held=[]
             # Public result and pedigree independently checked on Irishracing
             # and Sporting Life. Only repair the exact existing PU row; never
@@ -434,6 +447,15 @@ def sweep(m,ev,active,ov):
             actions,held=monday_public_repairs(doc,cards,before)
         progress["last_lightweight_repair_key"]=key
     after,rr2,mm2=audit()
+    if batch["method"]=="aw_exact_monthly_fields":
+        aw=[h for h in active if h.get("course") in ("Newcastle (AW)","Dundalk (AW)")]
+        awids={str(h["horse_id"]) for h in aw}
+        ar=R.reviews(aw,[o for o in ov if str(o["horse_id"]) in awids],ev)
+        am=R.monthly_compare(aw,index)
+        at=R.monthly_tasks(R.monthly_gate(ar,am),am)
+        summary={v:{"runners":len(aw),"gap_horses":len({x["horse_id"] for x in at[v] if R.gap(x)}),"gaps":[{"horse":x["horse"],"horse_id":x["horse_id"],"date":x.get("expected"),"status":x["status"]} for x in at[v] if R.gap(x)],"source_unresolved_horses":sum(bool(x.get("unresolved_identity_or_scope_rows")) for x in am[v])} for v in T.VIEWS}
+        T.dump(OUT/"aw-final-readback.json",summary)
+        print("FRIDAY_AW_READBACK",json.dumps(summary),flush=True)
     # Full jumps-only readback in the same restored checkpoint; no AW,
     # HPR or scoring changes. Apply monthly gate before counting horses.
     if batch["id"]=="friday-dreaming-blue-exact-suffix-v2":
