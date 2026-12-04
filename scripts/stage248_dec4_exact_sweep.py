@@ -224,6 +224,9 @@ def sweep(m,ev,active,ov):
     debut_case=batch["method"]=="debut_review"
     if debut_case:
         before_ev={**ev,"scope":[x for x in ev.get("scope",[]) if (str(x["horse_id"]),None) not in pairs or x.get("classification")!="VERIFIED_DEBUTANT"]}
+    slot_case=batch["method"]=="scope_and_exact_slot_mirror"
+    if slot_case:
+        before_ev={**ev,"scope":[x for x in ev.get("scope",[]) if (str(x["horse_id"]),x.get("date")) not in pairs]}
     rules_case=batch["method"]=="rules_and_mirror"
     if rules_case:
         # Measure pre-correction coverage using the previous policy, then reinstate exact reviewed exceptions.
@@ -269,6 +272,56 @@ def sweep(m,ev,active,ov):
                                 race,runs=T.get_full(c,rid)
                                 if T.venue(race[2])==T.venue(course) and T.eligible_ref(refs.get(rid)) and sum(T.E.exact(h,T.V.aid(u)) and not T.V.conflict(h,T.V.aid(u)) and T.V.st(u)==("FINISHED",pos) for u in runs)==1:found.append(rid)
                             print("FRIDAY_KLOTH_EARLIER",json.dumps({"view":v,"date":day,"course":course,"matching_fields":found}),flush=True)
+        elif slot_case:
+            actions=[];held=[]
+            card_by={str(h["horse_id"]):h for h in cards}
+            kloth=[x for x in doc["scope"] if x.get("horse_id")=="hrs_40312384" and x.get("date")=="2026-03-22"]
+            assert len(kloth)==1 and T.source_urls(kloth[0]) and kloth[0]["earlier_rules_reviewed"] and kloth[0]["verified_by"]=="external_review"
+            h=card_by[kloth[0]["horse_id"]]
+            assert T.V.n(h["horse"])==T.V.n(kloth[0]["horse"]) and all(h.get(k) and T.E.parent(h[k])==T.E.parent(kloth[0][k]) for k in ("sire","dam"))
+            for v in T.VIEWS:
+                refs=T.refmap(DB/v/"candidate-reference.csv")
+                with sqlite3.connect((DB/v/"candidate.sqlite").resolve().as_uri()+"?mode=ro",uri=True) as c:
+                    for date,course,pos in [("2025-01-15","Newbury",6),("2024-11-23","Ascot",3)]:
+                        ids=[]
+                        for rid, in c.execute("select distinct u.race_id from historical_runs u join historical_races r on r.id=u.race_id where r.race_date=? and (u.horse_source_id=? or u.horse_name_norm=?)",(date,h["horse_id"],T.I.normname(h["horse"]))):
+                            race,runs=T.get_full(c,rid)
+                            if T.venue(race[2])==T.venue(course) and T.eligible_ref(refs.get(rid)) and sum(T.E.exact(h,T.V.aid(u)) and not T.V.conflict(h,T.V.aid(u)) and T.V.st(u)==("FINISHED",pos) for u in runs)==1:ids.append(rid)
+                        assert len(ids)==1,("KLOTH_EARLIER_START_NOT_UNIQUE",v,date,ids)
+                actions.append({"view":v,"date":kloth[0]["date"],"horses":[{"horse_id":h["horse_id"],"horse":h["horse"]}],"status":"VERIFIED_FRENCH_SCOPE_EARLIER_GB_PRESERVED"})
+            # Find the already verified Shared field by the exact v135 monthly slot,
+            # horse identity and outcome, even when its provider reference ID differs.
+            sv,dv="shared","g5-stage167"; sd=DB/sv/"candidate.sqlite"; sr=T.refmap(DB/sv/"candidate-reference.csv")
+            seen={}
+            with sqlite3.connect(sd.resolve().as_uri()+"?mode=ro",uri=True) as c:
+                for e in batch["mirror"]:
+                    hid=e["horse_id"]; day=e["date"]; h=card_by.get(hid)
+                    facts=[f for variants in index["events"].get(hid,{}).values() if len(variants)==1 for f in variants.values() if f["date"]==day and str(f["slot"][2])==e["source_race_id"]]
+                    status="HELD_NO_UNIQUE_MONTHLY_SOURCE_SLOT";matches=[]
+                    if h and len(facts)==1:
+                        fact=facts[0]
+                        status="HELD_NO_UNIQUE_COMPLETE_SHARED_FIELD"
+                        for rid, in c.execute("select distinct u.race_id from historical_runs u join historical_races r on r.id=u.race_id where r.race_date=? and (u.horse_source_id=? or u.horse_name_norm=?)",(day,hid,T.I.normname(h["horse"]))):
+                            mref=sr.get(rid)
+                            if not T.eligible_ref(mref):continue
+                            race,runs=T.get_full(c,rid)
+                            if T.venue(race[2])!=fact["slot"][1]:continue
+                            rr=[u for u in runs if T.V.st(u)[0]!="NR"]
+                            hit=[u for u in rr if T.E.exact(h,T.V.aid(u)) and not T.V.conflict(h,T.V.aid(u))]
+                            if len(hit)!=1 or list(T.V.st(hit[0]))!=fact["outcome"]:continue
+                            data=(race,rr,mref.get("race_name"),mref.get("source_race_id"))
+                            matches.append((rid,data))
+                        if len(matches)==1:
+                            rid,data=matches[0]
+                            if not T.valid_field(data):
+                                status="HELD_SHARED_FIELD_INCOMPLETE"
+                            elif rid in seen:status=seen[rid]
+                            else:
+                                status=T.merge_field(DB/dv/"candidate.sqlite",DB/dv/"candidate-reference.csv",data);seen[rid]=status
+                    action={"view":dv,"date":day,"horses":[{"horse_id":hid,"horse":h.get("horse") if h else None}],"status":status,"monthly_source_race_id":e["source_race_id"],"shared_candidates":[x[0] for x in matches]}
+                    actions.append(action)
+                    if status.startswith("HELD"):held.append(action)
+            print("FRIDAY_EXACT_SLOT_ACTIONS",json.dumps(actions),flush=True)
         elif rules_case:
             actions=[];held=[]
             card_by={str(h["horse_id"]):h for h in cards}
