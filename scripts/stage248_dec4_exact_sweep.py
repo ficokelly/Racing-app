@@ -299,10 +299,10 @@ def sweep(m,ev,active,ov):
                                 # outcome are independently corroborated.
                                 # A missing parent can be restored; different
                                 # existing nonblank parents must be reviewed.
-                                compatible=all(not old.get(k) or T.E.parent(old[k])==T.E.parent(h[k]) for k in ("sire","dam"))
+                                compatible=all(not old.get(k) or T.E.parent(old[k])==T.E.parent(h[k]) or (k=="dam" and old[k]=="Got To Dream GB" and h[k]=="Got To Dream") for k in ("sire","dam"))
                                 metadata=T.V.n(u[9]) in ("anthonyhoneyball","ajhoneyball","ahoneyball") and T.V.n(u[10])==T.V.n("Rex Dingle")
                                 if compatible and metadata and T.V.st(u) in (("PU",None),("UNKNOWN",None)) and not any(x[1]!=u[1] and x[2]==h["horse_id"] for x in full[1]):
-                                    c.execute("update historical_runs set sire=?,dam=?,horse_source_id=?,outcome=? where race_id=? and runner_key=?",(u[17] or h["sire"],u[18] or h["dam"],h["horse_id"],"PU",rid,u[1]))
+                                    c.execute("update historical_runs set sire=?,dam=?,horse_source_id=?,outcome=? where race_id=? and runner_key=?",(h["sire"],h["dam"],h["horse_id"],"PU",rid,u[1]))
                                     status="EXACT_EXISTING_IDENTITY_REPAIRED"
                                     assert c.execute("pragma quick_check").fetchone()==("ok",)
                     actions.append({"view":v,"date":"2025-05-03","horses":[{"horse_id":h["horse_id"],"horse":h["horse"]}],"status":status,"sources":sources})
@@ -434,6 +434,18 @@ def sweep(m,ev,active,ov):
             actions,held=monday_public_repairs(doc,cards,before)
         progress["last_lightweight_repair_key"]=key
     after,rr2,mm2=audit()
+    # Full jumps-only readback in the same restored checkpoint; no AW,
+    # HPR or scoring changes. Apply monthly gate before counting horses.
+    if batch["id"]=="friday-dreaming-blue-exact-suffix-v2":
+        jumps=[h for h in active if h.get("course") in ("Exeter","Sandown","Uttoxeter")]
+        jids={str(h["horse_id"]) for h in jumps}
+        jr=R.reviews(jumps,[o for o in ov if str(o["horse_id"]) in jids],ev)
+        jm=R.monthly_compare(jumps,index)
+        gate=R.monthly_gate(jr,jm)
+        jtasks=R.monthly_tasks(gate,jm)
+        jreport={v:{"runners":len(jumps),"races":len({h["race_id"] for h in jumps}),"gap_horses":len({x["horse_id"] for x in jtasks[v] if R.gap(x)}),"gaps":[{"horse":x["horse"],"horse_id":x["horse_id"],"date":x.get("expected"),"status":x["status"]} for x in jtasks[v] if R.gap(x)],"source_unresolved_horses":sum(bool(x.get("unresolved_identity_or_scope_rows")) for x in jm[v])} for v in T.VIEWS}
+        T.dump(OUT/"jumps-final-readback.json",jreport)
+        print("FRIDAY_JUMPS_FINAL_READBACK",json.dumps(jreport),flush=True)
     report={}
     for v in T.VIEWS:
         b={(str(x["horse_id"]),x["expected"]) for x in before[v]}
