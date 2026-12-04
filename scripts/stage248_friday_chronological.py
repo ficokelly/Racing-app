@@ -9,10 +9,11 @@ from scripts import stage242_combined_14d as A
 from scripts import stage246nh_priority as N, stage246nl_targeted as NL
 W,DB,OUT,DATA=R.W,R.DB,R.OUT,R.DATA
 DAY=R.TARGET
-MEETING="ALL_JUMPS"
-assert DAY=="2026-12-04"
+MEETING=os.environ["JUMPS_MEETING"]
+assert DAY=="2026-12-04" and MEETING=="ALL"
 def emit(k,v):
-    with open(os.environ["GITHUB_OUTPUT"],"a") as f:print(f"{k}={str(v).lower()}",file=f)
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"],"a") as f:print(f"{k}={str(v).lower()}",file=f)
 def clock(r):return A.stamp(r["race_time"])
 def now():return A.now()
 def prepare():
@@ -177,181 +178,186 @@ def publish():
         finally:S.run(["git","worktree","remove","--force",str(dest)],check=False)
     raise RuntimeError("PUBLICATION_CONFLICT_RETRIES_EXHAUSTED")
 
-# Friday only: a single restored checkpoint, chronological independent fields.
-# No change to specialist formulas or route weights.
-import signal
-MEETINGS={"Uttoxeter","Exeter","Sandown"}
-HELD_ID="rac_32306532856"
-CACHE=W/"friday-people-cache.json"
-FULL=W/"friday-full-cards.json"
-REPORT=W/"friday-race-progress.json"
-def refresh():
-    # Keep full real declarations separate from scorer subsets.
-    S.run([sys.executable,"collect-racecards.py"],check=True,timeout=150)
-    doc=T.read(DATA/"racecards.json")
-    assert D.timedelta(0)<=now()-A.stamp(doc["collected_at"])<D.timedelta(minutes=10),"STALE_CARD"
-    T.dump(FULL,doc)
-    return doc
-def classify(rr):
+
+# One immutable pre-day checkpoint; the order of the race queue is independent
+# of the model family. Keep original model-specific features and model weights.
+def classify(rr,routes):
     import stage137_frozen_d_race_type_walkforward as S137
     import stage143_specialist_evidence_2026 as A143
     import stage108_model_g2 as G108
     from stage153_roi_combined import type_for,STAGE156_ROUTES
     config=T.read(P.Path("scripts/stage143_race_type_specialist_config.json"))
     assert config["type_count"]==59
-    first=rr[0];title=str(first.get("race_name") or "");region=G108.paper_region(first)
+    first=rr[0]; title=str(first.get("race_name") or "");region=G108.paper_region(first)
     assert region in ("GB","IRELAND")
-    e=[str(first["race_id"]),DAY,str(first["course"]),str(first.get("type") or ""),str(first.get("surface") or ""),first.get("distance_f"),first.get("going"),str(first.get("race_class") or "")]
-    starters=[[None]*16+[h.get("ofr")] for h in rr]
-    info,broad,group,subtype=S137.race_catalogue(e,region,title,starters)
-    meta=dict(race_id=e[0],date=DAY,course=e[2],race_name=title,kind=info["discipline"],broad=broad,subtype=subtype,official_tier=info["classification_code"])
+    assert len({str(r.get("race_id")) for r in rr})==len({str(r.get("race_name")) for r in rr})==1
+    entry=[str(first["race_id"]),DAY,str(first["course"]),str(first.get("type") or ""),str(first.get("surface") or ""),first.get("distance_f"),first.get("going"),str(first.get("race_class") or "")]
+    info,broad,group,subtype=S137.race_catalogue(entry,region,title,[[None]*16+[r.get("ofr")] for r in rr])
+    meta=dict(race_id=entry[0],date=DAY,course=entry[2],race_name=title,kind=info["discipline"],broad=broad,subtype=subtype,official_tier=info["classification_code"])
     result,reason=A143.classified(meta,{},config)
     legacy={"maiden hurdle":"HURDLE_MAIDEN","handicap hurdle":"HURDLE_HANDICAP","novice hurdle":"HURDLE_NOVICE","novice handicap hurdle":"HURDLE_NOVICE_HANDICAP","beginners chase":"CHASE_BEGINNERS","handicap chase":"CHASE_HANDICAP","novice handicap chase":"CHASE_NOVICE_HANDICAP","nh flat open":"NH_FLAT_OPEN","aw maiden":"AW_MAIDEN","aw nursery":"AW_NURSERY","aw handicap":"AW_HANDICAP","auction restricted":"AW_AUCTION_RESTRICTED_SALES"}
-    if "junior" in title.lower() and "hurdle" in title.lower():return "HURDLE_JUVENILE"
-    if result and result["route"] in STAGE156_ROUTES:return result["route"]
-    return legacy.get(type_for(rr))
-def people(rr):
-    data=T.read(DATA/"strike-rates.json",{})
-    assert data.get("as_of")==R.PREV,"STALE_PEOPLE_SNAPSHOT"
-    period=data["periods"]["14"];cache=T.read(CACHE,{"as_of":data["as_of"],"people":{}})
-    assert cache["as_of"]==data["as_of"]
-    added=reused=0;missing=[];selected={}
-    for h in rr:
-        for role,table in (("trainer","trainers"),("jockey","jockeys")):
-            pid=str(h.get(role+"_id") or "")
-            if not pid:
-                missing.append({"role":role,"name":h.get(role),"reason":"NO_PERSON_ID"});continue
-            k=role+":"+pid
-            if k in selected:continue
-            if k in cache["people"]:reused+=1
+    typ="HURDLE_JUVENILE" if "junior" in title.lower() and "hurdle" in title.lower() else result["route"] if result and result["route"] in STAGE156_ROUTES else legacy.get(type_for(rr))
+    assert typ in routes,("NO_APPROVED_ROUTE",typ,reason)
+    return typ
+def chronological():
+    import re
+    m=R.restore();ev=R.evidence()
+    index=T.read(DB/"stage248-monthly-source-index.json",{})
+    assert index.get("version")==135 and index.get("cutoff")==R.PREV
+    # Match the full, completed 11:21 audit. Refresh once when stale and
+    # keep the original people data independent of target-day results.
+    audit=T.read(W/"prior/jumps-final-readback.json",{})
+    assert set(audit)==set(T.VIEWS) and all(x["races"]==20 and x["gap_horses"]==1 for x in audit.values())
+    assert all({g["horse_id"] for g in x["gaps"]}=={"hrs_19877732"} for x in audit.values())
+    conf=A.read(A.CONF); bundle=A.read(DATA/"stage225-calibration-parameters.json")
+    assert bundle["parity"]["status"]=="PASS" and bundle["history_through"]<DAY
+    source=P.Path(".github/workflows/stage196f-route-first-combined.yml").read_text()
+    rmatch=re.search(r"(?m)^([ ]*)cat > stage196-work/routes.json <<'ROUTES'\n([\s\S]*?)^\1ROUTES[ ]*$",source)
+    assert rmatch
+    routes=json.loads(textwrap.dedent(rmatch.group(2)))
+    for k,v in conf["overrides"].items():routes[k].update({a:b for a,b in v.items() if a!="family"})
+    people=T.read(DATA/"strike-rates.json",{})
+    assert people.get("as_of")==R.PREV,"STALE_PEOPLE_SNAPSHOT"
+    period=people["periods"]["14"];person_cache={}
+    def people_for(rr):
+        hits=0;misses=0;absent=[];perhorse={}
+        for h in rr:
+            stats={}
+            for role in ("trainer","jockey"):
+                pid=h.get(role+"_id");name=h.get(role)
+                key=(role,str(pid or "name:"+A.norm(name)),people["as_of"],14)
+                if key in person_cache:hits+=1
+                else:
+                    misses+=1
+                    mapping=period[role+"s"];value=mapping.get(str(pid)) if pid else None
+                    if value is None:
+                        # Only use a unique explicit name-keyed aggregate, not a
+                        # different provider ID with a similar name.
+                        value=mapping.get("name:"+A.norm(name))
+                    person_cache[key]=value
+                stats[role]=person_cache[key]
+                if stats[role] is None:absent.append({"role":role,"id":pid,"name":name})
+            perhorse[h["horse_id"]]=stats
+        return perhorse,{"reused":hits,"new_lookups":misses,"missing":absent,"as_of":people["as_of"],"coverage_complete":period.get("coverage_complete",False)}
+    def fresh(force=False):
+        z=T.read(DATA/"racecards.json")
+        if force or not z or now()-A.stamp(z["collected_at"])>D.timedelta(minutes=5):
+            S.run([sys.executable,"collect-racecards.py"],check=True,timeout=150)
+            z=T.read(DATA/"racecards.json")
+        assert D.timedelta(0)<=now()-A.stamp(z["collected_at"])<D.timedelta(minutes=10)
+        return z
+    def groups(z):
+        d=C.defaultdict(list)
+        for h in z["runners"]:
+            if h.get("date")==DAY and h.get("course") in ("Exeter","Sandown","Uttoxeter") and T.active_runner(h):d[str(h["race_id"])].append(h)
+        return d
+    z=fresh(); initial=groups(z)
+    queue=sorted(initial,key=lambda rid:clock(initial[rid][0]))
+    assert queue
+    report=[]; seen=set(); results=[]
+    print("FRIDAY_CHRONOLOGICAL_QUEUE",json.dumps([{"id":rid,"time":initial[rid][0]["race_time"],"meeting":initial[rid][0]["course"]} for rid in queue]),flush=True)
+    # Scope the HPR ledger helper to the verified pre-day facts. The
+    # newly reviewed void event is an exact exception, not an outcome.
+    R.H.evidence=lambda:{**ev,"abandoned":[e for e in ev.get("abandoned",[]) if e.get("time") is not None]}
+    original_process=A.process
+    for rid in queue:
+        row={"race_id":rid,"time":initial[rid][0]["race_time"],"course":initial[rid][0]["course"]}
+        current=None
+        try:
+            current=fresh();rr=groups(current).get(rid,[])
+            if not rr or clock(rr[0])<=now()+D.timedelta(minutes=2):
+                raise RuntimeError("PREOFF_WINDOW_CLOSED_OR_NO_FIELD")
+            assert len(rr)>=2 and len({h["horse_id"] for h in rr})==len(rr)
+            assert all(all(h.get(k) for k in ("horse_id","sire","dam","trainer","jockey","lbs")) for h in rr)
+            typ=classify(rr,routes);spec=routes[typ];model=spec["model"];family=conf["overrides"].get(typ,{}).get("family")
+            row.update(race_type=typ,model=model,form_gap_horses=[h["horse"] for h in rr if h["horse_id"]=="hrs_19877732"])
+            print("FRIDAY_RACE_START",json.dumps(row),flush=True)
+            subset=A.card_subset(current,{rid},DAY)
+            T.dump(W/"effective-cards.json",subset)
+            T.dump(W/"card-fingerprints.json",{rid:PUBLISH.fingerprint(current)[rid]})
+            T.dump(OUT/"state.json",{"target":DAY,"status":"READY_FOR_SCORING","score_ready":True,"form_complete":False})
+            T.dump(OUT/"jumps-scoring-scope.json",{"source_run":int(os.environ["SOURCE_RUN"]),"target":DAY,"eligible":[rid]})
+            # These specialist recipes themselves reconstruct historical HPR;
+            # run the ledger refresh only for adapters that actually read it.
+            ledger_model=model.startswith(("G5_","G4_","E92_")) or model in ("G","G2_FROZEN","G3_LEARNED","E_75_25_WITH_HPR")
+            internal_hpr=model.startswith(("D137_HPR","D142_")) or model in ("STAGE143_TYPE_EVIDENCE","STAGE146_A_RETRAINED_TRENDS")
+            hpr_status="NOT_REQUIRED"
+            if ledger_model:
+                try:
+                    rev=R.reviews(rr,[],ev);rev=R.monthly_gate(rev,R.monthly_compare(rr,index))
+                    rating=R.rate(rr,rev,{},ev,m)
+                    row["hpr_audit"]=rating
+                    hpr_status=rating["status"]
+                except Exception as exc:
+                    row["hpr_error"]=str(exc)[:350]
+                    hpr_status="REFRESH_FAILED_LAST_VERIFIED_LEDGER"
+            elif internal_hpr:hpr_status="RECONSTRUCTED_BY_APPROVED_MODEL_IF_SUCCESSFUL"
+            # Always cache the same dated person snapshot; no today's results
+            # or odds can enter the features of any later race.
+            stats,person_audit=people_for(rr);row["people"]=person_audit;row["hpr"]=hpr_status
+            print("FRIDAY_RACE_INPUTS",json.dumps(row,default=str),flush=True)
+            T.dump(DATA/"racecards.json",subset)
+            remaining=lambda:max(1,int((clock(rr[0])-now()).total_seconds())-100)
+            def bounded(args,log,timeout=5400):
+                return original_process(args,log,timeout=min(timeout,remaining(),900))
+            A.process=bounded
+            if family in ("A","D","Dc"):
+                # Direct approved routes need no frozen specialist engine.
+                base={"date":DAY,"race_id":rid,"race_time":rr[0]["race_time"],"course":rr[0]["course"],"time":clock(rr[0]).strftime("%H:%M"),"race_name":rr[0]["race_name"],"race_type":typ,"race_group":"jumps","field_size":len(rr),"runners":[{"horse":h["horse"],"horse_id":h["horse_id"],"trainer":h.get("trainer"),"jockey":h.get("jockey"),"official_rating":h.get("ofr"),"age":h.get("age"),"weight":h.get("lbs"),"draw":h.get("draw")} for h in rr],"candidate_history":True,"probability_calibration_source_run":bundle["source_run"]}
+                ranked=A.run_direct(family,[base],subset,DAY,DB/"shared/candidate.sqlite",OUT/"chronological"/rid)
+                ranks=ranked.get(A.key(base));assert ranks,"NO_EXACT_DIRECT_FULL_FIELD"
+                original_snapshot=A.snapshot
+                try:
+                    A.snapshot=lambda _:None
+                    race=A.validate_rank(base,ranks,model,typ,bundle,spec,"chronological:"+family)
+                finally:A.snapshot=original_snapshot
+                A.finish({"races":[base]},[race],[],conf,DAY)
             else:
-                value=period.get(table,{}).get(pid)
-                # Absence is unknown, not zero. Never conflate names or invent rides.
-                cache["people"][k]=value;added+=1
-            selected[k]=cache["people"][k]
-            if selected[k] is None:missing.append({"role":role,"person_id":pid,"name":h.get(role)})
-    T.dump(CACHE,cache)
-    report={"as_of":data["as_of"],"new_cached":added,"reused":reused,"missing":missing,"source_coverage_complete":period.get("coverage_complete",False),"snapshot_source":"existing audited 14-day snapshot"}
-    print("FRIDAY_PEOPLE",json.dumps(report),flush=True)
-    return report,selected
-def restore_code():
-    S.run(["git","restore","--source",os.environ["GITHUB_SHA"],"--worktree","--","*.py","data/strategy-historical-model.json","data/strategy-model-b-historical.json","data/strategy-model-c-historical.json","data/roi-racetype-route-map.json","reports/stage30/stage30-summary.json"],check=True)
-def write_csv(path,rows,cols):
-    with path.open("w",newline="") as f:
-        w=csv.DictWriter(f,fieldnames=cols);w.writeheader();w.writerows(rows)
-def one(rid):
-    doc=T.read(FULL)
-    if now()-A.stamp(doc["collected_at"])>D.timedelta(minutes=5):doc=refresh()
-    rr=[h for h in doc["runners"] if h.get("date")==DAY and str(h.get("race_id"))==rid and T.active_runner(h)]
-    assert len(rr)>=2 and len({h["horse_id"] for h in rr})==len(rr),"FIELD_NOT_COMPLETE"
-    assert rid!=HELD_ID and rr[0]["course"] in MEETINGS
-    assert clock(rr[0])>now()+D.timedelta(minutes=2),"RACE_TOO_CLOSE"
-    assert all(all(h.get(k) for k in ("horse_id","sire","dam","trainer","jockey","lbs")) for h in rr),"CURRENT_METADATA_MISSING"
-    assert not any(str(h.get("race_status") or "").lower() in ("finished","resulted","final","completed","abandoned","cancelled","void") for h in rr)
-    old=T.read(DATA/"strategy-combined-14d.json",{"races":[]})
-    if any(str(x["race_id"])==rid and x.get("date")==DAY for x in old["races"]):return
-    first=rr[0];rt=classify(rr);assert rt,"UNCLASSIFIED_RACE"
-    scope={"target":DAY,"meeting":first["course"],"source_run":int(os.environ["SOURCE_RUN"]),"eligible":[rid],"held":[],"form_status":"NO_IDENTIFIED_GAP_PARTIAL_SOURCE_COVERAGE"}
-    state={"target":DAY,"status":"READY_FOR_SCORING","score_ready":True,"input_coverage_status":"PARTIAL_NOT_CERTIFIED","form_complete":False,"hpr_complete":False,"people_complete":False,"scope":scope}
-    T.dump(OUT/"state.json",state);T.dump(OUT/"jumps-scoring-scope.json",scope)
-    fp=PUBLISH.fingerprint(doc);T.dump(W/"card-fingerprints.json",{rid:fp[rid]})
-    subset=A.card_subset(doc,{rid},DAY)
-    T.dump(W/"effective-cards.json",subset);T.dump(DATA/"racecards.json",subset)
-    materialize()
-    route=T.read(P.Path("stage196-work/routes.json")).get(rt)
-    assert route,"NO_APPROVED_ROUTE"
-    model=route["model"];conf=T.read(A.CONF);spec=conf["overrides"].get(rt,{})
-    direct=spec.get("family") in ("A","D","Dc")
-    # These routes consume the external HPR ledger. Other HPR-enabled recipes
-    # reconstruct it within their approved specialist adapter. Do not separately
-    # run an HPR update for A/D/Dc or E75_NO_HPR.
-    external_hpr=(model.startswith(("G5_","G4_","G2_","G3_","E92_")) or model=="G" or model=="E_75_25_WITH_HPR")
-    internal_hpr=(not direct and not external_hpr and ("HPR" in model and "NO_HPR" not in model or model.startswith(("D142_","STAGE143_","STAGE146_"))))
-    hpr={"status":"NOT_REQUIRED" if not (external_hpr or internal_hpr) else "INTERNAL_APPROVED_RECIPE"}
-    if external_hpr:
-        ev=R.evidence()
-        # The dated void evidence belongs in this audit, not an invented off time.
-        original=R.H.evidence
-        R.H.evidence=lambda:{**ev,"abandoned":[e for e in ev.get("abandoned",[]) if e.get("time")]}
-        try:
-            reviews=R.reviews(rr,[],ev)
-            hpr=R.rate(rr,reviews,{},ev,{})
-            shutil.copy2(R.CAND,W/"hpr-candidate.sqlite")
-        finally:R.H.evidence=original
-    pr,values=people(rr)
-    scope.update(model=model,race_type=rt,hpr=hpr,people=pr)
-    T.dump(OUT/"jumps-scoring-scope.json",scope)
-    print("FRIDAY_RACE_START",json.dumps({"id":rid,"time":first["race_time"],"course":first["course"],"route":rt,"model":model,"hpr":hpr["status"]}),flush=True)
-    o=P.Path("stage196-output");sm=o/"interim-combined.csv";ar=o/"all-runners.csv"
-    sm.unlink(missing_ok=True);ar.unlink(missing_ok=True);(OUT/"combined-14d-selections.json").unlink(missing_ok=True)
-    if direct:
-        # Exact approved direct adapter: no frozen-engine initialization needed.
-        row={"date":DAY,"course":first["course"],"time":first["race_time"][11:16],"race_type":rt,"race_name":first["race_name"],"model":model,"status":"NO_EXACT_MODEL_OUTPUT"}
-        write_csv(sm,[row],list(row));write_csv(ar,[],["date","course","time","model","horse","rank"])
-    else:
-        try:
-            ret=S.run([sys.executable,"-u","stage196-work/engine.py"],check=False)
-            print("FRIDAY_SPECIALIST_RETURN",rid,ret.returncode,flush=True)
-        finally:restore_code()
-        T.dump(DATA/"racecards.json",subset)
-        assert sm.is_file() and ar.is_file(),"NO_SPECIALIST_OUTPUT"
-        summary=list(csv.DictReader(sm.open()))
-        assert len(summary)==1 and summary[0]["race_type"]==rt and summary[0]["model"]==model,"CLASSIFICATION_OR_ROUTE_MISMATCH"
-    score()
-    z=T.read(OUT/"combined-14d-selections.json",{})
-    assert len(z.get("races",[]))==1 and z["races"][0]["race_id"]==rid,"NO_VERIFIED_RACE_RANKING"
-    row=z["races"][0]
-    row["form_recovery_status"]="NO_IDENTIFIED_GAP_PARTIAL_SOURCE_COVERAGE"
-    row["hpr_recovery_status"]=hpr["status"]
-    row["people_coverage_status"]="PARTIAL_NOT_CERTIFIED" if not pr["source_coverage_complete"] or pr["missing"] else "VERIFIED_SNAPSHOT"
-    row["people_as_of"]=pr["as_of"]
-    row["people_cache_reused"]=pr["reused"]
-    row["nap_nb"]=None # daily policy cannot be completed before all races.
-    cards={str(x["horse_id"]):x for x in rr}
-    for h in row["runners"]:
-        orig=cards[str(h["horse_id"])]
-        for role in ("trainer","jockey"):
-            v=values.get(role+":"+str(orig.get(role+"_id") or ""))
-            if v is not None:h[role+"_14d"]=v
-    T.dump(OUT/"combined-14d-selections.json",z)
-    refresh()
-    publish()
-    receipt=T.read(OUT/"priority-publication.json",{})
-    assert receipt.get("status")=="PUBLISHED" and receipt.get("race_ids")==[rid],"NO_PUBLICATION_RECEIPT"
-    T.dump(OUT/("published-"+rid+".json"),receipt)
-def main():
-    m=R.restore()
-    proof=T.read(W/"prior/jumps-final-readback.json",{})
-    assert all(proof[v]["gap_horses"]==1 and {x["horse_id"] for x in proof[v]["gaps"]}=={"hrs_19877732"} for v in T.VIEWS),"CHECKPOINT_SCOPE_NOT_VALIDATED"
-    assert R.CAND.is_file()
-    shutil.copy2(R.CAND,W/"hpr-candidate.sqlite")
-    doc=refresh();fields=C.defaultdict(list)
-    for h in doc["runners"]:
-        if h.get("date")==DAY and h.get("course") in MEETINGS and T.active_runner(h):
-            fields[str(h["race_id"])].append(h)
-    order=sorted(fields,key=lambda rid:(clock(fields[rid][0]),fields[rid][0]["course"]))
-    progress=[]
-    for rid in order:
-        h=fields[rid][0];entry={"race_id":rid,"course":h["course"],"time":h["race_time"]}
-        seconds=int((clock(h)-now()).total_seconds())-120
-        if rid==HELD_ID:entry["status"]="HELD_DREAMING_BLUE_FORM"
-        elif seconds<=0:entry["status"]="OFF_OR_TOO_CLOSE"
-        else:
+                assert R.CAND.is_file(),"NO_VERIFIED_HPR_LEDGER"
+                shutil.copy2(R.CAND,W/"hpr-candidate.sqlite")
+                materialize()
+                engine=P.Path("stage196-work/engine.py");txt=engine.read_text()
+                # Same private source throughout; avoid repeated multi-GB
+                # copies and duplicate downloads of immutable model artifacts.
+                txt=txt.replace(" shutil.copy2(persistent/view/f,p)"," if not p.exists():shutil.copy2(persistent/view/f,p)")
+                txt=txt.replace(" dest.mkdir(parents=True,exist_ok=True);S.run(['gh','run','download'"," if (dest/'.download-complete').is_file():return\n dest.mkdir(parents=True,exist_ok=True);S.run(['gh','run','download'")
+                txt=txt.replace("check=True,timeout=1200)\ndef exactly(root,name):","check=True,timeout=1200)\n (dest/'.download-complete').touch()\ndef exactly(root,name):",1)
+                compile(txt,str(engine),"exec");engine.write_text(txt)
+                for n in ("interim-combined.csv","all-runners.csv"):(P.Path("stage196-output")/n).unlink(missing_ok=True)
+                try:
+                    S.run([sys.executable,"-u",str(engine)],check=True,timeout=min(remaining(),1200))
+                finally:
+                    S.run(["git","restore","--source",os.environ["GITHUB_SHA"],"--worktree","--","*.py","data/strategy-historical-model.json","data/strategy-model-b-historical.json","data/strategy-model-c-historical.json","data/roi-racetype-route-map.json","reports/stage30/stage30-summary.json"],check=True)
+                    T.dump(DATA/"racecards.json",subset)
+                score()
+            doc=T.read(OUT/"combined-14d-selections.json",{})
+            assert len(doc.get("races",[]))==1 and doc["races"][0]["race_id"]==rid
+            race=doc["races"][0]
+            assert race["source_model"]==model and race["alternate_status"]!="FALLBACK"
+            race.update(input_coverage_status="PARTIAL_NOT_CERTIFIED",form_recovery_status="IDENTIFIED_GAP_USER_AUTHORIZED" if row["form_gap_horses"] else "NO_IDENTIFIED_GAP_IN_1121_AUDIT",form_gap_horses=row["form_gap_horses"],hpr_recovery_status=hpr_status,people_coverage_status="PARTIAL_NOT_CERTIFIED",source_checkpoint_run=int(os.environ["SOURCE_RUN"]),nap_nb=None)
+            for h in race["runners"]:
+                h["trainer_14d"]=stats[h["horse_id"]]["trainer"]
+                h["jockey_14d"]=stats[h["horse_id"]]["jockey"]
+            T.dump(OUT/"combined-14d-selections.json",doc)
+            # Restore full card before fresh fingerprint validation. Each
+            # successful race is pushed immediately and independently.
+            T.dump(DATA/"racecards.json",current)
+            live=fresh()
+            T.dump(DATA/"racecards.json",live)
             (OUT/"priority-publication.json").unlink(missing_ok=True)
-            print("FRIDAY_CHRONOLOGICAL_NEXT",json.dumps(entry),flush=True)
-            child=S.Popen([sys.executable,"-u",__file__,"one",rid],start_new_session=True)
-            try:
-                code=child.wait(timeout=min(seconds,1200))
-                entry["status"]="PUBLISHED" if code==0 and (OUT/("published-"+rid+".json")).is_file() else ("ALREADY_PUBLISHED_OR_NO_RECEIPT" if code==0 else "HELD_SCORER_OR_VALIDATION")
-            except S.TimeoutExpired:
-                os.killpg(child.pid,signal.SIGKILL);child.wait();entry["status"]="HELD_TIME_LIMIT"
-            finally:
-                restore_code()
-                # Reset only the local cards, never push unverified private data.
-                shutil.copy2(FULL,DATA/"racecards.json")
-        progress.append(entry);T.dump(OUT/"chronological-progress.json",progress)
-        print("FRIDAY_CHRONOLOGICAL_RESULT",json.dumps(entry),flush=True)
-    print("FRIDAY_CHRONOLOGICAL_COMPLETE",json.dumps(progress),flush=True)
+            publish()
+            receipt=T.read(OUT/"priority-publication.json",{})
+            row["publication"]=receipt
+            row["status"]="PUBLISHED" if rid in receipt.get("race_ids",[]) else "HELD_OR_ALREADY_PUBLISHED"
+            if row["status"]=="PUBLISHED":results.append(race)
+        except Exception as exc:
+            row.update(status="HELD",reason=repr(exc)[:500])
+            if current is not None:T.dump(DATA/"racecards.json",current)
+        finally:
+            A.process=original_process
+            report.append(row);T.dump(OUT/"chronological-report.json",report)
+            print("FRIDAY_RACE_END",json.dumps(row,default=str),flush=True)
+    T.dump(OUT/"chronological-selections.json",results)
+    print("FRIDAY_CHRONOLOGICAL_COMPLETE",json.dumps({"published":sum(r.get("status")=="PUBLISHED" for r in report),"held":sum(r.get("status")!="PUBLISHED" for r in report),"cached_people":len(person_cache)}),flush=True)
 if __name__=="__main__":
-    if len(sys.argv)>1 and sys.argv[1]=="one":one(sys.argv[2])
-    else:main()
+    chronological()
