@@ -227,7 +227,7 @@ def sweep(m,ev,active,ov):
     key=T.digest({"method":doc["repair_method"],"fields":doc["fields"],"pairs":sorted(pairs)})
     # A changed implementation permits one new attempt; later identical evidence cannot loop.
     progress=T.read(DB/"stage248-dec4-sweep-progress.json",{})
-    key=T.digest({"evidence":key,"implementation":"monday-lightweight-v1"})
+    key=T.digest({"evidence":key,"batch_id":batch["id"],"batch_method":batch["method"],"implementation":"monday-lightweight-v2"})
     if progress.get("last_lightweight_repair_key")==key:
         actions=[];held=[{"reason":"UNCHANGED_EVIDENCE_PREVIOUSLY_ATTEMPTED"}]
     else:
@@ -253,6 +253,7 @@ def sweep(m,ev,active,ov):
             assert c.execute("pragma quick_check").fetchone()==("ok",) and not c.execute("pragma foreign_key_check").fetchone()
     T.dump(OUT/"targeted-after.json",after)
     T.dump(OUT/"monday-direct-repair.json",{"actions":actions,"held":held,"targeted":report})
+    progress.setdefault("batch_results",{})[batch["id"]]={"method":batch["method"],"targeted":report,"held":held,"actions":[{"date":x.get("date"),"view":x.get("view"),"status":x.get("status"),"horses":x.get("horses")} for x in actions],"not_active":sorted({hid for hid,d in pairs}-{str(h["horse_id"]) for h in cards})}
     completed.add(batch["id"])
     progress["completed_queue_ids"]=sorted(completed)
     T.dump(DB/"stage248-dec4-sweep-progress.json",progress)
