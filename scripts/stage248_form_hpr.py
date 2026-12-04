@@ -98,6 +98,30 @@ def reviews(active,ov,ev):
                     if e.get("classification")=="VERIFIED_DEBUTANT" and e.get("horse_id")==r["horse_id"] and T.V.n(e.get("horse"))==T.V.n(card.get("horse")) and all(T.E.parent(e.get(k))==T.E.parent(card.get(k)) and e.get(k) for k in ("sire","dam")):
                         r["status"]="VERIFIED_DEBUTANT";break
             if any(o["horse_id"]==r["horse_id"] and o["status"]=="OVERLAP_IDENTITY_CONFLICT" for o in ov):r["status"]="OVERLAP_IDENTITY_CONFLICT"
+        # Date-specific audit exception only: externally confirmed void is not
+        # a completed start. Require exact identity, exact void field and the
+        # previous eligible result in the private database before clearing.
+        if TARGET=="2026-12-04":
+            cards={str(h["horse_id"]):h for h in active}
+            for r in rr:
+                if r["horse_id"]!="hrs_50065575" or r.get("expected")!="2026-11-10" or r["status"]!="MISSING_FORM":continue
+                h=cards[r["horse_id"]]
+                proofs=[x for x in ev.get("abandoned",[]) if x.get("horse_id")==r["horse_id"] and x.get("race_id")=="947824" and x.get("date")==r["expected"] and T.source_urls(x) and all(T.E.parent(h.get(k))==T.E.parent(x.get(k)) for k in ("sire","dam"))]
+                if len(proofs)!=1:continue
+                p=proofs[0];refs=T.refmap(DB/v/"candidate-reference.csv")
+                with sqlite3.connect(DB/v/"candidate.sqlite") as c:
+                    def exact_rows(day,course):
+                        found=[]
+                        for rid, in c.execute("select distinct u.race_id from historical_runs u join historical_races r on r.id=u.race_id where r.race_date=? and (u.horse_source_id=? or u.horse_name_norm=?)",(day,h["horse_id"],T.I.normname(h["horse"]))):
+                            race,rows=T.get_full(c,rid)
+                            if T.venue(race[2])!=T.venue(course) or not T.eligible_ref(refs.get(rid)):continue
+                            for u in rows:
+                                if T.E.exact(h,T.V.aid(u)) and not T.V.conflict(h,T.V.aid(u)):found.append((rid,T.V.st(u)))
+                        return found
+                    void=exact_rows(p["date"],p["course"]);prior=exact_rows(p["prior_date"],p["prior_course"])
+                if len(void)==1 and str(refs[void[0][0]].get("source_race_id"))=="947824" and void[0][1]==("UNKNOWN",None) and len(prior)==1 and list(prior[0][1])==p["prior_outcome"] and r.get("eligible_latest")==p["prior_date"]:
+                    r["status"]="VERIFIED_VOID_EXCLUDED";r["scope_sources"]=p["sources"]
+                    print("FRIDAY_VOID_VERIFIED",json.dumps({"view":v,"horse":h["horse"],"void":void,"prior":prior}),flush=True)
         out[v]=rr
     return out
 

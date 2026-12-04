@@ -276,7 +276,40 @@ def sweep(m,ev,active,ov):
     if progress.get("last_lightweight_repair_key")==key:
         actions=[];held=[{"reason":"UNCHANGED_EVIDENCE_PREVIOUSLY_ATTEMPTED"}]
     else:
-        if debut_case:
+        if batch["method"]=="sandown_identity_void":
+            actions=[];held=[]
+            # Public result and pedigree independently checked on Irishracing
+            # and Sporting Life. Only repair the exact existing PU row; never
+            # overwrite a conflicting nonblank pedigree or insert a duplicate.
+            h=next((x for x in cards if x["horse_id"]=="hrs_19877732"),None)
+            sources=["https://www.irishracing.com/horse/Dreaming-Blue-GB/594185","https://www.irishracing.com/punchestown/raceresults/Sat-3rd-May-2025/1505","https://www.sportinglife.com/racing/profiles/horse/949474"]
+            if h and T.V.n(h["horse"])==T.V.n("Dreaming Blue") and T.E.parent(h["sire"])==T.E.parent("Showcasing") and T.E.parent(h["dam"])==T.E.parent("Got To Dream"):
+                for v in T.VIEWS:
+                    db=DB/v/"candidate.sqlite";refs=T.refmap(DB/v/"candidate-reference.csv")
+                    rid="kaggle-deltaromeo-ukie:2025-05-03:punchestown_ire:894510"
+                    status="HELD_IDENTITY_OR_OUTCOME_CONFLICT"
+                    with sqlite3.connect(db) as c:
+                        full=T.get_full(c,rid)
+                        if full and T.eligible_ref(refs.get(rid)) and full[0][1]=="2025-05-03" and T.venue(full[0][2])==T.venue("Punchestown"):
+                            rows=[u for u in full[1] if T.V.n(u[3])==T.V.n(h["horse"])]
+                            if len(rows)==1:
+                                u=rows[0];old=T.V.aid(u)
+                                print("FRIDAY_DREAMING_BLUE_IDENTITY",json.dumps({"view":v,"identity":old,"outcome":T.V.st(u),"trainer":u[9],"jockey":u[10]},default=str),flush=True)
+                                # Name, date, exact field, trainer, jockey and
+                                # outcome are independently corroborated.
+                                # A missing parent can be restored; different
+                                # existing nonblank parents must be reviewed.
+                                compatible=all(not old.get(k) or T.E.parent(old[k])==T.E.parent(h[k]) for k in ("sire","dam"))
+                                metadata=T.V.n(u[9]) in ("anthonyhoneyball","ajhoneyball","ahoneyball") and T.V.n(u[10])==T.V.n("Rex Dingle")
+                                if compatible and metadata and T.V.st(u) in (("PU",None),("UNKNOWN",None)) and not any(x[1]!=u[1] and x[2]==h["horse_id"] for x in full[1]):
+                                    c.execute("update historical_runs set sire=?,dam=?,horse_source_id=?,outcome=? where race_id=? and runner_key=?",(u[17] or h["sire"],u[18] or h["dam"],h["horse_id"],"PU",rid,u[1]))
+                                    status="EXACT_EXISTING_IDENTITY_REPAIRED"
+                                    assert c.execute("pragma quick_check").fetchone()==("ok",)
+                    actions.append({"view":v,"date":"2025-05-03","horses":[{"horse_id":h["horse_id"],"horse":h["horse"]}],"status":status,"sources":sources})
+                    if status.startswith("HELD"):held.append(actions[-1])
+            else:held.append({"horse_id":"hrs_19877732","reason":"CURRENT_IDENTITY_MISMATCH"})
+            print("FRIDAY_SANDOWN_REPAIRS",json.dumps(actions),flush=True)
+        elif debut_case:
             actions=[];held=[]
             card_by={str(h["horse_id"]):h for h in cards}
             for hid,day in sorted(pairs):
