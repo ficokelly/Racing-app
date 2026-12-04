@@ -1,0 +1,169 @@
+name: Stage248 Friday - six missed jumps races retrospective replay
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/stage248-friday-missed-race-replay.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 210
+    concurrency:
+      group: stage248-friday-missed-race-replay
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TARGET_DAY: '2026-12-04'
+      ASKED_DATE: '2026-12-04'
+      RESULT_DAY: '2026-12-03'
+      SOURCE_RUN: '47322958224'
+      JUMPS_MEETING: 'ALL'
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      PUNTERSEDGE_API_KEY: ${{ secrets.PUNTERSEDGE_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Check target and pin the latest confirmed recovered checkpoint
+        run: |
+          set -euo pipefail
+          trap 'echo "::error::Checkpoint setup failed at line $LINENO"' ERR
+          test "$(TZ=Europe/Dublin date +%F)" = "$TARGET_DAY"
+          mkdir -p stage239-work/{prior,evidence,restored,sealed} stage239-output
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .path==".github/workflows/stage248-form-hpr.yml"' >/dev/null
+          timeout 60s gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name "stage248-form-report-$TARGET_DAY" --dir stage239-work/prior
+          jq -e --arg d "$TARGET_DAY" '.target_exclusive==$d and .production_changed==false' stage239-work/prior/checkpoint-manifest.json >/dev/null
+          jq -e --argjson r "$SOURCE_RUN" '.source_run==$r and .status=="ENCRYPTED_ACTIONS_ARTIFACT_SAVED" and .artifact_id>0' stage239-work/prior/checkpoint-receipt.json >/dev/null
+          jq -e '.artifact_id==15835172840 and (.artifact_digest|sub("^sha256:";""))=="342823a9389a262b3b0b898777cb0c8e942fea6b8cf92cfd13a6fb64e1154f37"' stage239-work/prior/checkpoint-receipt.json >/dev/null
+          echo "PINNED_CHECKPOINT_RECEIPT_VERIFIED $SOURCE_RUN"
+          cp stage239-work/prior/checkpoint-manifest.json stage239-work/evidence/manifest.json
+          cp stage239-work/prior/checkpoint-receipt.json stage239-work/checkpoint-input-receipt.json
+          pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7' 'beautifulsoup4>=4.12,<5'
+          python -m py_compile scripts/stage248_friday_chronological.py
+      - name: Restore encrypted verified history and HPR
+        timeout-minutes: 18
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          w=stage239-work
+          aid=$(jq -er '.artifact_id' "$w/checkpoint-input-receipt.json")
+          expected=$(jq -er '.artifact_digest' "$w/checkpoint-input-receipt.json" | sed 's/^sha256://')
+          source=$(jq -er '.source_run' "$w/checkpoint-input-receipt.json")
+          timeout 30s gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" > "$w/artifact-meta.json"
+          jq -e --arg sha "sha256:$expected" --argjson source "$source" '.expired==false and .digest==$sha and .workflow_run.id==$source' "$w/artifact-meta.json" >/dev/null
+          timeout --kill-after=5s 900s curl --fail --location --show-error --progress-bar --connect-timeout 15 --max-time 420 --speed-time 45 --speed-limit 32768 --retry 1 --retry-all-errors --retry-delay 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$w/sealed.zip.part" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          mv "$w/sealed.zip.part" "$w/sealed.zip"
+          echo "$expected  $w/sealed.zip" | sha256sum --check
+          unzip -q "$w/sealed.zip" -d "$w/sealed";rm "$w/sealed.zip"
+          (cd "$w/sealed" && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage248-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          cat "$w"/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$w/restored"
+          rm -rf "$w/sealed"
+      - name: Replay only the six requested race IDs using archived declarations
+        run: |
+          set -euo pipefail
+          SNAPSHOT=0b4377a27b99ecdc5797b5bfb7528915b0001d57
+          git show "$SNAPSHOT:data/racecards.json" > "$RUNNER_TEMP/replay-cards.json"
+          jq -e '.collected_at=="2026-12-04T06:59:19.939851+00:00"' "$RUNNER_TEMP/replay-cards.json" >/dev/null
+          # Freeze data inputs at the morning commit; history is the verified
+          # target-exclusive checkpoint restored above. Never fetch live cards.
+          git restore --source="$SNAPSHOT" --worktree -- data/
+          export REPLAY_CARDS="$RUNNER_TEMP/replay-cards.json"
+          export REPLAY_REAL_START="$(date -u +%s)"
+          export REPLAY_FREEZE=1
+          cat > sitecustomize.py <<'PY'
+          import os
+          if os.environ.get("REPLAY_FREEZE")=="1":
+              import datetime, time
+              from freezegun import freeze_time
+              offset=time.time()-float(os.environ["REPLAY_REAL_START"])
+              instant=datetime.datetime(2026,12,4,7,0,0)+datetime.timedelta(seconds=offset)
+              _replay_clock=freeze_time(instant,tick=True,real_asyncio=True)
+              _replay_clock.start()
+          PY
+          python -u - <<'PY'
+          import os, pathlib, json, copy, datetime
+          from freezegun.api import real_datetime
+          from scripts import stage248_friday_chronological as M
+          from scripts import stage248_form_hpr as R
+          ids={"rac_32306525108","rac_32306540604","rac_32306527045","rac_32306499927","rac_32306542541","rac_32306501864"}
+          snapshot=json.loads(pathlib.Path(os.environ["REPLAY_CARDS"]).read_text())
+          assert snapshot["collected_at"]=="2026-12-04T06:59:19.939851+00:00"
+          snapshot["runners"]=[r for r in snapshot["runners"] if r.get("date")==M.DAY and r.get("race_id") in ids]
+          assert {r["race_id"] for r in snapshot["runners"]}==ids
+          M.T.dump(M.DATA/"racecards.json",snapshot)
+          # Only replace the replay's card source and local output sink.
+          # Keep the original routes, adapter calls and full-field checks.
+          import inspect,textwrap
+          src=textwrap.dedent(inspect.getsource(M.chronological_cached))
+          a=src.index("    def fresh(force=False):")
+          b=src.index("    def fields(z):",a)
+          src=src[:a]+"    def fresh(force=False):\n        return copy.deepcopy(REPLAY_CARDS)\n"+src[b:]
+          needle='    existing={r["race_id"] for r in T.read(DATA/"strategy-combined-14d.json",{}).get("races",[]) if r.get("date")==DAY}'
+          assert src.count(needle)==1
+          src=src.replace(needle,"    existing=set()")
+          # Avoid restoring post-snapshot data if an adapter writes local files.
+          needle='                    T.dump(DATA/"racecards.json",subset)'
+          assert src.count(needle)>=1
+          src=src.replace(needle,'                    S.run(["git","restore","--source","0b4377a27b99ecdc5797b5bfb7528915b0001d57","--worktree","--","data/strategy-historical-model.json","data/strategy-model-b-historical.json","data/strategy-model-c-historical.json","data/roi-racetype-route-map.json","reports/stage30/stage30-summary.json"],check=True)\n'+needle,1)
+          out=pathlib.Path("missed-race-replay");out.mkdir(exist_ok=True)
+          recovered=[]
+          def scrub(obj):
+              if isinstance(obj,list):return [scrub(x) for x in obj]
+              if not isinstance(obj,dict):return obj
+              return {k:scrub(v) for k,v in obj.items() if k not in {"published_at","app_published_at","verified_at","generated_at","pre_off_valid","nap_nb"}}
+          def local_sink():
+              doc=M.T.read(M.OUT/"combined-14d-selections.json")
+              assert len(doc["races"])==1
+              r=doc["races"][0];rid=r["race_id"]
+              assert rid in ids and rid not in {x["race_id"] for x in recovered}
+              expected={h["horse_id"] for h in snapshot["runners"] if h["race_id"]==rid and M.T.active_runner(h)}
+              assert {h["horse_id"] for h in r["runners"]}==expected
+              assert [h["rank"] for h in r["runners"]]==list(range(1,len(expected)+1))
+              assert abs(sum(h["estimated_win_probability"] for h in r["runners"])-1)<1e-8
+              clean=scrub(r)
+              clean.update(selection_status="RETROSPECTIVE_REPLAY_ONLY",replay_generated_at=real_datetime.now(datetime.timezone.utc).isoformat(),declaration_snapshot=snapshot["collected_at"],eligible_for_live_performance=False,nap_nb=None)
+              clean["selection"].update(kind="RETROSPECTIVE_REPLAY",pre_off_valid=False)
+              recovered.append(clean)
+              (out/"rankings.json").write_text(json.dumps({"status":"RETROSPECTIVE_ONLY","history_cutoff":"2026-12-03","requested_races":sorted(ids),"races":recovered},indent=2,default=str))
+              # Internal acknowledgement to the existing scorer only; no
+              # repository write, app update, or pre-off performance record.
+              M.T.dump(M.OUT/"priority-publication.json",{"race_ids":[rid],"status":"LOCAL_REPLAY_ONLY"})
+          ns={**M.__dict__,"copy":copy,"REPLAY_CARDS":snapshot,"publish":local_sink}
+          exec(compile(src,"<isolated-missed-race-replay>","exec"),ns)
+          try:
+              ns["chronological_cached"]()
+          finally:
+              report=M.T.read(M.OUT/"chronological-report.json",[])
+              rows=[]
+              for row in report:
+                  rows.append({**{k:v for k,v in row.items() if k!="publication"},"status":"REPLAYED" if row.get("status")=="PUBLISHED" else row.get("status")})
+              (out/"audit.json").write_text(json.dumps({"requested":sorted(ids),"recovered":sorted(x["race_id"] for x in recovered),"unresolved":sorted(ids-{x["race_id"] for x in recovered}),"report":rows},indent=2,default=str))
+              if not (out/"rankings.json").exists():
+                  (out/"rankings.json").write_text(json.dumps({"status":"RETROSPECTIVE_ONLY","races":[]}))
+          assert recovered,"NO_VERIFIED_REPLAY_RANKINGS"
+          PY
+      - name: Retain retrospective rankings and audit only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage248-missed-race-replay-2026-12-04
+          path: missed-race-replay/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Remove private datasets
+        if: always()
+        run: rm -rf stage239-work stage196-work sitecustomize.py "$RUNNER_TEMP/stage248-gnupg"
