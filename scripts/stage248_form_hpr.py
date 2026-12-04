@@ -126,6 +126,27 @@ def reviews(active,ov,ev):
                 for e in ev.get("scope",[]):
                     if e.get("classification")=="VERIFIED_DEBUTANT" and e.get("horse_id")==r["horse_id"] and T.V.n(e.get("horse"))==T.V.n(card.get("horse")) and all(T.E.parent(e.get(k))==T.E.parent(card.get(k)) and e.get(k) for k in ("sire","dam")):
                         r["status"]="VERIFIED_DEBUTANT";break
+            if r["status"] in ("POINT_TO_POINT_EXCLUDED","FRENCH_FORM_EXCLUDED"):
+                proof=next((x for x in ev.get("scope",[]) if x.get("horse_id")==r["horse_id"] and x.get("date")==r.get("expected") and x.get("prior_date")),None)
+                if proof and r.get("eligible_latest")!=proof["prior_date"]:
+                    r["status"]="MISSING_FORM"
+            # Exact reviewed void for Saturday's Turn And Finish. The public
+            # result is void, not a missing completed start. Require the exact
+            # current pedigree and an independently corroborated prior start.
+            if TARGET=="2026-12-05" and r["horse_id"]=="hrs_44232769" and r["status"]=="MISSING_FORM" and r.get("expected")=="2026-11-10":
+                h=cards[str(r["horse_id"])]
+                proofs=[p for p in ev.get("abandoned",[]) if p.get("horse_id")==r["horse_id"] and p.get("race_id")=="947824" and p.get("date")==r["expected"] and T.source_urls(p) and exact_scope(p)]
+                if len(proofs)==1:
+                    p=proofs[0]
+                    refs=T.refmap(DB/v/"candidate-reference.csv")
+                    matches=[]
+                    with sqlite3.connect(DB/v/"candidate.sqlite") as c:
+                        for rid, in c.execute("select distinct u.race_id from historical_runs u join historical_races r on r.id=u.race_id where r.race_date=? and (u.horse_source_id=? or u.horse_name_norm=?)",(p["prior_date"],h["horse_id"],T.I.normname(h["horse"]))):
+                            full=T.get_full(c,rid)
+                            if not full or not T.eligible_ref(refs.get(rid)) or T.venue(full[0][2])!=T.venue(p["prior_course"]):continue
+                            matches.extend(x for x in full[1] if T.E.exact(h,T.V.aid(x)) and not T.V.conflict(h,T.V.aid(x)) and list(T.V.st(x))==p["prior_outcome"])
+                    if len(matches)==1 and r.get("eligible_latest")==p["prior_date"]:
+                        r["status"]="VERIFIED_VOID_EXCLUDED";r["scope_sources"]=p["sources"]
             if any(o["horse_id"]==r["horse_id"] and o["status"]=="OVERLAP_IDENTITY_CONFLICT" for o in ov):r["status"]="OVERLAP_IDENTITY_CONFLICT"
         # Date-specific audit exception only: externally confirmed void is not
         # a completed start. Require exact identity, exact void field and the
