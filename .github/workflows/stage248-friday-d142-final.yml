@@ -1,0 +1,141 @@
+name: Stage248 Friday - D142 missing races after 14:30
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/stage248-friday-d142-final.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+jobs:
+  jumps:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    concurrency:
+      group: stage248-friday-d142-final
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TARGET_DAY: '2026-12-04'
+      ASKED_DATE: '2026-12-04'
+      RESULT_DAY: '2026-12-03'
+      SOURCE_RUN: '47322958224'
+      JUMPS_MEETING: 'ALL'
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      RACING_API_USERNAME: ${{ secrets.RACING_API_USERNAME }}
+      RACING_API_PASSWORD: ${{ secrets.RACING_API_PASSWORD }}
+      PUNTERSEDGE_API_KEY: ${{ secrets.PUNTERSEDGE_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Check target and pin the latest confirmed recovered checkpoint
+        run: |
+          set -euo pipefail
+          trap 'echo "::error::Checkpoint setup failed at line $LINENO"' ERR
+          test "$(TZ=Europe/Dublin date +%F)" = "$TARGET_DAY"
+          mkdir -p stage239-work/{prior,evidence,restored,sealed} stage239-output
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .path==".github/workflows/stage248-form-hpr.yml"' >/dev/null
+          timeout 60s gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name "stage248-form-report-$TARGET_DAY" --dir stage239-work/prior
+          jq -e --arg d "$TARGET_DAY" '.target_exclusive==$d and .production_changed==false' stage239-work/prior/checkpoint-manifest.json >/dev/null
+          jq -e --argjson r "$SOURCE_RUN" '.source_run==$r and .status=="ENCRYPTED_ACTIONS_ARTIFACT_SAVED" and .artifact_id>0' stage239-work/prior/checkpoint-receipt.json >/dev/null
+          jq -e '.artifact_id==15835172840 and (.artifact_digest|sub("^sha256:";""))=="342823a9389a262b3b0b898777cb0c8e942fea6b8cf92cfd13a6fb64e1154f37"' stage239-work/prior/checkpoint-receipt.json >/dev/null
+          echo "PINNED_CHECKPOINT_RECEIPT_VERIFIED $SOURCE_RUN"
+          cp stage239-work/prior/checkpoint-manifest.json stage239-work/evidence/manifest.json
+          cp stage239-work/prior/checkpoint-receipt.json stage239-work/checkpoint-input-receipt.json
+          pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7' 'beautifulsoup4>=4.12,<5'
+          python -m py_compile scripts/stage248_friday_chronological.py
+      - name: Restore encrypted verified history and HPR
+        timeout-minutes: 18
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          w=stage239-work
+          aid=$(jq -er '.artifact_id' "$w/checkpoint-input-receipt.json")
+          expected=$(jq -er '.artifact_digest' "$w/checkpoint-input-receipt.json" | sed 's/^sha256://')
+          source=$(jq -er '.source_run' "$w/checkpoint-input-receipt.json")
+          timeout 30s gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" > "$w/artifact-meta.json"
+          jq -e --arg sha "sha256:$expected" --argjson source "$source" '.expired==false and .digest==$sha and .workflow_run.id==$source' "$w/artifact-meta.json" >/dev/null
+          timeout --kill-after=5s 900s curl --fail --location --show-error --progress-bar --connect-timeout 15 --max-time 420 --speed-time 45 --speed-limit 32768 --retry 1 --retry-all-errors --retry-delay 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$w/sealed.zip.part" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          mv "$w/sealed.zip.part" "$w/sealed.zip"
+          echo "$expected  $w/sealed.zip" | sha256sum --check
+          unzip -q "$w/sealed.zip" -d "$w/sealed";rm "$w/sealed.zip"
+          (cd "$w/sealed" && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage248-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          cat "$w"/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$w/restored"
+          rm -rf "$w/sealed"
+      - name: One model preparation per family, chronological validated publication
+        run: |
+          set -euo pipefail
+          python -u - <<'PY'
+          import inspect,textwrap,os,subprocess,sys,time,json
+          from scripts import stage248_friday_chronological as M
+          ids={"rac_32306546415","rac_32306532856","rac_32306505738"}
+          src=textwrap.dedent(inspect.getsource(M.chronological_cached))
+          replacements={
+              'if h.get("date")==DAY and h.get("course") in courses and T.active_runner(h):':'if h.get("date")==DAY and h.get("race_id") in TARGET_IDS and h.get("course") in courses and T.active_runner(h):',
+              'txt=txt.replace("timeout=7200)","timeout=600)")':'txt=txt.replace("timeout=7200)","timeout=1800)")',
+              'timeout=min(remaining(),780)':'timeout=min(remaining(),1980)',
+          }
+          for old,new in replacements.items():
+              assert src.count(old)==1,old
+              src=src.replace(old,new)
+          a=src.index("    def fresh(force=False):")
+          b=src.index("    def fields(z):",a)
+          src=src[:a]+textwrap.indent(textwrap.dedent("""\
+          live_snapshot=None
+          def fresh(force=False):
+              nonlocal live_snapshot
+              age=lambda:now()-A.stamp(live_snapshot["collected_at"])
+              if live_snapshot is None or age()>D.timedelta(minutes=5) or (force and age()>D.timedelta(seconds=60)):
+                  for attempt in range(4):
+                      proc=S.run([sys.executable,"collect-racecards.py"],capture_output=True,text=True,timeout=150)
+                      if proc.returncode==0:
+                          candidate=T.read(DATA/"racecards.json")
+                          assert candidate and D.timedelta(0)<=now()-A.stamp(candidate["collected_at"])<D.timedelta(minutes=5)
+                          live_snapshot=candidate
+                          break
+                      output=(proc.stdout or "")+(proc.stderr or "")
+                      if "429" not in output or attempt==3:
+                          raise RuntimeError("RACECARD_REFRESH_FAILED: "+output[-350:])
+                      delay=30*(2**attempt)
+                      print("RACECARD_RATE_LIMIT_BACKOFF",delay,flush=True)
+                      time.sleep(delay)
+              assert D.timedelta(0)<=age()<D.timedelta(minutes=10)
+              return live_snapshot
+          """),"    ")+src[b:]
+          ns={**M.__dict__,"TARGET_IDS":ids,"time":time}
+          exec(compile(src,"<d142-three-race-correction>","exec"),ns)
+          ns["chronological_cached"]()
+          report=M.T.read(M.OUT/"chronological-report.json",[])
+          pending=[r for r in report if r.get("status")!="PUBLISHED"]
+          print("D142_REPAIR_REPORT",json.dumps(report,default=str),flush=True)
+          # Check the production feed so an omitted race cannot count as success.
+          raw=subprocess.check_output(["git","fetch","origin","main"],stderr=subprocess.STDOUT)
+          feed=json.loads(subprocess.check_output(["git","show","origin/main:data/strategy-combined-14d.json"],text=True))
+          actual={r["race_id"] for r in feed["races"] if r.get("date")==M.DAY}
+          assert ids<=actual,("UNPUBLISHED_TARGETS",sorted(ids-actual))
+          PY
+      - name: Retain audit and explicit unresolved-input report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage248-friday-d142-final-${{ github.run_id }}
+          path: |
+            stage239-output/
+            stage196-output/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Remove private datasets
+        if: always()
+        run: rm -rf stage239-work stage196-work "$RUNNER_TEMP/stage248-gnupg"
