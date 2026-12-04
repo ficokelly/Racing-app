@@ -276,7 +276,76 @@ def sweep(m,ev,active,ov):
     if progress.get("last_lightweight_repair_key")==key:
         actions=[];held=[{"reason":"UNCHANGED_EVIDENCE_PREVIOUSLY_ATTEMPTED"}]
     else:
-        if batch["method"]=="aw_archive_identity":
+        if batch["method"]=="aw_short_archive":
+            import re,hashlib
+            actions=[];held=[]
+            card_by={str(h["horse_id"]):h for h in cards}
+            def parent(x):
+                return T.V.n(re.sub(r"\s*(?:\((?:GB|IRE|FR|USA|GER|AUS|NZ|IT|ITY|JPN|BRZ|SAF|CAN|GR)\)|\s+(?:GB|IRE|FR|USA|GER|AUS|NZ|IT|ITY|JPN|BRZ|SAF|CAN|GR))\s*$","",str(x or ""),flags=re.I))
+            for p in batch["archive_fields"]:
+                day=p["date"];slot=p["slot"];hid=p["horse_id"];h=card_by.get(hid)
+                if not h:continue
+                try:
+                    raw=(DATA/"racing-results"/(day+".json")).read_bytes()
+                    assert hashlib.sha1(("blob "+str(len(raw))+"\0").encode()+raw).hexdigest()==p["blob"],"ARCHIVE_BLOB_CHANGED"
+                    rr=[r for r in json.loads(raw)["results"] if r["race_id"]==p["race_id"] and T.venue(r["course"])==T.venue(p["course"])]
+                    assert len(rr)==1 and day<TARGET and T.source_urls(p)
+                    ar=rr[0];field=[x for x in ar["runners"] if T.S.state(x)[0]!="NR"]
+                    st=T.states(field)
+                    expected={T.V.n(name):("FINISHED",i) for i,name in enumerate(p["order"],1)}
+                    assert st==expected and len(field)==len(st),"ARCHIVE_PUBLIC_ORDER_MISMATCH"
+                    by={T.V.n(x["horse"]):x for x in field}
+                    old=by[T.V.n(h["horse"])]
+                    assert old["horse_id"]==hid and all(parent(h[k])==parent(old[k]) for k in ("sire","dam"))
+                    facts=[f for variants in index["events"].get(hid,{}).values() if len(variants)==1 for f in variants.values() if f["date"]==day and str(f["slot"][2])==slot]
+                    assert len(facts)==1 and facts[0]["outcome"]==list(st[T.V.n(h["horse"])]),"MONTHLY_SLOT_OR_OUTCOME_CONFLICT"
+                    rid="stage248-aw-public:"+day+":"+slot
+                    runs=[]
+                    for i,name in enumerate(p["order"]):
+                        x=by[T.V.n(name)];xid=x["horse_id"]
+                        assert all(x.get(k) for k in ("horse_id","trainer","jockey","sire","dam","weight_lbs"))
+                        sp=T.S.M.sp_decimal(p["sp"][i]);assert sp is not None
+                        sire,dam=(h["sire"],h["dam"]) if xid==hid else (x["sire"],x["dam"])
+                        runs.append([rid,"id:"+xid,xid,x["horse"],T.I.normname(x["horse"]),None,None,i+1,"FINISHED",x["trainer"],x["jockey"],T.V.num(x.get("or")),T.V.num(x["weight_lbs"]),sp,T.V.num(x.get("draw")),T.V.num(x.get("age")),x.get("sex"),sire,dam,None,None,None,None])
+                    race=[rid,day,ar["course"],ar["type"],ar["surface"],p["distance"],ar["going"],ar.get("class"),"STAGE248_PUBLIC_CORROBORATED"]
+                    data=(race,sorted(runs,key=lambda x:x[1]),ar["race_name"],slot)
+                    assert T.valid_field(data),"INVALID_RECONSTRUCTED_FIELD"
+                    for v in T.VIEWS:
+                        if not any(str(x["horse_id"])==hid and any(str(z["source_race_id"])==slot and z["date"]==day for z in x["missing_starts"]) for x in mm[v]):continue
+                        # Preserve richer existing data if the normal exact-field
+                        # merge detects a previously integrated field.
+                        status=T.merge_field(DB/v/"candidate.sqlite",DB/v/"candidate-reference.csv",data)
+                        rec={"view":v,"date":day,"source_race_id":slot,"status":status,"horses":[{"horse_id":hid,"horse":h["horse"]}],"sources":p["sources"]}
+                        actions.append(rec)
+                        if status.startswith(("HELD","OVERLAP")):held.append(rec)
+                except (AssertionError,KeyError,ValueError,TypeError,OSError) as exc:
+                    held.append({"date":day,"source_race_id":slot,"reason":str(exc) or type(exc).__name__})
+            p=batch["no_release"];h=card_by.get(p["horse_id"])
+            if h:
+                for v in T.VIEWS:
+                    status="HELD_IDENTITY_OR_OUTCOME"
+                    try:
+                        assert all(parent(h[k])==parent(p[k]) for k in ("sire","dam")) and T.source_urls(p)
+                        db=DB/v/"candidate.sqlite";refs=T.refmap(DB/v/"candidate-reference.csv");rid=p["race_id"]
+                        with sqlite3.connect(db) as c:
+                            full=T.get_full(c,rid)
+                            assert full and full[0][1]==p["date"] and T.venue(full[0][2])==T.venue("Stratford") and T.eligible_ref(refs.get(rid))
+                            matches=[u for u in full[1] if T.V.n(u[3])==T.V.n(h["horse"])]
+                            assert len(matches)==1
+                            u=matches[0]
+                            print("FRIDAY_NO_RELEASE_EXISTING",json.dumps({"view":v,"identity":T.V.aid(u),"outcome":T.V.st(u),"trainer":u[9],"jockey":u[10]}),flush=True)
+                            assert T.V.st(u)==("FINISHED",3) and T.V.n(u[10])==T.V.n("Kielan Woods")
+                            assert T.V.n(u[9]) in (T.V.n("David Killahena & Graeme McPherson"),T.V.n("D Killahena & G McPherson"),T.V.n("Graeme McPherson"),T.V.n("G McPherson"))
+                            assert all(not u[i] or parent(u[i])==parent(h[k]) for i,k in ((17,"sire"),(18,"dam")))
+                            assert not any(x[1]!=u[1] and x[2]==h["horse_id"] for x in full[1])
+                            c.execute("update historical_runs set sire=?,dam=?,horse_source_id=? where race_id=? and runner_key=?",(h["sire"],h["dam"],h["horse_id"],rid,u[1]))
+                            assert c.execute("pragma quick_check").fetchone()==("ok",)
+                            status="EXACT_EXISTING_IDENTITY_REPAIRED"
+                    except (AssertionError,KeyError,ValueError,TypeError,OSError) as exc:
+                        held.append({"view":v,"horse_id":p["horse_id"],"reason":str(exc) or type(exc).__name__})
+                    actions.append({"view":v,"date":p["date"],"horses":[{"horse_id":p["horse_id"],"horse":h["horse"]}],"status":status})
+            print("FRIDAY_AW_SHORT_ARCHIVE",json.dumps({"actions":actions,"held":held}),flush=True)
+        elif batch["method"]=="aw_archive_identity":
             import re,hashlib
             actions=[];held=[]
             card_by={str(h["horse_id"]):h for h in cards}
@@ -520,7 +589,7 @@ def sweep(m,ev,active,ov):
             actions,held=monday_public_repairs(doc,cards,before)
         progress["last_lightweight_repair_key"]=key
     after,rr2,mm2=audit()
-    if batch["method"] in ("aw_exact_monthly_fields","aw_archive_identity"):
+    if batch["method"] in ("aw_exact_monthly_fields","aw_archive_identity","aw_short_archive"):
         aw=[h for h in active if h.get("course") in ("Newcastle (AW)","Dundalk (AW)")]
         awids={str(h["horse_id"]) for h in aw}
         ar=R.reviews(aw,[o for o in ov if str(o["horse_id"]) in awids],ev)
