@@ -51,7 +51,7 @@ def evidence():
         d=T.read(p,{})
         if d.get("schema")!="stage239-evidence-v1":continue
         for k in ("fields","scope","aliases","people","abandoned","fixtures"):
-            ev[k].extend(x for x in d.get(k,[]) if x.get("date",TARGET)<TARGET and T.source_urls(x) and x.get("verified_by") in ("external_review","provider_crosscheck"))
+            ev[k].extend(x for x in d.get(k,[]) if (x.get("date",TARGET)<TARGET or (k=="scope" and d.get("target")==TARGET and x.get("date")==TARGET and x.get("classification")=="VERIFIED_DEBUTANT")) and T.source_urls(x) and x.get("verified_by") in ("external_review","provider_crosscheck"))
     for k in ("fields","scope","aliases","people","abandoned","fixtures"):
         ev[k]=list({T.digest(x):x for x in ev[k]}.values())
     T.dump(T.EVIDENCE,ev)

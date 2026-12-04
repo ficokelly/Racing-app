@@ -221,6 +221,9 @@ def sweep(m,ev,active,ov):
         return pending,rr,mm
     scope_case=batch["method"]=="scope_review"
     before_ev={**ev,"scope":[x for x in ev.get("scope",[]) if (str(x["horse_id"]),x.get("date")) not in pairs]} if scope_case else ev
+    debut_case=batch["method"]=="debut_review"
+    if debut_case:
+        before_ev={**ev,"scope":[x for x in ev.get("scope",[]) if (str(x["horse_id"]),None) not in pairs or x.get("classification")!="VERIFIED_DEBUTANT"]}
     rules_case=batch["method"]=="rules_and_mirror"
     if rules_case:
         # Measure pre-correction coverage using the previous policy, then reinstate exact reviewed exceptions.
@@ -240,7 +243,33 @@ def sweep(m,ev,active,ov):
     if progress.get("last_lightweight_repair_key")==key:
         actions=[];held=[{"reason":"UNCHANGED_EVIDENCE_PREVIOUSLY_ATTEMPTED"}]
     else:
-        if rules_case:
+        if debut_case:
+            actions=[];held=[]
+            card_by={str(h["horse_id"]):h for h in cards}
+            for hid,day in sorted(pairs):
+                h=card_by.get(hid)
+                es=[x for x in doc["scope"] if x.get("horse_id")==hid and x.get("classification")=="VERIFIED_DEBUTANT" and x.get("date")==TARGET]
+                if not h or day is not None or len(es)!=1 or not T.source_urls(es[0]) or es[0].get("verified_by")!="external_review" or T.V.n(h["horse"])!=T.V.n(es[0]["horse"]) or any(not h.get(k) or T.E.parent(h[k])!=T.E.parent(es[0][k]) for k in ("sire","dam")) or h.get("form") not in ("",None,"-") or h.get("last_run") not in ("",None):
+                    held.append({"horse_id":hid,"reason":"DEBUT_IDENTITY_OR_CARD_CONFLICT"})
+                    continue
+                actions.append({"horse_id":hid,"horses":[{"horse_id":hid,"horse":h["horse"]}],"status":"VERIFIED_DEBUT_EVIDENCE","sources":es[0]["sources"]})
+            assert not held,("DEBUT_SCOPE_HELD",held)
+            # Read-only exact checks for Kloth's two earlier eligible starts; do not auto-exclude.
+            from pathlib import Path
+            kdoc=T.read(DATA/"friday-debut-scope-review-2026-12-04.json",{})
+            for e in kdoc.get("scope",[]):
+                h=next((x for x in active if x["horse_id"]==e["horse_id"]),None)
+                if not h:continue
+                for v in T.VIEWS:
+                    refs=T.refmap(DB/v/"candidate-reference.csv")
+                    with sqlite3.connect((DB/v/"candidate.sqlite").resolve().as_uri()+"?mode=ro",uri=True) as c:
+                        for day,course,pos in e["earlier_eligible_runs"]:
+                            found=[]
+                            for rid, in c.execute("select distinct u.race_id from historical_runs u join historical_races r on r.id=u.race_id where r.race_date=? and (u.horse_source_id=? or u.horse_name_norm=?)",(day,h["horse_id"],T.I.normname(h["horse"]))):
+                                race,runs=T.get_full(c,rid)
+                                if T.venue(race[2])==T.venue(course) and T.eligible_ref(refs.get(rid)) and sum(T.E.exact(h,T.V.aid(u)) and not T.V.conflict(h,T.V.aid(u)) and T.V.st(u)==("FINISHED",pos) for u in runs)==1:found.append(rid)
+                            print("FRIDAY_KLOTH_EARLIER",json.dumps({"view":v,"date":day,"course":course,"matching_fields":found}),flush=True)
+        elif rules_case:
             actions=[];held=[]
             card_by={str(h["horse_id"]):h for h in cards}
             # Verify each exact reference and horse identity in the restored field.
