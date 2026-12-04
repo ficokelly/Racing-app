@@ -201,7 +201,9 @@ def sweep(m,ev,active,ov):
     pairs={tuple(x) for x in batch["pairs"]}
     doc["verified_pairs"]=batch["pairs"]
     print("STAGE248_VERIFIED_QUEUE_BATCH",json.dumps(batch),flush=True)
-    assert pairs and all(T.source_urls(e) and e.get("verified_by")=="external_review" for e in doc["fields"])
+    assert pairs,"EMPTY_BATCH"
+    invalid=[{"date":e.get("date"),"course":e.get("result",{}).get("course"),"sources":e.get("sources",[])} for e in doc["fields"] if not T.source_urls(e) or e.get("verified_by")!="external_review"]
+    assert not invalid,("INVALID_EVIDENCE_SOURCE",invalid)
     cards=[h for h in active if str(h["horse_id"]) in {hid for hid,d in pairs}]
     index=T.read(DB/"stage248-monthly-source-index.json",{})
     assert index.get("version")==135 and index.get("cutoff")==PREV
