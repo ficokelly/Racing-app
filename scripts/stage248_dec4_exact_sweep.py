@@ -9,6 +9,9 @@ T=R.T
 W,DB,OUT,DATA=R.W,R.DB,R.OUT,R.DATA
 TARGET,PREV=R.TARGET,R.PREV
 assert TARGET=="2026-12-04"
+# Recovery-only provider synonym: RR/RTR are refused to race, not a non-runner.
+T.S.M.TERMINAL.update({"rr":"REF","rtr":"REF","refusedtorace":"REF"})
+assert T.S.state({"position":"RR"}) == ("REF",None)
 
 
 def monday_public_repairs(doc,active,remaining):
