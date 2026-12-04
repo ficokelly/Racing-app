@@ -58,6 +58,28 @@ def rules_eligible_ref(r):
     return source in RULES_RACE_IDS and T.V.n(r.get("race_type")) in ("hurdle","nhflat")
 T.eligible_ref=rules_eligible_ref
 
+# Exact reviewed Exeter conditional/amateur handicap hurdle, 4 December 2026.
+# Its sponsored title mentions point-to-point recruits, not the race discipline.
+# Racing Post 932674 and Racing Brief 2026-12-04/exeter/12-20 confirm the field.
+EXETER_RULES_RAW="rac_32306496053"
+def exeter_rules(date,course,kind,title,raw):
+    return str(raw)==EXETER_RULES_RAW and date=="2026-12-04" and T.venue(course)=="exeter" and T.V.n(kind).lower()=="hurdle" and "pointtopointrecruits" in T.V.n(title).lower() and "handicaphurdle" in T.V.n(title).lower()
+prior_eligible_ref=T.eligible_ref
+def exact_eligible_ref(r):
+    if prior_eligible_ref(r):return True
+    return bool(r and str(r.get("region_scope","")).upper()=="GB" and exeter_rules(r.get("date"),r.get("course"),r.get("race_type"),r.get("race_name"),r.get("source_race_id")))
+T.eligible_ref=exact_eligible_ref
+prior_valid_field=T.valid_field
+def exact_valid_field(data):
+    if prior_valid_field(data):return True
+    race,rows,title,raw=data
+    if exeter_rules(race[1],race[2],race[3],title,raw):
+        # Only the title-based rejection is waived. All identity, metadata,
+        # field completeness and result guards still apply.
+        return prior_valid_field((race,rows,"Verified Exeter handicap hurdle",raw))
+    return False
+T.valid_field=exact_valid_field
+
 T.EVIDENCE=T.W/"stage248-evidence.json"
 W,DB,OUT,DATA=T.W,T.DB,T.REPORT,T.DATA
 CAND=DB/"candidate-hpr.sqlite"
