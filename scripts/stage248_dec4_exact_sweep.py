@@ -276,7 +276,80 @@ def sweep(m,ev,active,ov):
     if progress.get("last_lightweight_repair_key")==key:
         actions=[];held=[{"reason":"UNCHANGED_EVIDENCE_PREVIOUSLY_ATTEMPTED"}]
     else:
-        if batch["method"]=="aw_exact_monthly_fields":
+        if batch["method"]=="aw_archive_identity":
+            import re,hashlib
+            actions=[];held=[]
+            card_by={str(h["horse_id"]):h for h in cards}
+            plan=batch["archive_fields"]
+            keys={(x["date"],T.venue(x["course"]),x["slot"]) for x in plan}
+            assert len(keys)==7
+            source=R.retained_kaggle_source()
+            assert (W/"retained-kaggle"/"verified").read_text().endswith("/135")
+            groups,meta=R.jumps_source_fields(source,keys)
+            # Strip only explicit country suffixes for comparison. No fuzzy
+            # matching of a substantive pedigree disagreement.
+            def parent(x):
+                return T.V.n(re.sub(r"\s*(?:\((?:GB|IRE|FR|USA|GER|AUS|NZ|IT|JPN|BRZ|SAF|CAN)\)|\s+(?:GB|IRE|FR|USA|GER|AUS|NZ|IT|JPN|BRZ|SAF|CAN))\s*$","",str(x or ""),flags=re.I))
+            for p in plan:
+                day=p["date"];slot=p["slot"];course=T.venue(p["course"])
+                wanted={v:{str(x["horse_id"]) for x in mm[v] if any(str(z["source_race_id"])==slot and z["date"]==day for z in x["missing_starts"])} for v in T.VIEWS}
+                if not any(wanted.values()):continue
+                try:
+                    path=DATA/"racing-results"/(day+".json")
+                    raw=path.read_bytes()
+                    assert hashlib.sha1(("blob "+str(len(raw))+"\0").encode()+raw).hexdigest()==p["blob"],"ARCHIVE_BLOB_CHANGED"
+                    rr=[r for r in json.loads(raw)["results"] if r["race_id"]==p["race_id"] and T.venue(r["course"])==course]
+                    assert len(rr)==1 and day<TARGET and T.source_urls(p)
+                    ar=rr[0]
+                    field=[h for h in ar["runners"] if T.S.state(h)[0]!="NR"]
+                    by={T.V.n(h["horse"]):h for h in field}
+                    ast=T.states(field)
+                    assert len(by)==len(field)==len(ast) and T.rank_complete(ast)
+                    assert all(h.get("horse_id") and h.get("sire") and h.get("dam") for h in field) and len({h["horse_id"] for h in field})==len(field)
+                    ids=[rid for rid,rows in meta.items() if (rows[0][1],T.venue(rows[0][2]),str(rows[0][10]))==(day,course,slot)]
+                    assert len(ids)==1,"NONUNIQUE_V135_SLOT"
+                    rid=ids[0];race,md=T.V.merge_values(meta[rid]);assert not md,"SOURCE_RACE_CONFLICT"
+                    names={};runs=[]
+                    for variants in groups[rid].values():
+                        row,conflicts=T.V.merge_values(variants)
+                        assert not conflicts,"SOURCE_ROW_CONFLICT"
+                        if T.V.st(row)[0]=="NR":continue
+                        name=T.V.n(row[3]);assert name not in names and name in by
+                        h=by[name];assert T.V.st(row)==ast[name],"OUTCOME_CONFLICT"
+                        assert all(parent(row[i])==parent(h[k]) and parent(row[i]) for i,k in ((17,"sire"),(18,"dam"))),"SUBSTANTIVE_PEDIGREE_CONFLICT"
+                        assert not row[2] or str(row[2])==str(h["horse_id"]),"SOURCE_ID_CONFLICT"
+                        names[name]=T.V.st(row)
+                        row[1]="id:"+h["horse_id"];row[2]=h["horse_id"]
+                        # Prefer existing Kaggle metrics, use the exact archive
+                        # for canonical identity. Current declarations are
+                        # allowed only for identity, never historical outcomes.
+                        card=card_by.get(h["horse_id"])
+                        if card:
+                            assert T.V.n(card["horse"])==name and all(parent(card[k])==parent(h[k]) for k in ("sire","dam"))
+                            row[17]=card["sire"];row[18]=card["dam"]
+                        else:row[17]=h["sire"];row[18]=h["dam"]
+                        runs.append(row)
+                    assert names==ast,"FULL_FIELD_MISMATCH"
+                    assert not race[4] or T.V.n(race[4])==T.V.n(ar["surface"]),"SURFACE_CONFLICT"
+                    race[4]=ar["surface"]
+                    if not race[9]:race[9]=ar["race_name"]
+                    data=(race[:9],sorted(runs,key=lambda x:x[1]),race[9],slot)
+                    assert T.valid_field(data),"INVALID_RECONSTRUCTED_FIELD"
+                    for v in T.VIEWS:
+                        if not wanted[v]:continue
+                        for hid in wanted[v]:
+                            h=card_by[hid]
+                            facts=[f for variants in index["events"].get(hid,{}).values() if len(variants)==1 for f in variants.values() if f["date"]==day and str(f["slot"][2])==slot]
+                            assert len(facts)==1 and facts[0]["outcome"]==list(ast[T.V.n(h["horse"])])
+                            assert sum(T.E.exact(h,T.V.aid(u)) for u in runs)==1
+                        status=T.merge_field(DB/v/"candidate.sqlite",DB/v/"candidate-reference.csv",data)
+                        rec={"view":v,"date":day,"source_race_id":slot,"status":status,"horses":[{"horse_id":hid,"horse":card_by[hid]["horse"]} for hid in sorted(wanted[v])],"sources":p["sources"]}
+                        actions.append(rec)
+                        if status.startswith("HELD"):held.append(rec)
+                except (AssertionError,KeyError,ValueError,TypeError,OSError) as exc:
+                    held.append({"date":day,"source_race_id":slot,"reason":str(exc) or type(exc).__name__})
+            print("FRIDAY_AW_ARCHIVE_IDENTITY",json.dumps({"actions":actions,"held":held}),flush=True)
+        elif batch["method"]=="aw_exact_monthly_fields":
             assert all(h.get("course") in ("Newcastle (AW)","Dundalk (AW)") for h in cards)
             slots=set(batch["slots"])
             # Target only the seven identified historical fields. The existing
@@ -447,7 +520,7 @@ def sweep(m,ev,active,ov):
             actions,held=monday_public_repairs(doc,cards,before)
         progress["last_lightweight_repair_key"]=key
     after,rr2,mm2=audit()
-    if batch["method"]=="aw_exact_monthly_fields":
+    if batch["method"] in ("aw_exact_monthly_fields","aw_archive_identity"):
         aw=[h for h in active if h.get("course") in ("Newcastle (AW)","Dundalk (AW)")]
         awids={str(h["horse_id"]) for h in aw}
         ar=R.reviews(aw,[o for o in ov if str(o["horse_id"]) in awids],ev)
