@@ -890,9 +890,25 @@ def rate(active,reviews,profiles,ev,prior):
     if CAND.is_file():
         with sqlite3.connect(CAND) as c:
             c.execute("attach database ? as live",(str((W/"hpr-live.sqlite").resolve()),))
-            assert not c.execute(f"SELECT {H.Store.FIELDS} FROM live.hpr_ratings EXCEPT SELECT {H.Store.FIELDS} FROM main.hpr_ratings LIMIT 1").fetchone(),"LIVE_LEDGER_NOT_SUBSET"
             assert not c.execute("select 1 from hpr_ratings where race_date>=? limit 1",(TARGET,)).fetchone()
+        # Merge newly published live rows into a disposable copy, never the sealed source.
+        # Identical payloads may have independent insertion timestamps; live timestamp wins.
         shutil.copy2(CAND,ledger)
+        with sqlite3.connect(ledger) as c:
+            c.execute("attach database ? as live",(str((W/"hpr-live.sqlite").resolve()),))
+            key=" AND ".join("a."+k+"=b."+k for k in ("horse_key","race_key","model_version","revision"))
+            fields=[k for k in H.Store.FIELDS.split(",") if k!="inserted_utc"]
+            diff=" OR ".join("a."+k+" IS NOT b."+k for k in fields)
+            conflicts=c.execute("SELECT count(*) FROM main.hpr_ratings a JOIN live.hpr_ratings b ON "+key+" WHERE "+diff).fetchone()[0]
+            missing=c.execute("SELECT count(*) FROM live.hpr_ratings b WHERE NOT EXISTS (SELECT 1 FROM main.hpr_ratings a WHERE "+key+")").fetchone()[0]
+            print("SATURDAY_HPR_LEDGER_DELTA",json.dumps({"conflicting_revision_payloads":conflicts,"new_live_rows":missing}),flush=True)
+            assert not conflicts,"LIVE_LEDGER_REVISION_CONFLICT"
+            assert not c.execute("SELECT 1 FROM live.hpr_ratings WHERE race_date>=? LIMIT 1",(TARGET,)).fetchone(),"LIVE_LEDGER_FUTURE_ROWS"
+            c.execute("INSERT INTO main.hpr_ratings ("+H.Store.FIELDS+") SELECT "+H.Store.FIELDS+" FROM live.hpr_ratings b WHERE NOT EXISTS (SELECT 1 FROM main.hpr_ratings a WHERE "+key+")")
+            c.execute("UPDATE main.hpr_ratings AS a SET inserted_utc=(SELECT b.inserted_utc FROM live.hpr_ratings b WHERE "+key+") WHERE EXISTS (SELECT 1 FROM live.hpr_ratings b WHERE "+key+" AND a.inserted_utc IS NOT b.inserted_utc)")
+            assert not c.execute(f"SELECT {H.Store.FIELDS} FROM live.hpr_ratings EXCEPT SELECT {H.Store.FIELDS} FROM main.hpr_ratings LIMIT 1").fetchone(),"LIVE_LEDGER_NOT_SUBSET"
+            assert c.execute("pragma quick_check").fetchone()==("ok",)
+            c.commit()
     else:shutil.copy2(W/"hpr-live.sqlite",ledger)
     old=C.defaultdict(list);slots=set();counts=C.Counter();refs=T.refmap(DB/"shared/candidate-reference.csv")
     with sqlite3.connect(ledger) as c:
