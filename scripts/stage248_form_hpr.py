@@ -902,13 +902,21 @@ def rate(active,reviews,profiles,ev,prior):
             conflicts=c.execute("SELECT count(*) FROM main.hpr_ratings a JOIN live.hpr_ratings b ON "+key+" WHERE "+diff).fetchone()[0]
             missing=c.execute("SELECT count(*) FROM live.hpr_ratings b WHERE NOT EXISTS (SELECT 1 FROM main.hpr_ratings a WHERE "+key+")").fetchone()[0]
             print("SATURDAY_HPR_LEDGER_DELTA",json.dumps({"conflicting_revision_payloads":conflicts,"new_live_rows":missing}),flush=True)
-            assert not conflicts,"LIVE_LEDGER_REVISION_CONFLICT"
             assert not c.execute("SELECT 1 FROM live.hpr_ratings WHERE race_date>=? LIMIT 1",(TARGET,)).fetchone(),"LIVE_LEDGER_FUTURE_ROWS"
-            c.execute("INSERT INTO main.hpr_ratings ("+H.Store.FIELDS+") SELECT "+H.Store.FIELDS+" FROM live.hpr_ratings b WHERE NOT EXISTS (SELECT 1 FROM main.hpr_ratings a WHERE "+key+")")
-            c.execute("UPDATE main.hpr_ratings AS a SET inserted_utc=(SELECT b.inserted_utc FROM live.hpr_ratings b WHERE "+key+") WHERE EXISTS (SELECT 1 FROM live.hpr_ratings b WHERE "+key+" AND a.inserted_utc IS NOT b.inserted_utc)")
-            assert not c.execute(f"SELECT {H.Store.FIELDS} FROM live.hpr_ratings EXCEPT SELECT {H.Store.FIELDS} FROM main.hpr_ratings LIMIT 1").fetchone(),"LIVE_LEDGER_NOT_SUBSET"
-            assert c.execute("pragma quick_check").fetchone()==("ok",)
-            c.commit()
+            # Divergent private and published revision namespaces cannot be merged.
+            # Keep the sealed candidate intact; restart rating replay from the
+            # authoritative published ledger, not from either conflicting revision.
+            if not conflicts:
+                c.execute("INSERT INTO main.hpr_ratings ("+H.Store.FIELDS+") SELECT "+H.Store.FIELDS+" FROM live.hpr_ratings b WHERE NOT EXISTS (SELECT 1 FROM main.hpr_ratings a WHERE "+key+")")
+                c.execute("UPDATE main.hpr_ratings AS a SET inserted_utc=(SELECT b.inserted_utc FROM live.hpr_ratings b WHERE "+key+") WHERE EXISTS (SELECT 1 FROM live.hpr_ratings b WHERE "+key+" AND a.inserted_utc IS NOT b.inserted_utc)")
+                assert not c.execute(f"SELECT {H.Store.FIELDS} FROM live.hpr_ratings EXCEPT SELECT {H.Store.FIELDS} FROM main.hpr_ratings LIMIT 1").fetchone(),"LIVE_LEDGER_NOT_SUBSET"
+                assert c.execute("pragma quick_check").fetchone()==("ok",)
+                c.commit()
+        if conflicts:
+            shutil.copy2(W/"hpr-live.sqlite",ledger)
+            with sqlite3.connect(ledger) as c:
+                assert c.execute("pragma quick_check").fetchone()==("ok",)
+            print("SATURDAY_HPR_LEDGER_REBASE",json.dumps({"baseline":"PUBLISHED_LIVE","private_conflicts_retained_in_sealed_input":conflicts,"replay_scope":len(affected)}),flush=True)
     else:shutil.copy2(W/"hpr-live.sqlite",ledger)
     old=C.defaultdict(list);slots=set();counts=C.Counter();refs=T.refmap(DB/"shared/candidate-reference.csv")
     with sqlite3.connect(ledger) as c:
