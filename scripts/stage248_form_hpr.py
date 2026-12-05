@@ -41,6 +41,10 @@ SATURDAY_RULES_REVIEW={
     "892995": ("2025-05-16", "Aintree", "GB", "NH Flat"),
     "780819": ("2021-03-24", "Tipperary", "IRELAND", "NH Flat"),
     "947999": ("2026-11-10", "Fairyhouse", "IRELAND", "NH Flat"),
+    # Cork licensed NH flat races, independently corroborated by Irish Racing and Sporting Life.
+    # Exact IDs only; genuine point-to-point races remain excluded.
+    "893449": ("2025-04-21", "Cork", "IRELAND", "NH Flat"),
+    "893450": ("2025-04-21", "Cork", "IRELAND", "NH Flat"),
 }
 original_eligible_ref=T.eligible_ref
 def rules_eligible_ref(r):
