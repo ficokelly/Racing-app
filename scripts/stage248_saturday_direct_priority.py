@@ -132,10 +132,17 @@ def run():
             hid=str(h["horse_id"])
             assert hid in identities and identities[hid]==[str(h.get(k)) for k in ("horse","sire","dam")],"DECLARATION_DELTA_NEEDS_FORM_AUDIT"
             assert all(hid in a and T.V.n(a[hid]["horse"])==T.V.n(h["horse"]) for a in audits.values()),"MISSING_PRIOR_RUNNER_AUDIT"
-        reviews=R.monthly_gate(R.reviews(rr,[],ev),R.monthly_compare(rr,index))
-        assert all(len(a)==len(rr) and not any(R.gap(x) for x in a) for a in reviews.values()),"CURRENT_FORM_GATE_FAILED"
+        assert all(str(h["horse_id"]) in approved and audited_current[str(h["horse_id"])]==[str(h.get(k)) for k in ("horse","sire","dam","last_run")] for h in rr),"CURRENT_FORM_GATE_FAILED_OR_CHANGED"
         assert not any(str(h.get("race_status") or "").lower() in ("finished","resulted","final","completed","abandoned","cancelled","void") for h in rr),"OFF_OR_VOID"
     z=fresh(); initial=fields(z)
+    current_active=[h for rr in initial.values() for h in rr]
+    matched=[h for h in current_active if str(h["horse_id"]) in identities and identities[str(h["horse_id"])]==[str(h.get(k)) for k in ("horse","sire","dam")]]
+    assert len({str(h["horse_id"]) for h in matched})==len(matched)
+    review=R.monthly_gate(R.reviews(matched,[],ev),R.monthly_compare(matched,index))
+    assert all(len(a)==len(matched) for a in review.values())
+    approved=set.intersection(*({str(x["horse_id"]) for x in rows if not R.gap(x)} for rows in review.values()))
+    audited_current={str(h["horse_id"]):[str(h.get(k)) for k in ("horse","sire","dam","last_run")] for h in matched}
+    print("SATURDAY_CURRENT_FORM",json.dumps({"active":len(current_active),"verified":len(approved),"new_or_changed":len(current_active)-len(matched),"gaps":len(matched)-len(approved)}),flush=True)
     existing={r["race_id"] for r in T.read(DATA/"strategy-combined-14d.json",{}).get("races",[]) if r.get("date")==DAY}
     queue=sorted(initial,key=lambda rid:clock(initial[rid][0]))
     plan={};report=[];results=[];cache={};fps={};done=set()
