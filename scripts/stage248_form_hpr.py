@@ -29,6 +29,8 @@ FRIDAY_RULES_REVIEW={
 }
 # Exact licensed races independently corroborated on 4 December 2026.
 SATURDAY_RULES_REVIEW={
+    "810247": ("2022-04-18", "Cork", "IRELAND", "NH Flat"),
+    "894158": ("2025-05-30", "Stratford", "GB", "Chase"),
     "891766": ("2025-05-02", "Cheltenham", "GB", "Chase"),
     "833662": ("2023-03-26", "Exeter", "GB", "NH Flat"),
     "880285": ("2024-12-01", "Leicester", "GB", "Hurdle"),
