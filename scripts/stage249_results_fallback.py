@@ -188,6 +188,109 @@ def recover(I,day,groups,verified,held,candidates,now,errors):
     return actions
 
 
+def resolve_conflicts(I,day,groups,old,candidates,verified,held,changes,now,errors):
+    """Resolve held fields only with a unique public complete field and
+    corroborated conflicting facts. Never accept a changed positive rank or
+    runner set; explicit terminal corrections require reviewed evidence.
+    Keep unresolved cases on the queue, and record each accepted difference."""
+    wanted={x["race_id"]:x for x in held if x.get("reason") in
+            ("CONFLICTING_FINAL_OUTCOMES","CONFLICTING_FINAL_METADATA","PRIOR_VERIFIED_FIELD_RECHECK_REQUIRED")}
+    if not wanted:return []
+    parsed=day_tables(I,day,errors)
+    if not parsed:return []
+    doc=I.read(I.DATA/"stage249-sunday-results-review.json",{})
+    if doc.get("result_day")!=day:doc={}
+    terminals={x["race_id"]:x for x in doc.get("terminal",[])}
+    full={x["race_id"]:x for x in doc.get("full",[])}
+    actions=[]
+    for rid,label in sorted(wanted.items()):
+        g=groups[rid];off=I.moment(g[0]["race_time"])
+        if off>now:continue
+        pool=[]
+        for r in [*candidates,*([old[rid]] if rid in old else [])]:
+            if r.get("date")!=day or I.course(r.get("course"))!=I.course(g[0]["course"]):continue
+            t=I.moment(r.get("off_dt") or r.get("race_time"))
+            if not t or abs((t-off).total_seconds())>720:continue
+            if I.validate(r,g,now) is not None:continue
+            if not r.get("external_verification",{}).get("source_race_id"):continue
+            pool.append(r)
+        if not pool:continue
+        def starters(r):return {I.horse(h["horse"]):h for h in r["runners"] if I.outcome(h)[0]!="NR"}
+        maps=[starters(r) for r in pool]
+        names=set(maps[0])
+        if not names or any(set(x)!=names for x in maps):continue
+        pub=[{I.horse(h["horse"]):h for h in rr} for rr in parsed if {I.horse(h["horse"]) for h in rr}==names]
+        if len(pub)!=1:continue
+        public=pub[0]
+        if not all(all(public[n].get(k) not in (None,"") for k in ("trainer","jockey","sp")) for n in names):continue
+        spec=terminals.get(rid)
+        fspec=full.get(rid)
+        explicit={}
+        source_urls=[]
+        if spec and I.course(spec["course"])==I.course(g[0]["course"]) and spec["time"]==off.strftime("%H:%M"):
+            urls=spec.get("sources",[])
+            if len({urlparse(u).hostname for u in urls if urlparse(u).scheme=="https"})>=2:
+                explicit={I.horse(n):v for n,v in spec["states"].items()};source_urls=urls
+        if fspec and I.course(fspec["course"])==I.course(g[0]["course"]) and fspec["time"]==off.strftime("%H:%M"):
+            expected={I.horse(h["horse"]):h for h in fspec["runners"]}
+            # Full independently reviewed specification must match every
+            # published outcome and price, not just the disputed horse.
+            if set(expected)==names and all(I.outcome(expected[n])==I.outcome(public[n]) and price(expected[n].get("sp"))==price(public[n].get("sp")) for n in names):
+                explicit.update({n:I.outcome(h)[0] for n,h in expected.items() if I.outcome(h)[0]!="FINISHED"})
+                source_urls.extend([fspec["source"],fspec["corroborating_day_url"]])
+        adjustments=[];bad=False
+        # A conflicting field can be resolved only if all positive finishes
+        # and all other nonfinishers agree with the independent published field.
+        for n in sorted(names):
+            p=I.outcome(public[n]);states={I.outcome(x[n]) for x in maps}
+            if states=={p}:continue
+            if any(v[0]=="FINISHED" for v in states|{p}) or explicit.get(n)!=p[0] or not source_urls:
+                bad=True;break
+            adjustments.append({"horse":public[n]["horse"],"field":"outcome","retained_values":sorted(str(v) for v in states),"accepted":p[0],"sources":source_urls})
+        if bad:continue
+        # Choose the prior valid field if available, preserving all good data.
+        base=old.get(rid)
+        if not base or I.validate(base,g,now) is not None:base=max(pool,key=lambda r:sum(bool(h.get(k)) for h in r["runners"] for k in ("trainer","jockey","sp","overall_beaten")))
+        q=copy.deepcopy(base);qmap=starters(q)
+        for n in sorted(names):
+            x=qmap[n];p=public[n];st=I.outcome(p)
+            if I.outcome(x)!=st:
+                x.update(status=st[0],position=st[1],terminal_evidence=source_urls)
+            for k in ("trainer","jockey","sp","overall_beaten"):
+                vals=[m[n][k] for m in maps if m[n].get(k) not in (None,"")]
+                unique=[]
+                for v in vals:
+                    if not any(I.metadata_equal(k,v,u) for u in unique):unique.append(v)
+                pv=p.get(k)
+                if len(unique)>1:
+                    # An independent published result must affirm one of the
+                    # conflicting values. Do not select by majority or recency.
+                    match=[v for v in unique if pv not in (None,"") and I.metadata_equal(k,pv,v)]
+                    if len(match)!=1:bad=True;break
+                    x[k]=match[0]
+                    adjustments.append({"horse":p["horse"],"field":k,"retained_values":unique,"accepted":match[0],"source":"https://racingbrief.com/results/"+day})
+                elif len(unique)==1 and x.get(k) in (None,""):
+                    x[k]=unique[0]
+                elif not unique and pv not in (None,""):
+                    x[k]=pv
+                    x.setdefault("person_evidence",{})[k]="https://racingbrief.com/results/"+day
+                # SP must agree with published data even when only one source
+                # supplied it; preserve unknown or genuinely conflicting fields.
+                if k=="sp" and not I.metadata_equal(k,x.get(k),pv):bad=True;break
+            if bad:break
+        if bad or I.validate(q,g,now) is not None:continue
+        if any(not all(h.get(k) for k in ("trainer","jockey","sp")) for h in q["runners"] if I.outcome(h)[0]!="NR"):continue
+        key=str(q["external_verification"]["source_race_id"])
+        if any(other!=rid and str(rr["external_verification"]["source_race_id"])==key for other,rr in verified.items()):continue
+        q["external_verification"]={**q["external_verification"],"conflict_resolution":{"published_field":"https://racingbrief.com/results/"+day,"terminal_sources":source_urls,"adjustments":adjustments}}
+        verified[rid]=q
+        held[:]=[x for x in held if x["race_id"]!=rid]
+        changes[:]=[x for x in changes if x["race_id"]!=rid]
+        actions.append({"race_id":rid,"status":"PUBLISHED_EXACT_CONFLICT_RESOLVED","adjustments":adjustments})
+    print("STAGE249_CONFLICT_RESOLUTION",actions,flush=True)
+    return actions
+
+
 def selftest(I):
     import datetime as D
     day="2026-12-06";off=day+"T13:00:00+00:00";now=I.moment(day+"T14:00:00+00:00")
@@ -202,4 +305,22 @@ def selftest(I):
     assert match(I,b,wrong,g,now,"test") is None
     wrong=copy.deepcopy(rows);wrong[0]["position"]=2
     assert match(I,b,wrong,g,now,"test") is None
+    # Metadata dispute: choose only the value corroborated independently.
+    import tempfile
+    from pathlib import Path
+    olddata=I.DATA
+    a=copy.deepcopy(q);a["runners"][0]["trainer"]="Other Trainer"
+    badfield=copy.deepcopy(q);badfield["runners"][0]["sp"]="5/1"
+    with tempfile.TemporaryDirectory() as td:
+        try:
+            I.DATA=Path(td);_DAY_TABLES[day]=rows and [rows]
+            held=[{"race_id":"r","reason":"CONFLICTING_FINAL_METADATA"}];changes=[{"race_id":"r","field":"trainer"}]
+            ver={}
+            actions=resolve_conflicts(I,day,{"r":g},{"r":a},[q],ver,held,changes,now,[])
+            assert len(actions)==1 and not held and not changes and ver["r"]["runners"][0]["trainer"]=="Jane"
+            held=[{"race_id":"r","reason":"CONFLICTING_FINAL_METADATA"}];changes=[];ver={}
+            assert not resolve_conflicts(I,day,{"r":g},{"r":badfield},[],ver,held,changes,now,[])
+            assert held and not ver
+        finally:
+            I.DATA=olddata;_DAY_TABLES.pop(day,None)
     print("Stage249 exact public results fallback tests passed")
