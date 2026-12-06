@@ -79,20 +79,87 @@ def match(I,base,rows,declared,now,url):
     return q if I.validate(q,declared,now) is None else None
 
 
+# Shared per-run cache: no repeated request to a denied endpoint, even when
+# multiple corrective paths need the same public result day.
+_DAY_TABLES={}
+def day_tables(I,day,errors):
+    if day in _DAY_TABLES:return _DAY_TABLES[day]
+    url="https://racingbrief.com/results/"+day
+    parsed=[]
+    try:
+        req=urllib.request.Request(url,headers={"User-Agent":"Racing history validation/1.0","Accept":"text/html"})
+        with urllib.request.urlopen(req,timeout=30) as f:
+            if urlparse(f.url).hostname not in ("racingbrief.com","www.racingbrief.com"):
+                errors.append("ALTERNATE_PUBLIC_SOURCE_REDIRECT")
+            else:parsed=tables(f.read(),I,url)
+    except (OSError,ValueError) as e:
+        errors.append("ALTERNATE_PUBLIC_SOURCE_"+str(getattr(e,"code",type(e).__name__)))
+    _DAY_TABLES[day]=parsed
+    return parsed
+
+
+def reviewed_candidates(I,day,groups,candidates,now,errors,allow_remote=True):
+    """Retained exact human-reviewed terminal outcomes; validate full field
+    before admitting any changed candidate. Add absent race only on a second
+    source exact match to the independently reviewed full field and SP list."""
+    doc=I.read(I.DATA/"stage249-sunday-results-review.json",{})
+    if doc.get("result_day")!=day:return candidates
+    actions=[]
+    updated=list(candidates)
+    for spec in doc.get("terminal",[]):
+        rid=spec["race_id"]
+        if rid not in groups:continue
+        g=groups[rid]
+        if I.course(g[0]["course"])!=I.course(spec["course"]) or I.moment(g[0]["race_time"]).strftime("%H:%M")!=spec["time"]:continue
+        if len({urlparse(u).hostname for u in spec.get("sources",[]) if urlparse(u).scheme=="https"})<2:continue
+        fixes={I.horse(h):v for h,v in spec["states"].items()}
+        for idx,r in enumerate(updated):
+            if r.get("date")!=day or I.course(r.get("course"))!=I.course(spec["course"]):continue
+            t=I.moment(r.get("off_dt") or r.get("race_time"))
+            if not t or abs((t-I.moment(g[0]["race_time"])).total_seconds())>720:continue
+            q=copy.deepcopy(r);by={I.horse(h["horse"]):h for h in q["runners"]}
+            if not set(fixes)<=set(by) or len(by)!=len(q["runners"]):continue
+            if any(I.outcome(by[n])[0] not in ("UNKNOWN",v) for n,v in fixes.items()):continue
+            for n,v in fixes.items():
+                if I.outcome(by[n])[0]=="UNKNOWN":by[n].update(position=None,status=v,terminal_evidence=spec["sources"])
+            if I.validate(q,g,now) is not None:continue
+            q["external_verification"]={**q["external_verification"],"reviewed_terminal_sources":spec["sources"]}
+            updated[idx]=q;actions.append({"race_id":rid,"route":"EXACT_TERMINAL_EVIDENCE","states":spec["states"]})
+    for spec in doc.get("full",[]):
+        rid=spec["race_id"]
+        if rid not in groups or not allow_remote:continue
+        g=groups[rid];off=I.moment(g[0]["race_time"])
+        if off>now or off.strftime("%H:%M")!=spec["time"] or I.course(g[0]["course"])!=I.course(spec["course"]):continue
+        declared={I.horse(h["horse"]):h for h in g}
+        nr={I.horse(x) for x in spec["nonrunners"]}
+        expected={I.horse(h["horse"]):h for h in spec["runners"]}
+        if len(expected)!=len(spec["runners"]) or set(expected)&nr or set(expected)|nr!=set(declared):continue
+        opts=[]
+        for rows in day_tables(I,day,errors):
+            by={I.horse(h["horse"]):h for h in rows}
+            if set(by)!=set(expected):continue
+            if any(I.outcome(h)!=I.outcome(by[n]) or price(h["sp"])!=price(by[n]["sp"]) for n,h in expected.items()):continue
+            opts.append(rows)
+        if len(opts)!=1:continue
+        q={"date":day,"course":g[0]["course"],"off_dt":off.isoformat(),"status":"final",
+           "runners":[{**h,"horse":declared[I.horse(h["horse"])]["horse"]} for h in opts[0]]+
+                     [{"horse":declared[n]["horse"],"position":None,"status":"NR"} for n in sorted(nr)],
+           "source":"Independently reviewed complete public final result",
+           "external_verification":{"source":"Sporting Life and RacingBrief corroborated final field","source_race_id":rid,
+                                    "full_field_confirmed":True,"source_urls":[spec["source"],spec["corroborating_day_url"]]}}
+        if I.validate(q,g,now) is None:
+            updated.append(q);actions.append({"race_id":rid,"route":"TWO_SOURCE_COMPLETE_FIELD","starters":len(expected),"nonrunners":len(nr)})
+    print("STAGE249_REVIEWED_RESULT_ACTIONS",actions,flush=True)
+    return updated
+
+
 def recover(I,day,groups,verified,held,candidates,now,errors):
     wanted={rid for rid,r in verified.items() if any(I.outcome(h)[0]!="NR" and not all(h.get(k) for k in ("trainer","jockey")) for h in r["runners"])}
     wanted|={x["race_id"] for x in held if x.get("reason")=="AWAITING_VERIFIED_COMPLETE_FIELD"}
     wanted&=set(groups)
     if not wanted:return []
     url="https://racingbrief.com/results/"+day
-    try:
-        req=urllib.request.Request(url,headers={"User-Agent":"Racing history validation/1.0","Accept":"text/html"})
-        with urllib.request.urlopen(req,timeout=30) as f:
-            if urlparse(f.url).hostname not in ("racingbrief.com","www.racingbrief.com"):
-                errors.append("ALTERNATE_PUBLIC_SOURCE_REDIRECT");return []
-            parsed=tables(f.read(),I,url)
-    except (OSError,ValueError) as e:
-        errors.append("ALTERNATE_PUBLIC_SOURCE_"+str(getattr(e,"code",type(e).__name__)));return []
+    parsed=day_tables(I,day,errors)
     actions=[]
     for rid in sorted(wanted):
         g=groups[rid]
