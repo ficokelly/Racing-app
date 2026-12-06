@@ -504,6 +504,13 @@ def run(day):
                     q=provider_result(r)
                     if q and q["date"]==day:candidates.append(q)
         track("puntersedge",offset)
+    # Exact externally reviewed corrections run before outcome reconciliation.
+    # This leaves prior verified results intact and avoids repeating denied sources.
+    import sys
+    from scripts import stage249_results_fallback as reviewed
+    offset=len(errors)
+    candidates=reviewed.reviewed_candidates(sys.modules[__name__],day,groups,candidates,now,errors,allow_remote=allow("racingbrief"))
+    track("racingbrief",offset)
     if allow("meeting_results"):
         offset=len(errors)
         try:
@@ -571,6 +578,7 @@ def run(day):
     complete=bool(groups and not held and not future and not missing_metadata and not changes and len(verified)+len(abandoned)==len(groups))
     attempts=sorted(set(previous_errors+errors))
     print("STAGE248_PROVIDER_HEALTH",json.dumps(health,sort_keys=True),flush=True)
+    print("STAGE249_EXACT_PENDING_FIELDS",json.dumps(held,default=str),flush=True)
     summary={"schema":"stage248-summary-v1","result_day":day,"target":target,"checked_at":now.isoformat(),
         "status":"VERIFIED_DAY_INTAKE" if complete else "PENDING_INCREMENTAL_INTAKE",
         "declared":len(groups),"verified":len(verified),"newly_verified":len(set(verified)-set(payload.get("verified",{}))),
