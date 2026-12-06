@@ -124,7 +124,7 @@ def repair_batch(R,active,ov,ev,index,source,batch):
             actions.extend({"view":v,"route":"EXACT_CROSS_VIEW","date":date,**x} for x in T.mirror(R.DB/other/"candidate.sqlite",R.DB/other/"candidate-reference.csv",R.DB/v/"candidate.sqlite",R.DB/v/"candidate-reference.csv",wanted,selected))
     wanted=C.defaultdict(set)
     for x in batch:
-        if x["kind"]=="MISSING_SOURCE_START" and x.get("date") and x.get("course") and x.get("source_race_id"):
+        if x["kind"] in ("MISSING_SOURCE_START","MISSING_REQUIRED_FEATURE") and x.get("date") and x.get("course") and x.get("source_race_id"):
             wanted[(x["date"],T.venue(x["course"]),str(x["source_race_id"]))].add(x["horse_id"])
     # The source is already retained and checksum verified; retrieve only the exact IDs.
     if wanted:
@@ -148,6 +148,33 @@ def repair_batch(R,active,ov,ev,index,source,batch):
             for v in VIEWS:
                 status=T.merge_field(R.DB/v/"candidate.sqlite",R.DB/v/"candidate-reference.csv",data)
                 actions.append({"route":"EXACT_V135","view":v,"slot":slot,"status":status})
+    # A richer source field may be available even when a peer's missing ID
+    # prevents complete-field insertion. Only fill a blank feature after a
+    # unique exact target identity, source slot and outcome match.
+    for x in batch:
+        if x["kind"]!="MISSING_REQUIRED_FEATURE" or not wanted:continue
+        slot=(x["date"],T.venue(x["course"]),str(x["source_race_id"]))
+        matches=[rid for rid,rr in meta.items() if (rr[0][1],T.venue(rr[0][2]),str(rr[0][10]))==slot]
+        if len(matches)!=1:continue
+        card=cards[x["horse_id"]];rid=matches[0]
+        variants=T.A.source_field(groups,rid).get(T.V.n(card["horse"]),[])
+        if not variants:continue
+        row,diffs=T.V.merge_values(variants)
+        if diffs or not T.E.exact(card,T.V.aid(row)) or T.V.st(row)[0] in ("UNKNOWN","NR"):continue
+        v=x["view"];db=R.DB/v/"candidate.sqlite";refs=T.refmap(R.DB/v/"candidate-reference.csv")
+        with sqlite3.connect(db) as c:
+            found=[]
+            for old in c.execute("select u.*,r.course from historical_runs u join historical_races r on r.id=u.race_id where r.race_date=? and u.horse_name_norm=?",(x["date"],T.I.normname(card["horse"]))):
+                oldrow=list(old[:23])
+                if T.venue(old[23])==slot[1] and T.eligible_ref(refs.get(oldrow[0])) and T.E.exact(card,T.V.aid(oldrow)) and T.E.exact(T.V.aid(row),T.V.aid(oldrow)) and T.V.st(row)==T.V.st(oldrow):found.append(oldrow)
+            if len(found)!=1:continue
+            old=found[0];changed=[]
+            for idx,col,feature in ((19,"rpr","rpr"),(20,"topspeed","ts"),(21,"race_comment","comment"),(22,"beaten","beaten")):
+                if feature in x["fields"] and T.blank(old[idx]) and not T.blank(row[idx]):
+                    c.execute("update historical_runs set "+col+"=? where race_id=? and runner_key=?",(row[idx],old[0],old[1]));changed.append(col)
+            if changed:actions.append({"route":"EXACT_V135_FEATURE","view":v,"horse_id":x["horse_id"],"slot":slot,"fields":changed})
+            assert c.execute("pragma quick_check").fetchone()==("ok",) and not c.execute("pragma foreign_key_check").fetchone()
+            c.commit()
     # Explicit reviewed result payloads, not arbitrary scraping or provider 401 loops.
     reviewed=[]
     for e in ev.get("fields",[]):
@@ -169,6 +196,49 @@ def repair_batch(R,active,ov,ev,index,source,batch):
         if not any(T.E.exact(c,h) for c in selected for h in result["runners"]):continue
         for v in VIEWS:
             actions.append({"view":v,"route":"REVIEWED_EXISTING_FIELD","date":result["date"],"status":T.repair_existing_verified_field(R.DB/v/"candidate.sqlite",R.DB/v/"candidate-reference.csv",result)})
+    # Reviewed complete external field may identify a missing/incorrect
+    # reference on a unique existing field. Keep substantive conflicts held.
+    for result in reviewed:
+        date=result.get("date");course=result.get("course")
+        exp=T.states(result.get("runners",[]))
+        if not exp or not T.rank_complete(exp):continue
+        kind=T.V.n(result.get("type") or result.get("race_type")).lower()
+        region=T.R.region(course)
+        if region not in ("GB","IRELAND") or kind not in ("hurdle","chase","nhflat","flat","nationalhuntflat"):continue
+        focus=[c for c in selected if T.V.n(c["horse"]) in exp]
+        if not focus:continue
+        for v in VIEWS:
+            db=R.DB/v/"candidate.sqlite";ref=R.DB/v/"candidate-reference.csv"
+            refs=T.refmap(ref);matches=[]
+            with sqlite3.connect(db) as conn:
+                for rid,co in conn.execute("select id,course from historical_races where race_date=?",(date,)):
+                    if T.venue(co)!=T.venue(course):continue
+                    full=T.get_full(conn,rid)
+                    if not full:continue
+                    race,rows=full;by={T.V.n(x[3]):x for x in rows if T.V.st(x)[0]!="NR"}
+                    if len(by)!=len([x for x in rows if T.V.st(x)[0]!="NR"]) or {n:T.V.st(x) for n,x in by.items()}!=exp:continue
+                    if T.V.n(race[3]).lower()!=kind:continue
+                    if not all(T.E.exact(c,T.V.aid(by[T.V.n(c["horse"])])) and not T.V.conflict(c,T.V.aid(by[T.V.n(c["horse"])])) for c in focus):continue
+                    matches.append((rid,race))
+            if len(matches)!=1:continue
+            rid,race=matches[0];old=refs.get(rid)
+            if T.eligible_ref(old):continue
+            if old and (old.get("date") not in ("",None,date) or (old.get("course") and T.venue(old["course"])!=T.venue(course)) or str(old.get("region_scope") or "").upper() not in ("",region,"UNKNOWN","UNCLASSIFIED")):continue
+            title=(old or {}).get("race_name") or result.get("race_name")
+            source_id=(old or {}).get("source_race_id") or result.get("external_verification",{}).get("source_race_id")
+            if not title or not source_id:continue
+            entry={**(old or {}),"stage2_race_id":rid,"date":date,"course":race[2],"race_type":race[3],"race_name":title,"region_scope":region,"source_race_id":source_id}
+            if not T.eligible_ref(entry):continue
+            if not old:
+                cols,_=T.V.refs(ref);T.V.write_refs(ref,cols,[entry])
+            else:
+                tmp=ref.with_suffix(".stage249-tmp")
+                with ref.open(encoding="utf-8-sig",newline="") as f,tmp.open("w",encoding="utf8",newline="") as o:
+                    rd=csv.DictReader(f);wr=csv.DictWriter(o,fieldnames=rd.fieldnames);wr.writeheader()
+                    for row in rd:wr.writerow({k:entry.get(k,"") for k in rd.fieldnames} if row["stage2_race_id"]==rid else row)
+                tmp.replace(ref)
+            assert T.eligible_ref(T.refmap(ref)[rid])
+            actions.append({"route":"EXACT_REVIEWED_REFERENCE","view":v,"race_id":rid,"status":"REPAIRED"})
     return actions
 
 def main():
