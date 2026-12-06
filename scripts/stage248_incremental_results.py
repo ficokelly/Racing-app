@@ -65,7 +65,30 @@ def outcome(row):
     return ("UNKNOWN",None)
 
 def signature(r):
-    return sorted((horse(h["horse"]),*outcome(h)) for h in r["runners"])
+    # validate() separately proves each missing declaration is a withdrawal or
+    # reserve. Sources may omit explicit NR rows but must agree on every starter.
+    return sorted((horse(h["horse"]),*outcome(h)) for h in r["runners"] if outcome(h)[0]!="NR")
+
+def metadata_equal(field,a,b):
+    if str(a)==str(b):return True
+    if field in ("trainer","jockey"):
+        # Punctuation/case/spacing only, not initials or name substitutions.
+        return bool(norm(a)) and norm(a)==norm(b)
+    if field=="sp":
+        from scripts.stage249_results_fallback import price
+        x,y=price(a),price(b)
+        return x is not None and x==y
+    if field=="overall_beaten":
+        from decimal import Decimal, InvalidOperation
+        def length(value):
+            v=str(value).strip().lower()
+            m=re.fullmatch(r"(\d+(?:\.\d+)?)\s*(?:l|lengths?)?",v)
+            if not m:return None
+            try:return Decimal(m.group(1))
+            except InvalidOperation:return None
+        x,y=length(a),length(b)
+        return x is not None and x==y
+    return False
 
 def discipline(rows):
     t=" ".join(str(h.get("type") or "").lower() for h in rows)
@@ -177,11 +200,12 @@ def reconcile(day, groups, old, candidates, now):
                 for candidate in valid:
                     a={horse(h["horse"]):h for h in best["runners"]}
                     b={horse(h["horse"]):h for h in candidate["runners"]}
-                    if set(a)!=set(b):continue
-                    for n in a:
+                    if {n for n,h in a.items() if outcome(h)[0]!="NR"}!={n for n,h in b.items() if outcome(h)[0]!="NR"}:continue
+                    for n in sorted(set(a)&set(b)):
+                        if outcome(a[n])[0]=="NR":continue
                         for k in ("trainer","jockey","sp","overall_beaten"):
-                            if a[n].get(k) not in (None,"") and b[n].get(k) not in (None,"") and str(a[n][k])!=str(b[n][k]):
-                                changes.append({**label,"horse":a[n]["horse"],"field":k,"reason":"METADATA_REVIEW_REQUIRED"})
+                            if a[n].get(k) not in (None,"") and b[n].get(k) not in (None,"") and not metadata_equal(k,a[n][k],b[n][k]):
+                                changes.append({**label,"horse":a[n]["horse"],"field":k,"retained":a[n][k],"candidate":b[n][k],"reason":"METADATA_REVIEW_REQUIRED"})
                             elif a[n].get(k) in (None,"") and b[n].get(k) not in (None,""):
                                 a[n][k]=b[n][k]
                 if any(c["race_id"]==rid for c in changes):
@@ -579,6 +603,7 @@ def run(day):
     attempts=sorted(set(previous_errors+errors))
     print("STAGE248_PROVIDER_HEALTH",json.dumps(health,sort_keys=True),flush=True)
     print("STAGE249_EXACT_PENDING_FIELDS",json.dumps(held,default=str),flush=True)
+    print("STAGE249_EXACT_METADATA_CONFLICTS",json.dumps(changes,default=str),flush=True)
     summary={"schema":"stage248-summary-v1","result_day":day,"target":target,"checked_at":now.isoformat(),
         "status":"VERIFIED_DAY_INTAKE" if complete else "PENDING_INCREMENTAL_INTAKE",
         "declared":len(groups),"verified":len(verified),"newly_verified":len(set(verified)-set(payload.get("verified",{}))),
@@ -626,6 +651,12 @@ def selftest():
     from scripts import stage249_results_fallback
     import sys
     stage249_results_fallback.selftest(sys.modules[__name__])
+    assert metadata_equal("trainer","W. P. Mullins","W P Mullins")
+    assert metadata_equal("sp","4/2","2/1")
+    assert metadata_equal("overall_beaten","2.0","2l")
+    assert not metadata_equal("jockey","Paul Townend","Danny Mullins")
+    assert not metadata_equal("overall_beaten","2","3")
+    assert not metadata_equal("sp","4/1","5/1")
     print("Stage248 tests passed")
 
 if __name__=="__main__":
