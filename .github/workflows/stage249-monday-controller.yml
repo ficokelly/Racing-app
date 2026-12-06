@@ -9,10 +9,12 @@ on:
       - 'Stage249 Monday - Pinned v135 career audit'
       - 'Stage249 Monday - Bounded exact date recovery'
       - 'Stage248 - Hourly all-discipline results reconciliation'
+      - 'Stage249 Monday - Verified integration and applicable HPR'
+      - 'Stage249 Monday - Verified model selections and publication'
     types: [completed]
     branches: [main]
   schedule:
-    - cron: '7,22,37,52 * * * *'
+    - cron: '7,22,37,52 * 6,7 12 *'
 permissions:
   actions: write
   contents: read
@@ -21,7 +23,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   control:
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.head_repository.full_name == github.repository
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.head_repository.full_name == github.repository && (startsWith(github.event.workflow_run.created_at, '2026-12-06') || startsWith(github.event.workflow_run.created_at, '2026-12-07')))
     runs-on: ubuntu-latest
     timeout-minutes: 8
     env:
@@ -155,7 +157,45 @@ jobs:
           ip=download(ir,"stage248-intake-2026-12-06");st=load(ip,"state.json")
           if not(st["status"]=="VERIFIED_DAY_INTAKE" and st["result_day"]=="2026-12-06" and st["declared"]>0 and st["verified"]+len(st.get("abandoned",[]))==st["declared"] and not any(st.get(k) for k in ("pending","future","missing_metadata","source_errors"))):
               report("WAITING_FOR_COMPLETE_VERIFIED_SUNDAY_RESULTS",form_run=latest["id"],intake_run=ir["id"],declared=st.get("declared"),verified=st.get("verified"));raise SystemExit(0)
-          report("FORM_AND_RESULTS_READY_FOR_FINAL_INTEGRATION",form_run=latest["id"],intake_run=ir["id"],remaining=0,next="Monday-specific final integration and applicable HPR worker required")
+          final_name="stage249-monday-final-inputs"
+          score_name="stage249-monday-verified-score"
+          final_runs=[r for r in runs(final_name) if trusted(r,final_name)]
+          if not final_runs:
+              if not runs(final_name):
+                  dispatch(final_name,source_run=latest["id"],intake_run=ir["id"])
+                  report("FINAL_INTEGRATION_AND_APPLICABLE_HPR_DISPATCHED",form_run=latest["id"],intake_run=ir["id"])
+              else:report("FINAL_INPUTS_ALREADY_DISPATCHED")
+              raise SystemExit(0)
+          fr=max(final_runs,key=lambda r:r["run_number"])
+          if fr["status"]!="completed":
+              report("FINAL_INTEGRATION_AND_APPLICABLE_HPR_RUNNING",run_id=fr["id"]);raise SystemExit(0)
+          if fr["conclusion"]!="success":
+              state="TRANSIENT_RETRY_REQUESTED" if retry_transient(fr,final_name) else "FINAL_INPUTS_FAILED_VERIFIED_REVIEW_REQUIRED"
+              report(state,run_id=fr["id"],conclusion=fr["conclusion"]);raise SystemExit(0)
+          fp,fs=checkpoint(fr,final_name)
+          assert fs["source_run"]==latest["id"] and fs["sunday_results"]=="VERIFIED_AND_INTEGRATED"
+          assert fs["score_ready"] is True and not fs["final_live_census_required"] and fs["unique_gap_horses"]==0
+          assert fs["hpr"]["status"] in ("HPR_VERIFIED_SCOPE","NO_APPLICABLE_RACES") and fs["hpr"]["gaps"]==0
+          plan=load(fp,"hpr-applicable-race-plan.json")
+          assert len(plan)==fs["races"] and all(x["status"] in ("HPR_VERIFIED_FIELD","HPR_NOT_REQUIRED","OFF_OR_VOID") for x in plan)
+          score_runs=[r for r in runs(score_name) if trusted(r,score_name)]
+          if not score_runs:
+              if not runs(score_name):
+                  dispatch(score_name,source_run=fr["id"])
+                  report("TRAINER_JOCKEY_AND_MODEL_PUBLICATION_DISPATCHED",source_run=fr["id"],races=fs["races"])
+              else:report("SCORING_ALREADY_DISPATCHED")
+              raise SystemExit(0)
+          sr=max(score_runs,key=lambda r:r["run_number"])
+          if sr["status"]!="completed":
+              report("TRAINER_JOCKEY_AND_SCORING_RUNNING",run_id=sr["id"]);raise SystemExit(0)
+          if sr["conclusion"]!="success":
+              state="TRANSIENT_RETRY_REQUESTED" if retry_transient(sr,score_name) else "SCORING_FAILED_VERIFIED_REVIEW_REQUIRED"
+              report(state,run_id=sr["id"],conclusion=sr["conclusion"]);raise SystemExit(0)
+          sp=download(sr,score_name+"-"+str(sr["id"]))
+          pub=load(sp,"monday-publication-verification.json")
+          assert pub["target"]==target
+          # A successful job alone is not evidence that the whole card was published.
+          report("ALL_APPROVED_FIELDS_PUBLISHED_TO_GITHUB_FEED" if pub["status"]=="ALL_APPROVED_FIELDS_PUBLISHED" and not pub["missing"] else "PUBLICATION_INCOMPLETE_REVIEW_REQUIRED",run_id=sr["id"],publication=pub)
           PY
       - name: Persist controller decision
         if: always()
