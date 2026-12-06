@@ -6,6 +6,7 @@ runs. Only explicit final outcomes are accepted. Partial days are never marked
 as complete in the authoritative history database.
 """
 import argparse
+import copy
 import collections as C
 import datetime as D
 import hashlib
@@ -196,7 +197,7 @@ def reconcile(day, groups, old, candidates, now):
             # Preserve accepted outcomes and existing metadata. Conflicting
             # reported people or margins must be reviewed, not silently changed.
             if previous:
-                best=previous
+                best=copy.deepcopy(previous)
                 for candidate in valid:
                     a={horse(h["horse"]):h for h in best["runners"]}
                     b={horse(h["horse"]):h for h in candidate["runners"]}
@@ -553,6 +554,11 @@ def run(day):
         conflicts=[r for r in candidates if course(r.get("course"))==course(q["course"]) and moment(r.get("off_dt")) and abs((moment(r["off_dt"])-moment(q["off_dt"])).total_seconds())<=720 and any(outcome(h)[0]!="UNKNOWN" and horse(h["horse"]) in {horse(v["horse"]) for v in q["runners"]} and outcome(h)!=next(outcome(v) for v in q["runners"] if horse(v["horse"])==horse(h["horse"])) for h in r["runners"])]
         if not conflicts and not any(x["race_id"]==rid and x["reason"].startswith("CONFLICT") for x in held):
             verified[rid]=q;held=[x for x in held if x["race_id"]!=rid]
+    conflict_actions=[]
+    if any(x.get("reason") in ("CONFLICTING_FINAL_OUTCOMES","CONFLICTING_FINAL_METADATA","PRIOR_VERIFIED_FIELD_RECHECK_REQUIRED") for x in held) and allow("racingbrief"):
+        offset=len(errors)
+        conflict_actions=reviewed.resolve_conflicts(sys.modules[__name__],day,groups,payload.get("verified",{}),candidates+official,verified,held,changes,now,errors)
+        track("racingbrief",offset)
     # Yesterday's successful exact alternate field approach is now part of
     # every daily run, before another attempt at the blocked public endpoint.
     alternate_actions=[]
@@ -608,7 +614,7 @@ def run(day):
         "status":"VERIFIED_DAY_INTAKE" if complete else "PENDING_INCREMENTAL_INTAKE",
         "declared":len(groups),"verified":len(verified),"newly_verified":len(set(verified)-set(payload.get("verified",{}))),
         "pending":held,"future":future,"abandoned":abandoned,"metadata_reviews":changes,"source_errors":errors if not complete else [],
-        "source_attempt_errors":attempts,"provider_health":health,"alternate_recovery":alternate_actions,
+        "source_attempt_errors":attempts,"provider_health":health,"alternate_recovery":alternate_actions,"conflict_recovery":conflict_actions,
         "disciplines":counts,"overlaps":overlaps,"person_recovery":person_actions,"missing_metadata":missing_metadata,"authoritative_history_changed":False,"score_ready":False}
     write(OUT/"checkpoint.json",{"schema":"stage248-intake-v1","result_day":day,"payload_sha256":digest(new_payload),"payload":new_payload})
     write(OUT/"verified-results.json",{"date":day,"results":[verified[k] for k in sorted(verified)],"held":held,"abandoned":abandoned})
