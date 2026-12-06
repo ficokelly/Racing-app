@@ -178,7 +178,17 @@ jobs:
                       if x["date"]<R.PREV:impact[x["date"]].add(str(r["horse_id"]))
           q=T.read(R.DB/"stage248-provider-queue.json",{})
           attempts=q.get("attempts",{}) if q.get("target")==R.TARGET else {}
-          dates=sorted(impact,key=lambda d:(attempts.get(d,0),-len(impact[d]),-D.date.fromisoformat(d).toordinal()))[:2]
+          # Never stop the entire queue because one exact date is held.
+          # Work untouched dates first, or revisit a date only with NEW evidence.
+          import hashlib
+          reviewed={d:T.digest([e for e in ev.get("fields",[]) if e.get("date")==d]) for d in impact if any(e.get("date")==d for e in ev.get("fields",[]))}
+          ledger=T.read(R.DB/"stage249-recovery-playbook.json",{})
+          if ledger.get("target")!=R.TARGET:ledger={"target":R.TARGET,"evidence_attempted":{},"held_dates":{}}
+          ledger.setdefault("evidence_attempted",{});ledger.setdefault("held_dates",{})
+          new_evidence={d for d,h in reviewed.items() if ledger["evidence_attempted"].get(d)!=h and attempts.get(d,0)>0}
+          untouched={d for d in impact if not attempts.get(d,0)}
+          candidates=untouched|new_evidence
+          dates=sorted(candidates,key=lambda d:(d not in new_evidence,-len(impact[d]),-D.date.fromisoformat(d).toordinal()))[:2]
           selected_ids=set()
           for d in dates:
               for hid in sorted(impact[d]):
@@ -189,6 +199,11 @@ jobs:
           print("MONDAY_BATCH_SCOPE",json.dumps({"dates":dates,"horses":[{"horse":h["horse"],"id":h["horse_id"],"course":h.get("course")} for h in selected]},default=str),flush=True)
           batch_before=R.reviews(selected,overlaps,ev)
           actions,errors,requests=R.dec4_fast_repair(selected,overlaps,ev,scoped,dates,impact,cards,batch_before)
+          # Retain exact blocker and evidence fingerprint, not just a run status.
+          for d in dates:
+              if d in reviewed:ledger["evidence_attempted"][d]=reviewed[d]
+              ledger["held_dates"][d]=[x for x in requests if x.get("date")==d]
+          T.dump(R.DB/"stage249-recovery-playbook.json",ledger)
           reviews=R.reviews(active,ov,ev)
           monthly=R.monthly_compare(active,index)
           tasks=R.monthly_tasks(reviews,monthly)
@@ -196,7 +211,16 @@ jobs:
           for v,rows in monthly.items():
               T.dump(R.OUT/(v+"-monthly-source-audit.json"),rows)
           T.dump(R.OUT/"exact-date-tasks.json",{v:[x for x in rows if R.gap(x)] for v,rows in tasks.items()})
-          T.dump(R.OUT/"batch-actions.json",{"dates":dates,"actions":actions,"errors":errors,"requests":requests})
+          pending_dates={x.get("expected") for rr in tasks.values() for x in rr if R.gap(x) and x.get("expected") and x["expected"]<R.PREV}
+          updated_queue=T.read(R.DB/"stage248-provider-queue.json",{})
+          attempted=updated_queue.get("attempts",{}) if updated_queue.get("target")==R.TARGET else {}
+          unattempted=sorted(d for d in pending_dates if not attempted.get(d,0))
+          fresh_evidence=sorted(d for d in pending_dates if d in reviewed and ledger["evidence_attempted"].get(d)!=reviewed[d])
+          debutants={str(x["horse_id"]):{"horse":cards[str(x["horse_id"])]["horse"],"horse_id":str(x["horse_id"]),"sire":cards[str(x["horse_id"])].get("sire"),"dam":cards[str(x["horse_id"])].get("dam"),"course":cards[str(x["horse_id"])].get("course"),"time":cards[str(x["horse_id"])].get("race_time")} for rr in reviews.values() for x in rr if x["status"]=="POSSIBLE_DEBUT"}
+          plan={"target":R.TARGET,"unattempted_dates":unattempted,"new_evidence_dates":fresh_evidence,"held_dates":ledger["held_dates"],"potential_debutants":list(debutants.values()),"requires_external_review":sorted(pending_dates-set(unattempted)-set(fresh_evidence))}
+          T.dump(R.OUT/"recovery-playbook.json",plan)
+          print("STAGE249_RECOVERY_PLAYBOOK",json.dumps(plan,default=str),flush=True)
+          T.dump(R.OUT/"batch-actions.json",{"dates":dates,"actions":actions,"errors":errors,"requests":requests,"remaining_eligible_dates":sorted(set(unattempted)|set(fresh_evidence))})
           print("MONDAY_BATCH_READBACK",json.dumps({"dates":dates,"actions":actions,"errors":errors,"requests":requests,"monthly":{v:R.Monthly.summary(rows) for v,rows in monthly.items()}},default=str),flush=True)
           import shutil
           shutil.rmtree(R.W/"retained-kaggle",ignore_errors=True)
@@ -301,9 +325,8 @@ jobs:
           progressed=(remaining<prior["unique_gap_horses"] or len(after)<len(before))
           n=int(os.environ["BATCH_NUMBER"])
           reason=("FORM_CENSUS_CLEAR" if not remaining else
-                  "NO_EXACT_DATE_SCOPE" if not actions["dates"] else
-                  "NO_VERIFIED_PROGRESS_REVIEW_REQUIRED" if not progressed else
-                  "CONTINUE_BOUNDED_REPAIR")
+                  "CONTINUE_BOUNDED_REPAIR" if actions.get("remaining_eligible_dates") else
+                  "EXTERNAL_EVIDENCE_OR_DEBUT_REVIEW_REQUIRED")
           report={"batch":n,"remaining_horses":remaining,"previous_horses":prior["unique_gap_horses"],
                   "previous_exact_tasks":len(before),"current_exact_tasks":len(after),
                   "reason":reason,"hpr":"NOT_RUN","score_ready":False}
