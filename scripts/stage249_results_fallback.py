@@ -1,0 +1,138 @@
+"""Use the previously verified RacingBrief table parser for exact result reconciliation.
+
+Never treat a name match alone as proof. Require a dated, course/time-matched
+provider field, identical starters, corroboration of every known outcome, and
+equivalent published SPs where the provider supplied one. Do not retry denied
+access here; the calling intake persists provider health by racing day.
+"""
+import copy
+import re
+import urllib.request
+import urllib.error
+from fractions import Fraction
+from urllib.parse import urlparse
+from bs4 import BeautifulSoup
+
+
+def price(value):
+    s=str(value or "").strip().lower()
+    if s in ("evs","evens","even"):
+        return Fraction(1)
+    m=re.fullmatch(r"(\d+)/(\d+)(?:\s*[fjc]+)?",s)
+    return Fraction(int(m[1]),int(m[2])) if m and int(m[2]) else None
+
+
+def tables(html,I,url):
+    soup=BeautifulSoup(html,"html.parser")
+    result=[]
+    for table in soup.select("table"):
+        rows=[];bad=False
+        for tr in table.select("tr"):
+            cells=tr.find_all("td",recursive=False)
+            if not cells:continue
+            if len(cells)<3:bad=True;break
+            pos=cells[0].get_text(" ",strip=True).upper()
+            txt=cells[1].get_text(" ",strip=True)
+            m=re.fullmatch(r"(.+?)\s*J:\s*(.+?)\s*·\s*T:\s*(.+?)(?:\s*·\s*beaten\s+([^·]+))?",txt)
+            sp=price(cells[-1].get_text(" ",strip=True))
+            if not m or sp is None:bad=True;break
+            name,j,t,beaten=m.groups()
+            if pos=="RR":pos="REF"
+            row={"horse":name,"position":int(pos) if pos.isdecimal() else None,
+                 "status":"ran" if pos.isdecimal() else pos,
+                 "sp":str(sp.numerator)+"/"+str(sp.denominator),
+                 "trainer":t,"jockey":j,"person_evidence":{"trainer":url,"jockey":url}}
+            if beaten:row["overall_beaten"]=beaten
+            if I.outcome(row)[0] in ("UNKNOWN","NR") or not j.strip() or not t.strip():bad=True;break
+            rows.append(row)
+        if not bad and rows and len({I.horse(h["horse"]) for h in rows})==len(rows):
+            result.append(rows)
+    return result
+
+
+def match(I,base,rows,declared,now,url):
+    old={I.horse(h["horse"]):h for h in base["runners"] if I.outcome(h)[0]!="NR"}
+    actual={I.horse(h["horse"]):h for h in rows}
+    if not old or len(old)!=sum(I.outcome(h)[0]!="NR" for h in base["runners"]) or set(old)!=set(actual):
+        return None
+    if any(I.outcome(h)[0]!="UNKNOWN" and I.outcome(h)!=I.outcome(actual[n]) for n,h in old.items()):
+        return None
+    for n,h in old.items():
+        a,b=price(h.get("sp")),price(actual[n].get("sp"))
+        if a is not None and a!=b:return None
+        for k in ("trainer","jockey"):
+            if h.get(k) and I.norm(h[k])!=I.norm(actual[n][k]):return None
+    q=copy.deepcopy(base)
+    q["runners"]=[]
+    for h in base["runners"]:
+        x=copy.deepcopy(h)
+        if I.outcome(h)[0]!="NR":
+            a=actual[I.horse(h["horse"])]
+            if I.outcome(x)[0]=="UNKNOWN":x.update(position=a["position"],status=a["status"])
+            for k in ("trainer","jockey"):
+                if not x.get(k):
+                    x[k]=a[k];x.setdefault("person_evidence",{})[k]=url
+            if not x.get("sp"):x["sp"]=a["sp"]
+            if not x.get("overall_beaten") and a.get("overall_beaten"):x["overall_beaten"]=a["overall_beaten"]
+        q["runners"].append(x)
+    q["external_verification"]={**q["external_verification"],"corroborating_result_url":url,"explicit_finishing_states":True}
+    return q if I.validate(q,declared,now) is None else None
+
+
+def recover(I,day,groups,verified,held,candidates,now,errors):
+    wanted={rid for rid,r in verified.items() if any(I.outcome(h)[0]!="NR" and not all(h.get(k) for k in ("trainer","jockey")) for h in r["runners"])}
+    wanted|={x["race_id"] for x in held if x.get("reason")=="AWAITING_VERIFIED_COMPLETE_FIELD"}
+    wanted&=set(groups)
+    if not wanted:return []
+    url="https://racingbrief.com/results/"+day
+    try:
+        req=urllib.request.Request(url,headers={"User-Agent":"Racing history validation/1.0","Accept":"text/html"})
+        with urllib.request.urlopen(req,timeout=30) as f:
+            if urlparse(f.url).hostname not in ("racingbrief.com","www.racingbrief.com"):
+                errors.append("ALTERNATE_PUBLIC_SOURCE_REDIRECT");return []
+            parsed=tables(f.read(),I,url)
+    except (OSError,ValueError) as e:
+        errors.append("ALTERNATE_PUBLIC_SOURCE_"+str(getattr(e,"code",type(e).__name__)));return []
+    actions=[]
+    for rid in sorted(wanted):
+        g=groups[rid]
+        if I.moment(g[0]["race_time"])>now:continue
+        options=[]
+        pool=[verified[rid]] if rid in verified else candidates
+        for base in pool:
+            if base.get("date")!=day or I.course(base.get("course"))!=I.course(g[0]["course"]):continue
+            t=I.moment(base.get("off_dt") or base.get("race_time"))
+            if not t or abs((t-I.moment(g[0]["race_time"])).total_seconds())>720:continue
+            if not base.get("external_verification",{}).get("source_race_id"):continue
+            for rows in parsed:
+                q=match(I,base,rows,g,now,url)
+                if q is not None:options.append(q)
+        unique={I.digest(q):q for q in options}
+        if len(unique)!=1:continue
+        q=next(iter(unique.values()))
+        # No duplicate provider result assignment; preserve conflict holds.
+        key=str(q["external_verification"]["source_race_id"])
+        if any(other!=rid and str(r["external_verification"]["source_race_id"])==key for other,r in verified.items()):continue
+        if any(x.get("race_id")==rid and x.get("reason")!="AWAITING_VERIFIED_COMPLETE_FIELD" for x in held):continue
+        verified[rid]=q
+        held[:]=[x for x in held if x.get("race_id")!=rid]
+        actions.append({"race_id":rid,"source":url,"status":"EXACT_CORROBORATED_FULL_FIELD"})
+    print("STAGE249_ALTERNATE_RESULTS",{"parsed_tables":len(parsed),"recovered_fields":len(actions)},flush=True)
+    return actions
+
+
+def selftest(I):
+    import datetime as D
+    day="2026-12-06";off=day+"T13:00:00+00:00";now=I.moment(day+"T14:00:00+00:00")
+    g=[dict(date=day,course="Test",race_id="r",horse_id=str(i),horse=n,race_time=off,type="Hurdle",number=str(i)) for i,n in enumerate(("Alpha","Bravo"),1)]
+    b=dict(date=day,course="Test",off_dt=off,status="final",runners=[dict(horse="Alpha",position=1,status="ran",sp="2/1"),dict(horse="Bravo",position=None,status="ran",sp="3/1")],external_verification={"source_race_id":"x"})
+    html="<table><tr><td>1</td><td>Alpha J: John · T: Jane</td><td>2/1</td></tr><tr><td>PU</td><td>Bravo J: Paul · T: Mary</td><td>3/1</td></tr></table>"
+    rows=tables(html,I,"https://racingbrief.com/results/"+day)[0]
+    q=match(I,b,rows,g,now,"https://racingbrief.com/results/"+day)
+    assert q and q["runners"][0]["trainer"]=="Jane" and I.outcome(q["runners"][1])==("PU",None)
+    assert match(I,b,rows[:-1],g,now,"test") is None
+    wrong=copy.deepcopy(rows);wrong[0]["sp"]="4/1"
+    assert match(I,b,wrong,g,now,"test") is None
+    wrong=copy.deepcopy(rows);wrong[0]["position"]=2
+    assert match(I,b,wrong,g,now,"test") is None
+    print("Stage249 exact public results fallback tests passed")
