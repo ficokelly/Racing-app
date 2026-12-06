@@ -3,6 +3,7 @@ from __future__ import annotations
 import collections as C
 import csv, datetime as D, hashlib, json, os, sqlite3, shutil, sys
 from pathlib import Path
+from scripts import stage249_source_index as StrictIndex
 
 VIEWS=("shared","g5-stage167")
 READY={"VERIFIED_RULES_HISTORY","VERIFIED_DEBUTANT","POINT_TO_POINT_EXCLUDED",
@@ -84,7 +85,9 @@ def audit(R,active,ov,ev,index,required):
         rows=[]
         for hid in sorted(all_ids):
             for task in blocking(rr[hid],mm[hid],required):
-                rows.append({**task,"view":v})
+                if task["kind"]=="UNRESOLVED_SOURCE_IDENTITY" and index.get("uncertain_events",{}).get(hid):
+                    for event in index["uncertain_events"][hid]:rows.append({**task,**event,"kind":event["reason"],"view":v})
+                else:rows.append({**task,"view":v})
         tasks+=rows
         summaries[v]={"audited":len(rr),"gap_horses":len({x["horse_id"] for x in rows}),"tasks":len(rows)}
     return tasks,summaries,review,monthly
@@ -146,12 +149,26 @@ def repair_batch(R,active,ov,ev,index,source,batch):
                 status=T.merge_field(R.DB/v/"candidate.sqlite",R.DB/v/"candidate-reference.csv",data)
                 actions.append({"route":"EXACT_V135","view":v,"slot":slot,"status":status})
     # Explicit reviewed result payloads, not arbitrary scraping or provider 401 loops.
+    reviewed=[]
     for e in ev.get("fields",[]):
         if not any(t.get("date")==e.get("date") for t in batch):continue
-        result=T.external_field(e)
-        if not any(T.V.n(c["horse"]) in T.states(result["runners"]) for c in selected):continue
+        reviewed.append(T.external_field(e))
+    # The documented licensed provider is tried once per exact date. Auth or rate-limit
+    # failure disables that provider for this run; no repeated 401/403 loops.
+    dates={t["date"] for t in batch if t.get("date") and t["date"]<R.PREV and t["kind"] in ("FORM_OR_IDENTITY","MISSING_SOURCE_START")}
+    provider_state=T.read(R.W/"stage249-provider-state.json",{"attempted":[],"disabled":False})
+    fresh=dates-set(provider_state["attempted"])
+    if fresh and not provider_state["disabled"]:
+        external,errors=T.fetch_external(fresh,{})
+        provider_state["attempted"]=sorted(set(provider_state["attempted"])|fresh)
+        provider_state["disabled"]=any(str(x.get("error")) in ("HTTP_401","HTTP_402","HTTP_403","HTTP_429","NO_CREDENTIAL") for x in errors)
+        T.dump(R.W/"stage249-provider-state.json",provider_state)
+        actions.extend({"route":"EXTERNAL_PROVIDER","status":"HELD_PROVIDER_ERROR",**x} for x in errors)
+        reviewed.extend(r for day,rows in external.items() if day in fresh for r in rows)
+    for result in reviewed:
+        if not any(T.E.exact(c,h) for c in selected for h in result["runners"]):continue
         for v in VIEWS:
-            actions.append({"view":v,"route":"REVIEWED_EXISTING_FIELD","date":e["date"],"status":T.repair_existing_verified_field(R.DB/v/"candidate.sqlite",R.DB/v/"candidate-reference.csv",result)})
+            actions.append({"view":v,"route":"REVIEWED_EXISTING_FIELD","date":result["date"],"status":T.repair_existing_verified_field(R.DB/v/"candidate.sqlite",R.DB/v/"candidate-reference.csv",result)})
     return actions
 
 def main():
@@ -169,7 +186,8 @@ def main():
     source=R.retained_kaggle_source()
     assert (R.W/"retained-kaggle"/"verified").read_text().endswith("/135"),"PINNED_V135_REQUIRED"
     # Audit through yesterday's complete cutoff. Same-day intake is a separate blocking dependency.
-    index=R.Monthly.source_index(T,source,active,R.PREV,135,R.DB/"stage248-monthly-source-index.json")
+    reviewed_rules={str(k):list(v) for k,v in R.SATURDAY_RULES_REVIEW.items()}
+    index=StrictIndex.source_index(T,source,active,R.PREV,135,R.DB/"stage249-monthly-source-index.json",reviewed_rules)
     required={"comment","rpr","ts","beaten"} # conservative until per-model feature policy is certified
     tasks,before,_,_=audit(R,active,ov,ev,index,required)
     T.dump(R.OUT/"initial-worklist.json",tasks)
@@ -200,7 +218,7 @@ def main():
     current,counts,reviews,monthly=audit(R,active,ov,ev,index,required)
     views=integrity(R,manifest)
     # Scope evidence is durable, but not a certificate for a different declaration or date.
-    registry.update(scope=ev["scope"],fields=ev["fields"],aliases=ev["aliases"])
+    registry.update(scope=ev["scope"],fields=ev["fields"],aliases=ev["aliases"],rules={str(k):list(v) for k,v in R.SATURDAY_RULES_REVIEW.items() if v[0]<R.TARGET})
     T.dump(R.DB/"stage249-correction-registry.json",registry)
     for v in VIEWS:
         T.dump(R.OUT/(v+"-form-review.json"),reviews[v]);T.dump(R.OUT/(v+"-monthly-source-audit.json"),monthly[v])
