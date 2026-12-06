@@ -222,7 +222,7 @@ def recover_actual_people(day,verified,errors):
                 return BeautifulSoup(f.read(),"html.parser")
         except urllib.error.HTTPError as e:
             errors.append("PUBLIC_RESULT_HTTP_"+str(e.code))
-            if e.code in (401,403,429):stopped=True
+            if e.code in (401,402,403,406,429):stopped=True
         except (OSError,ValueError) as e:errors.append("PUBLIC_RESULT_"+type(e).__name__)
         return None
     page=get("https://www.racingpost.com/results/"+day+"/")
@@ -305,7 +305,7 @@ def recover_published_meeting(day,groups,candidates,now,errors):
                 soup=BeautifulSoup(f.read(),"html.parser")
         except urllib.error.HTTPError as e:
             errors.append("MEETING_RESULT_HTTP_"+str(e.code))
-            if e.code in (401,403,429,406):stop=True
+            if e.code in (401,402,403,406,429):stop=True
             continue
         except (OSError,ValueError) as e:
             errors.append("MEETING_RESULT_"+type(e).__name__);continue
@@ -371,7 +371,7 @@ def recover_published_meeting(day,groups,candidates,now,errors):
     print("STAGE248_MEETING_FALLBACK",json.dumps({"corroborated_fields":len(extra)}),flush=True)
     return extra
 
-def official_today_results(day,groups,now,errors):
+def official_today_results(day,groups,now,errors,allow_remote=True):
     """Existing authorized free results endpoint, no paid endpoint fallback.
     Accept actual rider/trainer only on a complete exact-ID final field.
     """
@@ -380,7 +380,7 @@ def official_today_results(day,groups,now,errors):
     if not user or not pw:return []
     hdr={"Authorization":"Basic "+base64.b64encode((user+":"+pw).encode()).decode(),"Accept":"application/json"}
     raw=[];skip=0
-    for _ in range(6):
+    for _ in range(6 if allow_remote else 0):
         params=urllib.parse.urlencode({"region":["gb","ire"],"limit":100,"skip":skip},doseq=True)
         try:
             q=urllib.request.Request("https://api.theracingapi.com/v1/results/today/free?"+params,headers=hdr)
@@ -434,6 +434,34 @@ def enrich_from_official(verified,official):
                     actions.append({"race_id":rid,"horse":h["horse"],"field":k})
     return actions
 
+PROVIDER_PREFIX={"puntersedge":"HTTP_","meeting_results":"MEETING_RESULT_HTTP_",
+                 "official_free":"OFFICIAL_FREE_HTTP_","racing_post":"PUBLIC_RESULT_HTTP_",
+                 "racingbrief":"ALTERNATE_PUBLIC_SOURCE_"}
+
+
+def record_provider_health(health,source,errors,now):
+    prefix=PROVIDER_PREFIX[source]
+    for err in errors:
+        m=re.fullmatch(re.escape(prefix)+r"(\d{3})",str(err))
+        if not m:continue
+        code=int(m.group(1))
+        if code in (401,402,403,406):
+            health[source]={"status":"BLOCKED_FOR_RESULT_DAY","http":code,"recorded_at":now.isoformat(),
+                            "reason":"Provider rejected access; use approved alternative source"}
+        elif code==429 or 500<=code<=599:
+            health[source]={"status":"COOLDOWN","http":code,"recorded_at":now.isoformat(),
+                            "retry_after":(now+D.timedelta(minutes=60 if code==429 else 20)).isoformat()}
+
+
+def provider_available(health,source,now):
+    h=health.get(source,{})
+    if h.get("status")=="BLOCKED_FOR_RESULT_DAY":return False
+    if h.get("status")=="COOLDOWN":
+        t=moment(h.get("retry_after"))
+        return t is not None and now>=t
+    return True
+
+
 def run(day):
     now=D.datetime.now(TZ); target=(D.date.fromisoformat(day)+D.timedelta(days=1)).isoformat()
     state=read(PRIOR/"checkpoint.json",{})
@@ -446,26 +474,46 @@ def run(day):
     groups=census(day,payload.get("declarations",[]),archive,fresh)
     assert groups,"NO_DECLARATION_CENSUS"
     errors=[]; candidates=[]
+    # Persist circuit breakers in the hashed, day-scoped checkpoint. Migrate
+    # already observed denials from the last successful pre-upgrade readback.
+    health=dict(payload.get("provider_health",{}))
+    old_summary=read(PRIOR/"state.json",{})
+    previous_errors=old_summary.get("source_attempt_errors",old_summary.get("source_errors",[])) if old_summary.get("result_day")==day else []
+    if "provider_health" not in payload:
+        for provider in PROVIDER_PREFIX:record_provider_health(health,provider,previous_errors,now)
+    def allow(source):
+        if provider_available(health,source,now):return True
+        print("STAGE248_PROVIDER_CIRCUIT_OPEN",json.dumps({"source":source,**health[source]}),flush=True)
+        return False
+    def track(source,offset):
+        record_provider_health(health,source,errors[offset:],now)
     for r in read(DATA/"racing-results"/(day+".json"),{}).get("results",[]):
         if trusted(r):candidates.append(r)
     key=os.environ.get("PUNTERSEDGE_API_KEY","")
     if not key:errors.append("NO_PUNTERSEDGE_CREDENTIAL")
-    else:
+    elif allow("puntersedge"):
+        offset=len(errors)
         for query_day in (day,target):
             raw,err=PE.get_date(key,query_day)
             if err:
                 errors.append(err)
-                if err in ("HTTP_401","HTTP_402","HTTP_403","HTTP_429"):break
+                if err in ("HTTP_401","HTTP_402","HTTP_403","HTTP_406","HTTP_429"):break
                 continue
             for r in raw:
                 if isinstance(r,dict):
                     q=provider_result(r)
                     if q and q["date"]==day:candidates.append(q)
-    try:
-        candidates+=recover_published_meeting(day,groups,candidates+list(payload.get("verified",{}).values()),now,errors)
-    except (ImportError,OSError,ValueError,KeyError) as e:errors.append("MEETING_FALLBACK_"+type(e).__name__)
+        track("puntersedge",offset)
+    if allow("meeting_results"):
+        offset=len(errors)
+        try:
+            candidates+=recover_published_meeting(day,groups,candidates+list(payload.get("verified",{}).values()),now,errors)
+        except (ImportError,OSError,ValueError,KeyError) as e:errors.append("MEETING_FALLBACK_"+type(e).__name__)
+        track("meeting_results",offset)
     verified,held,future,abandoned,changes=reconcile(day,groups,payload.get("verified",{}),candidates,now)
-    official=official_today_results(day,groups,now,errors)
+    offset=len(errors)
+    official=official_today_results(day,groups,now,errors,allow_remote=allow("official_free"))
+    track("official_free",offset)
     person_actions=enrich_from_official(verified,official)
     # Accept a complete official-only field when no other provider field conflicts.
     for q in official:
@@ -474,8 +522,21 @@ def run(day):
         conflicts=[r for r in candidates if course(r.get("course"))==course(q["course"]) and moment(r.get("off_dt")) and abs((moment(r["off_dt"])-moment(q["off_dt"])).total_seconds())<=720 and any(outcome(h)[0]!="UNKNOWN" and horse(h["horse"]) in {horse(v["horse"]) for v in q["runners"]} and outcome(h)!=next(outcome(v) for v in q["runners"] if horse(v["horse"])==horse(h["horse"])) for h in r["runners"])]
         if not conflicts and not any(x["race_id"]==rid and x["reason"].startswith("CONFLICT") for x in held):
             verified[rid]=q;held=[x for x in held if x["race_id"]!=rid]
-    if any(not all(h.get(k) for k in ("trainer","jockey")) for r in verified.values() for h in r["runners"] if outcome(h)[0]!="NR"):
+    # Yesterday's successful exact alternate field approach is now part of
+    # every daily run, before another attempt at the blocked public endpoint.
+    alternate_actions=[]
+    if (held or any(not all(h.get(k) for k in ("trainer","jockey")) for r in verified.values() for h in r["runners"] if outcome(h)[0]!="NR")) and allow("racingbrief"):
+        offset=len(errors)
+        try:
+            import sys
+            from scripts import stage249_results_fallback as fallback
+            alternate_actions=fallback.recover(sys.modules[__name__],day,groups,verified,held,candidates+official+list(payload.get("verified",{}).values()),now,errors)
+        except (ImportError,OSError,ValueError,KeyError) as e:errors.append("ALTERNATE_PUBLIC_SOURCE_"+type(e).__name__)
+        track("racingbrief",offset)
+    if any(not all(h.get(k) for k in ("trainer","jockey")) for r in verified.values() for h in r["runners"] if outcome(h)[0]!="NR") and allow("racing_post"):
+        offset=len(errors)
         person_actions+=recover_actual_people(day,verified,errors)
+        track("racing_post",offset)
     print("STAGE248_PERSON_ENRICHMENT",json.dumps({"filled_fields":len(person_actions),"races":len({x["race_id"] for x in person_actions})}),flush=True)
     # Separate missing result people from missing declaration pedigree; this
     # is diagnostic only and never promotes incomplete fields.
@@ -496,7 +557,7 @@ def run(day):
     # include held fields in the current ingestion-ready result list.
     retained={**payload.get("verified",{}),**verified}
     decl=[h for g in groups.values() for h in g]
-    new_payload={"declarations":decl,"verified":retained}
+    new_payload={"declarations":decl,"verified":retained,"provider_health":health}
     counts={}
     for d in sorted({discipline(g) for g in groups.values()}):
         ids={rid for rid,g in groups.items() if discipline(g)==d}
@@ -505,11 +566,16 @@ def run(day):
             "abandoned":sum(h["race_id"] in ids for h in abandoned)}
     next_horses={str(h["horse_id"]) for h in fresh if h.get("date")==target and h.get("horse_id") and eligibility(h)=="ACTIVE"}
     overlaps=[{"race_id":rid,"horse":h["horse"],"horse_id":h["horse_id"],"result_verified":rid in verified} for rid,g in groups.items() for h in g if str(h["horse_id"]) in next_horses]
-    complete=bool(groups and not held and not future and not errors and len(verified)+len(abandoned)==len(groups))
+    # A blocked redundant source must not veto an independently verified
+    # complete field census; unresolved outcomes, conflicts and metadata must.
+    complete=bool(groups and not held and not future and not missing_metadata and not changes and len(verified)+len(abandoned)==len(groups))
+    attempts=sorted(set(previous_errors+errors))
+    print("STAGE248_PROVIDER_HEALTH",json.dumps(health,sort_keys=True),flush=True)
     summary={"schema":"stage248-summary-v1","result_day":day,"target":target,"checked_at":now.isoformat(),
         "status":"VERIFIED_DAY_INTAKE" if complete else "PENDING_INCREMENTAL_INTAKE",
         "declared":len(groups),"verified":len(verified),"newly_verified":len(set(verified)-set(payload.get("verified",{}))),
-        "pending":held,"future":future,"abandoned":abandoned,"metadata_reviews":changes,"source_errors":errors,
+        "pending":held,"future":future,"abandoned":abandoned,"metadata_reviews":changes,"source_errors":errors if not complete else [],
+        "source_attempt_errors":attempts,"provider_health":health,"alternate_recovery":alternate_actions,
         "disciplines":counts,"overlaps":overlaps,"person_recovery":person_actions,"missing_metadata":missing_metadata,"authoritative_history_changed":False,"score_ready":False}
     write(OUT/"checkpoint.json",{"schema":"stage248-intake-v1","result_day":day,"payload_sha256":digest(new_payload),"payload":new_payload})
     write(OUT/"verified-results.json",{"date":day,"results":[verified[k] for k in sorted(verified)],"held":held,"abandoned":abandoned})
@@ -541,6 +607,17 @@ def selftest():
     assert not verified and held[0]["reason"]=="CONFLICTING_FINAL_OUTCOMES"
     assert outcome({"position":None,"status":"carried out"})==("CO",None)
     assert outcome({"position":None,"status":"ran"})==("UNKNOWN",None)
+    health={}
+    record_provider_health(health,"meeting_results",["MEETING_RESULT_HTTP_403"],now)
+    record_provider_health(health,"racing_post",["PUBLIC_RESULT_HTTP_406"],now)
+    assert not provider_available(health,"meeting_results",now+D.timedelta(hours=3))
+    assert not provider_available(health,"racing_post",now+D.timedelta(hours=3))
+    record_provider_health(health,"official_free",["OFFICIAL_FREE_HTTP_429"],now)
+    assert not provider_available(health,"official_free",now+D.timedelta(minutes=15))
+    assert provider_available(health,"official_free",now+D.timedelta(minutes=61))
+    from scripts import stage249_results_fallback
+    import sys
+    stage249_results_fallback.selftest(sys.modules[__name__])
     print("Stage248 tests passed")
 
 if __name__=="__main__":
