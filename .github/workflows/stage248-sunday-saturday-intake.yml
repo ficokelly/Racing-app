@@ -1,0 +1,109 @@
+name: Stage248 Sunday - Saturday verified final results intake
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/stage248-sunday-saturday-intake.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage248-sunday-saturday-intake
+  cancel-in-progress: false
+jobs:
+  intake:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      PUNTERSEDGE_API_KEY: ${{ secrets.PUNTERSEDGE_API_KEY }}
+      RACING_API_USERNAME: ${{ secrets.RACING_API_USERNAME }}
+      RACING_API_PASSWORD: ${{ secrets.RACING_API_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'push' && github.sha || 'main' }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Validate historical date and install intake dependencies
+        run: |
+          set -euo pipefail
+          [[ "$(TZ=Europe/Dublin date +%F)" == "2026-12-06" ]]
+          pip install 'beautifulsoup4>=4.12,<5' requests
+          python scripts/stage248_incremental_results.py --self-test
+      - name: Reconcile complete Saturday results and recover actual race-day persons
+        timeout-minutes: 14
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import datetime as D, collections as C, json
+          from scripts import stage248_incremental_results as I
+          day="2026-12-05"; target="2026-12-06"; now=D.datetime.now(I.TZ)
+          fresh=I.rows_from(I.read(I.DATA/"racecards.json",{}))
+          archive=I.rows_from(I.read(I.DATA/"racecards-archive.json",{}))
+          groups=I.census(day,[],archive,fresh)
+          assert groups,"NO_SATURDAY_DECLARATIONS"
+          saved=[r for r in I.read(I.DATA/"racing-results"/(day+".json"),{}).get("results",[]) if I.trusted(r)]
+          assert saved,"NO_TRUSTED_SATURDAY_RESULT_FIELDS"
+          errors=[]
+          verified,held,future,abandoned,changes=I.reconcile(day,groups,{},saved,now)
+          print("SATURDAY_INTAKE_INITIAL",json.dumps({"declared":len(groups),"saved_trusted":len(saved),"verified":len(verified),"held":held,"abandoned":abandoned}),flush=True)
+          # Use retained outcomes first. Published full-field fallback supplies
+          # actual people, not pre-off declarations. Respect provider denial.
+          rich=I.recover_published_meeting(day,groups,saved,now,errors)
+          verified,held,future,abandoned,changes=I.reconcile(day,groups,{},saved+rich,now)
+          def missing_people():
+              return sum(1 for r in verified.values() for h in r["runners"] if I.outcome(h)[0]!="NR" and not all(h.get(k) for k in ("trainer","jockey")))
+          person_actions=[]
+          if missing_people():
+              person_actions+=I.recover_actual_people(day,verified,errors)
+          # Reuse documented licensed dated provider only for residual gaps.
+          if held or missing_people():
+              import os
+              key=os.environ.get("PUNTERSEDGE_API_KEY","")
+              extra=[]
+              if key:
+                  for query in (day,target):
+                      raw,err=I.PE.get_date(key,query)
+                      if err:
+                          errors.append(err)
+                          if err in ("HTTP_401","HTTP_402","HTTP_403","HTTP_429"):break
+                          continue
+                      for r in raw:
+                          if isinstance(r,dict):
+                              q=I.provider_result(r)
+                              if q and q["date"]==day:extra.append(q)
+              if extra:
+                  verified,held,future,abandoned,changes=I.reconcile(day,groups,verified,saved+rich+extra,now)
+          missing=[]
+          for rid,r in verified.items():
+              by={I.horse(h["horse"]):h for h in groups[rid]}
+              fields=C.Counter()
+              for h in r["runners"]:
+                  if I.outcome(h)[0]=="NR":continue
+                  a=by.get(I.horse(h["horse"]),{})
+                  for k in ("horse_id","sire","dam"):
+                      if not a.get(k):fields[k]+=1
+                  for k in ("trainer","jockey"):
+                      if not h.get(k):fields[k]+=1
+              if fields:missing.append({"race_id":rid,"course":r["course"],"off":r["off_dt"],"missing":dict(fields)})
+          complete=bool(groups and not held and not future and not missing and not changes and len(verified)+len(abandoned)==len(groups))
+          payload={"declarations":[h for g in groups.values() for h in g],"verified":verified}
+          state={"schema":"stage248-summary-v1","result_day":day,"target":target,"status":"VERIFIED_DAY_INTAKE" if complete else "PENDING_INCREMENTAL_INTAKE","declared":len(groups),"verified":len(verified),"pending":held,"future":future,"abandoned":abandoned,"missing_metadata":missing,"source_errors":errors,"metadata_reviews":changes,"authoritative_history_changed":False,"score_ready":False}
+          I.write(I.OUT/"checkpoint.json",{"schema":"stage248-intake-v1","result_day":day,"payload_sha256":I.digest(payload),"payload":payload})
+          I.write(I.OUT/"verified-results.json",{"date":day,"results":[verified[k] for k in sorted(verified)],"held":held,"abandoned":abandoned})
+          I.write(I.OUT/"state.json",state)
+          print("SATURDAY_FINAL_INTAKE_READBACK",json.dumps(state,default=str),flush=True)
+          PY
+      - name: Preserve verified intake and unresolved worklist
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage248-saturday-external-intake-2026-12-05
+          path: stage248-output/
+          if-no-files-found: warn
+          retention-days: 7
