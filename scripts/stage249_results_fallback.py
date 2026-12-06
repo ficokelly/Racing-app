@@ -98,6 +98,47 @@ def day_tables(I,day,errors):
     return parsed
 
 
+def reviewed_people_rows(I,day,rid,declared,rows):
+    """Only override a rider on an exact date/race/runner and two-source fact.
+    All callers match the complete field; this is not a global person alias."""
+    doc=I.read(I.DATA/"stage249-sunday-results-review.json",{})
+    if doc.get("result_day")!=day:return rows
+    out=copy.deepcopy(rows)
+    off=I.moment(declared[0]["race_time"])
+    for spec in doc.get("people",[]):
+        if spec.get("race_id")!=rid or I.course(spec.get("course"))!=I.course(declared[0]["course"]) or spec.get("time")!=off.strftime("%H:%M"):continue
+        urls=spec.get("sources",[])
+        if len({urlparse(u).hostname for u in urls if urlparse(u).scheme=="https"})<2:continue
+        wanted=I.horse(spec["horse"])
+        if sum(I.horse(h["horse"])==wanted for h in declared)!=1:continue
+        matches=[h for h in out if I.horse(h["horse"])==wanted]
+        if len(matches)!=1:continue
+        h=matches[0]
+        if I.outcome(h)!=("FINISHED",spec["position"]):continue
+        if h.get("sp") not in (None,"") and not I.metadata_equal("sp",h["sp"],spec["sp"]):continue
+        previous=h.get("jockey")
+        h["jockey"]=spec["jockey"]
+        h.setdefault("person_evidence",{})["jockey"]=urls
+        if previous!=h["jockey"]:
+            h.setdefault("reviewed_person_corrections",[]).append({"field":"jockey","previous":previous,"accepted":h["jockey"],"sources":urls})
+    return out
+
+
+def apply_reviewed_people(I,day,groups,records,now):
+    """Validate race and starter identity before applying source-specific
+    actual rider corrections. Preserve all unrelated fields."""
+    corrected=[]
+    for r in records:
+        matches=[(rid,g) for rid,g in groups.items() if I.validate(r,g,now) is None]
+        if len(matches)!=1:
+            corrected.append(r);continue
+        rid,g=matches[0]
+        q=copy.deepcopy(r)
+        q["runners"]=reviewed_people_rows(I,day,rid,g,q["runners"])
+        corrected.append(q)
+    return corrected
+
+
 def reviewed_candidates(I,day,groups,candidates,now,errors,allow_remote=True):
     """Retained exact human-reviewed terminal outcomes; validate full field
     before admitting any changed candidate. Add absent race only on a second
@@ -148,6 +189,7 @@ def reviewed_candidates(I,day,groups,candidates,now,errors,allow_remote=True):
            "external_verification":{"source":"Sporting Life and RacingBrief corroborated final field","source_race_id":rid,
                                     "full_field_confirmed":True,"source_urls":[spec["source"],spec["corroborating_day_url"]]}}
         if I.validate(q,g,now) is None:
+            q["runners"]=reviewed_people_rows(I,day,rid,g,q["runners"])
             updated.append(q);actions.append({"race_id":rid,"route":"TWO_SOURCE_COMPLETE_FIELD","starters":len(expected),"nonrunners":len(nr)})
     print("STAGE249_REVIEWED_RESULT_ACTIONS",actions,flush=True)
     return updated
@@ -172,7 +214,7 @@ def recover(I,day,groups,verified,held,candidates,now,errors):
             if not t or abs((t-I.moment(g[0]["race_time"])).total_seconds())>720:continue
             if not base.get("external_verification",{}).get("source_race_id"):continue
             for rows in parsed:
-                q=match(I,base,rows,g,now,url)
+                q=match(I,base,reviewed_people_rows(I,day,rid,g,rows),g,now,url)
                 if q is not None:options.append(q)
         unique={I.digest(q):q for q in options}
         if len(unique)!=1:continue
@@ -221,7 +263,7 @@ def resolve_conflicts(I,day,groups,old,candidates,verified,held,changes,now,erro
         if not names or any(set(x)!=names for x in maps):continue
         pub=[{I.horse(h["horse"]):h for h in rr} for rr in parsed if {I.horse(h["horse"]) for h in rr}==names]
         if len(pub)!=1:continue
-        public=pub[0]
+        public={I.horse(h["horse"]):h for h in reviewed_people_rows(I,day,rid,g,list(pub[0].values()))}
         if not all(all(public[n].get(k) not in (None,"") for k in ("trainer","jockey","sp")) for n in names):continue
         spec=terminals.get(rid)
         fspec=full.get(rid)
