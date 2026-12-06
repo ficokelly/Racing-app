@@ -1,0 +1,167 @@
+name: Stage249 Monday - Independent recovery controller
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage249-monday-controller.yml']
+  workflow_dispatch:
+  workflow_run:
+    workflows:
+      - 'Stage249 Monday - Pinned v135 career audit'
+      - 'Stage249 Monday - Bounded exact date recovery'
+      - 'Stage248 - Hourly all-discipline results reconciliation'
+    types: [completed]
+    branches: [main]
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+permissions:
+  actions: write
+  contents: read
+concurrency:
+  group: stage249-monday-independent-controller
+  cancel-in-progress: false
+jobs:
+  control:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      GH_TOKEN: ${{ github.token }}
+      EVENT_NAME: ${{ github.event_name }}
+      AUDIT_RUN: '47662079419'
+      TARGET_DAY: '2026-12-07'
+    steps:
+      - name: Evaluate completed checkpoints and dispatch only missing eligible work
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import datetime as D, json, os, pathlib, re, subprocess, tempfile
+          from zoneinfo import ZoneInfo
+          repo=os.environ["GITHUB_REPOSITORY"]
+          target=os.environ["TARGET_DAY"]
+          now=D.datetime.now(D.timezone.utc)
+          local=now.astimezone(ZoneInfo("Europe/Dublin"))
+          def gh(*args):
+              return subprocess.check_output(["gh",*args],text=True,timeout=60)
+          def api(path):
+              return json.loads(gh("api",f"repos/{repo}/{path}"))
+          def run(id):
+              return api(f"actions/runs/{id}")
+          def runs(name):
+              return api(f"actions/workflows/{name}.yml/runs?branch=main&per_page=50")["workflow_runs"]
+          def download(r,name):
+              folder=pathlib.Path(tempfile.mkdtemp())
+              gh("run","download",str(r["id"]),"--repo",repo,"--name",name,"--dir",str(folder))
+              return folder
+          def load(p,n):
+              return json.loads((p/n).read_text())
+          def report(state,**kw):
+              result={"target":target,"controller_state":state,"checked_at":now.isoformat(),**kw}
+              print(json.dumps(result,indent=2),flush=True)
+              with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+                  f.write("### Stage249 controller\n\n"+json.dumps(result,indent=2)+"\n")
+              pathlib.Path("controller-report.json").write_text(json.dumps(result,indent=2))
+          def dispatch(name,**inputs):
+              args=["workflow","run",name+".yml","--repo",repo,"--ref","main"]
+              for k,v in inputs.items(): args+=["-f",f"{k}={v}"]
+              gh(*args)
+          def trusted(r,name):
+              return r["head_branch"]=="main" and r["path"]==f".github/workflows/{name}.yml" and r["head_repository"]["full_name"].lower()==repo.lower()
+          def age(r):
+              return (now-D.datetime.fromisoformat(r["updated_at"].replace("Z","+00:00"))).total_seconds()
+          def retry_transient(r,name):
+              # Never retry missing-form or provider authorization failures. Retry
+              # only a failed infrastructure step, once, against the same inputs.
+              if r.get("run_attempt")!=1 or r.get("conclusion")!="failure":return False
+              jobs=api(f"actions/runs/{r['id']}/jobs")["jobs"]
+              failed=[s["name"] for j in jobs for s in j.get("steps",[]) if s["conclusion"]=="failure"]
+              if not failed or not all(s in ("Set up job","Run actions/checkout@v4","Run actions/setup-python@v5") for s in failed):return False
+              gh("api","--method","POST",f"repos/{repo}/actions/runs/{r['id']}/rerun-failed-jobs")
+              return True
+          def checkpoint(r,name):
+              assert trusted(r,name) and r["status"]=="completed" and r["conclusion"]=="success"
+              p=download(r,name+"-"+target)
+              s=load(p,"summary.json");receipt=load(p,"checkpoint-receipt.json")
+              assert s["target"]==target and s["monthly_source_audit"]=="ALL_RUNNERS_AUDITED_V135"
+              assert s["production_changed"] is False and receipt["source_run"]==r["id"]
+              assert receipt["status"]=="ENCRYPTED_ACTIONS_ARTIFACT_SAVED"
+              a=api("actions/artifacts/"+str(receipt["artifact_id"]))
+              assert not a["expired"] and a["workflow_run"]["id"]==r["id"]
+              assert a["digest"].removeprefix("sha256:")==receipt["artifact_digest"].removeprefix("sha256:")
+              return p,s
+          def pairs(p):
+              return {(v,str(r["horse_id"]),str(r.get("expected"))) for v,rs in load(p,"exact-date-tasks.json").items() for r in rs}
+          if local.date().isoformat() not in ("2026-12-06","2026-12-07") or (local.date().isoformat()==target and local.hour>=10):
+              report("OUTSIDE_MONDAY_RECOVERY_WINDOW");raise SystemExit(0)
+          audit=run(int(os.environ["AUDIT_RUN"]))
+          assert trusted(audit,"stage249-monday-monthly-audit")
+          if audit["status"]!="completed":
+              report("AUDIT_RUNNING",run_id=audit["id"]);raise SystemExit(0)
+          if audit["conclusion"]!="success":
+              state="TRANSIENT_RETRY_REQUESTED" if retry_transient(audit,"stage249-monday-monthly-audit") else "AUDIT_FAILED_REVIEW_REQUIRED"
+              report(state,run_id=audit["id"],conclusion=audit["conclusion"]);raise SystemExit(0)
+          ap,asum=checkpoint(audit,"stage249-monday-monthly-audit")
+          all_batches=[r for r in runs("stage249-monday-batch") if trusted(r,"stage249-monday-batch")]
+          if any(r["status"]!="completed" for r in all_batches):
+              report("BATCH_RUNNING",run_ids=[r["id"] for r in all_batches if r["status"]!="completed"]);raise SystemExit(0)
+          # Existing worker also dispatches its successor. A grace period plus a
+          # second live query prevents the controller issuing duplicate dispatches.
+          if not all_batches:
+              if age(audit)<300:
+                  report("WAITING_FOR_EXISTING_AUDIT_TRIGGER",run_id=audit["id"]);raise SystemExit(0)
+              if not runs("stage249-monday-batch"):
+                  dispatch("stage249-monday-batch",source_run=audit["id"],batch_number=1)
+                  report("FIRST_BATCH_DISPATCHED",source_run=audit["id"])
+              else:report("BATCH_ALREADY_DISPATCHED")
+              raise SystemExit(0)
+          latest=max(all_batches,key=lambda r:r["run_number"])
+          if latest["conclusion"]!="success":
+              state="TRANSIENT_RETRY_REQUESTED" if retry_transient(latest,"stage249-monday-batch") else "BATCH_FAILED_REVIEW_REQUIRED"
+              report(state,run_id=latest["id"],conclusion=latest["conclusion"]);raise SystemExit(0)
+          bp,bs=checkpoint(latest,"stage249-monday-batch")
+          remaining=bs["unique_gap_horses"]
+          # Verify the full predecessor chain rather than rely on run count.
+          n=1;seen={latest["id"]};pre=run(bs["source_run"])
+          pp,ps=checkpoint(pre,"stage249-monday-monthly-audit" if pre["id"]==audit["id"] else "stage249-monday-batch")
+          priorp,priors=pp,ps
+          while pre["id"]!=audit["id"]:
+              assert pre["id"] not in seen and n<6
+              seen.add(pre["id"]);n+=1
+              pre=run(ps["source_run"])
+              pp,ps=checkpoint(pre,"stage249-monday-monthly-audit" if pre["id"]==audit["id"] else "stage249-monday-batch")
+          if remaining:
+              progressed=remaining<priors["unique_gap_horses"] or len(pairs(bp))<len(pairs(priorp))
+              actions=load(bp,"batch-actions.json")
+              if not actions["dates"] or not progressed or n>=6:
+                  report("FORM_GAPS_REQUIRE_VERIFIED_REVIEW",run_id=latest["id"],remaining=remaining,batch=n,exact_tasks=len(pairs(bp)),reason="NO_DATE_SCOPE" if not actions["dates"] else "NO_PROGRESS" if not progressed else "BATCH_LIMIT")
+                  raise SystemExit(0)
+              if age(latest)<300:
+                  report("WAITING_FOR_EXISTING_BATCH_TRIGGER",run_id=latest["id"],remaining=remaining);raise SystemExit(0)
+              if any(r["status"]!="completed" or r["run_number"]>latest["run_number"] for r in runs("stage249-monday-batch")):
+                  report("SUCCESSOR_ALREADY_DISPATCHED");raise SystemExit(0)
+              dispatch("stage249-monday-batch",source_run=latest["id"],batch_number=n+1)
+              report("NEXT_BATCH_DISPATCHED",source_run=latest["id"],batch=n+1,remaining=remaining);raise SystemExit(0)
+          # Full result intake is independent; do not score against partial Sunday results.
+          candidates=api("actions/artifacts?name=stage248-intake-2026-12-06&per_page=100")["artifacts"]
+          valid=[]
+          for a in candidates:
+              if a["expired"]:continue
+              rr=run(a["workflow_run"]["id"])
+              if trusted(rr,"stage248-incremental-results") and rr["status"]=="completed" and rr["conclusion"]=="success":
+                  valid.append((a["created_at"],rr))
+          if not valid:
+              report("WAITING_FOR_SUNDAY_RESULT_INTAKE",form_run=latest["id"]);raise SystemExit(0)
+          ir=max(valid,key=lambda x:x[0])[1]
+          ip=download(ir,"stage248-intake-2026-12-06");st=load(ip,"state.json")
+          if not(st["status"]=="VERIFIED_DAY_INTAKE" and st["result_day"]=="2026-12-06" and st["declared"]>0 and st["verified"]+len(st.get("abandoned",[]))==st["declared"] and not any(st.get(k) for k in ("pending","future","missing_metadata","source_errors"))):
+              report("WAITING_FOR_COMPLETE_VERIFIED_SUNDAY_RESULTS",form_run=latest["id"],intake_run=ir["id"],declared=st.get("declared"),verified=st.get("verified"));raise SystemExit(0)
+          report("FORM_AND_RESULTS_READY_FOR_FINAL_INTEGRATION",form_run=latest["id"],intake_run=ir["id"],remaining=0,next="Monday-specific final integration and applicable HPR worker required")
+          PY
+      - name: Persist controller decision
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage249-monday-controller-decision
+          path: controller-report.json
+          if-no-files-found: warn
+          retention-days: 7
