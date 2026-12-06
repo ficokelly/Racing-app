@@ -1,0 +1,146 @@
+name: Stage249 - guarded daily recovery controller (draft)
+on:
+  schedule:
+    # UTC catch-up slots: local clock gate below handles Irish DST.
+    - cron: '0,15,30,45 11-23 * * *'
+  workflow_dispatch:
+    inputs:
+      source_run:
+        description: Optional verified predecessor run ID
+        required: false
+        type: string
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: stage249-daily-private-writer
+  cancel-in-progress: false
+jobs:
+  recover:
+    # Intentional opt-in: draft branch does not run; default-branch merge alone does not activate.
+    if: github.ref == 'refs/heads/main' && vars.STAGE249_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      RACING_API_USERNAME: ${{ secrets.RACING_API_USERNAME }}
+      RACING_API_PASSWORD: ${{ secrets.RACING_API_PASSWORD }}
+      PUNTERSEDGE_API_KEY: ${{ secrets.PUNTERSEDGE_API_KEY }}
+      REQUESTED_SOURCE_RUN: ${{ inputs.source_run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Noon Dublin clock and current-day selection gate
+        id: gate
+        run: |
+          set -euo pipefail
+          python scripts/stage249_start_gate.py
+      - name: Resolve verified predecessor and prevent overlapping writers
+        if: steps.gate.outputs.ready == 'true'
+        id: source
+        run: |
+          set -euo pipefail
+          mkdir -p stage239-work/{sealed,restored,evidence,prior} stage239-output stage248-intake
+          python scripts/stage249_checkpoint_select.py
+      - name: Install pinned dependencies and refresh declarations
+        if: steps.gate.outputs.ready == 'true' && steps.source.outputs.ready == 'true'
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7' 'beautifulsoup4>=4.12,<5'
+          python -m py_compile scripts/stage249_recovery_controller.py scripts/stage249_source_index.py
+          timeout 150s python collect-racecards.py
+      - name: Restore encrypted history checkpoint (HPR unchanged)
+        if: steps.gate.outputs.ready == 'true' && steps.source.outputs.ready == 'true'
+        timeout-minutes: 30
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          w=stage239-work
+          aid=$(jq -er '.artifact_id' "$w/checkpoint-input-receipt.json")
+          expected=$(jq -er '.artifact_digest' "$w/checkpoint-input-receipt.json" | sed 's/^sha256://')
+          source=$(jq -er '.source_run' "$w/checkpoint-input-receipt.json")
+          timeout 30s gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" > "$w/artifact-meta.json"
+          jq -e --arg sha "sha256:$expected" --argjson source "$source" '.expired==false and .digest==$sha and .workflow_run.id==$source' "$w/artifact-meta.json" >/dev/null
+          timeout --kill-after=5s 1500s curl --fail --location --show-error --progress-bar --connect-timeout 15 --max-time 1100 --speed-time 45 --speed-limit 32768 --retry 1 --retry-all-errors --retry-delay 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$w/sealed.zip.part" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          mv "$w/sealed.zip.part" "$w/sealed.zip"
+          echo "$expected  $w/sealed.zip" | sha256sum --check
+          unzip -q "$w/sealed.zip" -d "$w/sealed";rm "$w/sealed.zip"
+          (cd "$w/sealed" && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage248-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          cat "$w"/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$w/restored"
+          rm -rf "$w/sealed"
+      - name: Diagnose and reconcile exact bounded batches on private candidate
+        if: steps.gate.outputs.ready == 'true' && steps.source.outputs.ready == 'true'
+        id: recovery
+        timeout-minutes: 65
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          python scripts/stage249_recovery_controller.py
+      - name: Encrypt and validate reusable private checkpoint
+        if: steps.recovery.outcome == 'success'
+        timeout-minutes: 16
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          w=stage239-work;mkdir -p "$w/sealed"
+          export GNUPGHOME="$RUNNER_TEMP/stage248-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          tar -C "$w/restored" -cf - . | gzip -1 > "$w/history.tar.gz"
+          expected=$(sha256sum "$w/history.tar.gz" | cut -d' ' -f1)
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --cipher-algo AES256 --s2k-mode 3 --s2k-digest-algo SHA512 --compress-algo none --output "$w/history.tar.gz.gpg" --symmetric "$w/history.tar.gz" 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          actual=$(gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$w/history.tar.gz.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE" | sha256sum | cut -d' ' -f1)
+          test "$expected" = "$actual"
+          split -b 900M -d -a 3 "$w/history.tar.gz.gpg" "$w/sealed/history.tar.gz.gpg.part-"
+          (cd "$w/sealed" && sha256sum history.tar.gz.gpg.part-* > SHA256SUMS)
+          rm -f "$w/history.tar.gz" "$w/history.tar.gz.gpg"
+      - name: Upload encrypted checkpoint
+        id: sealed
+        if: steps.recovery.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage249-recovery-sealed-${{ github.run_id }}
+          path: |
+            stage239-work/sealed/history.tar.gz.gpg.part-*
+            stage239-work/sealed/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - name: Record checkpoint receipt
+        if: steps.sealed.outcome == 'success'
+        env:
+          SEALED_ID: ${{ steps.sealed.outputs.artifact-id }}
+          SEALED_DIGEST: ${{ steps.sealed.outputs.artifact-digest }}
+        run: |
+          python - <<'PY'
+          import json,os,pathlib as P
+          r={'status':'ENCRYPTED_ACTIONS_ARTIFACT_SAVED','source_run':int(os.environ['GITHUB_RUN_ID']),'artifact_id':int(os.environ['SEALED_ID']),'artifact_digest':os.environ['SEALED_DIGEST'],'production_changed':False}
+          P.Path('stage239-output/checkpoint-receipt.json').write_text(json.dumps(r,indent=2))
+          PY
+      - name: Persist recovery reports
+        id: report
+        if: always() && steps.source.outputs.ready == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage249-recovery-report-${{ env.TARGET_DAY }}
+          path: stage239-output/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Remove restored private datasets
+        if: always()
+        run: rm -rf stage239-work "$RUNNER_TEMP/stage248-gnupg"
