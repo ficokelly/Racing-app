@@ -1,0 +1,55 @@
+name: Stage249 Sunday - Exact conflict diagnostics
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage249-sunday-conflict-diagnostics.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONPATH: .
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: pip install 'beautifulsoup4>=4.12,<5'
+      - name: Compare exact held fields against retained and published candidates
+        run: |
+          set -euo pipefail
+          mkdir -p current previous
+          gh run download 47716270906 --repo "$GITHUB_REPOSITORY" --name stage248-intake-2026-12-06 --dir current
+          gh run download 47710300120 --repo "$GITHUB_REPOSITORY" --name stage248-intake-2026-12-06 --dir previous
+          python - <<'PY'
+          from pathlib import Path
+          import json, datetime as D
+          from scripts import stage248_incremental_results as I
+          from scripts import stage249_results_fallback as F
+          day="2026-12-06";now=D.datetime.now(I.TZ)
+          a=I.read(Path("current/checkpoint.json"),{});b=I.read(Path("previous/checkpoint.json"),{})
+          assert all(x["result_day"]==day and x["payload_sha256"]==I.digest(x["payload"]) for x in (a,b))
+          groups=I.census(day,a["payload"]["declarations"],[],[])
+          saved=I.read(I.DATA/"racing-results"/(day+".json"),{}).get("results",[])
+          state=I.read(Path("current/state.json"),{})
+          errors=[]
+          health=a["payload"].get("provider_health",{})
+          public=F.day_tables(I,day,errors) if I.provider_available(health,"racingbrief",now) else []
+          for x in state["pending"]:
+              rid=x["race_id"];g=groups[rid]
+              old=a["payload"]["verified"].get(rid) or b["payload"]["verified"].get(rid)
+              original=[r for r in saved if I.course(r.get("course"))==I.course(g[0]["course"]) and I.moment(r.get("off_dt") or r.get("race_time")) and abs((I.moment(r.get("off_dt") or r.get("race_time"))-I.moment(g[0]["race_time"])).total_seconds())<=720]
+              dn={I.horse(h["horse"]) for h in g}
+              pub=[r for r in public if {I.horse(h["horse"]) for h in r}<=dn and len(r)>=len(dn)-6]
+              def compact(rr):
+                  return {I.horse(h["horse"]):[h["horse"],I.outcome(h),h.get("sp"),h.get("trainer"),h.get("jockey"),h.get("overall_beaten")] for h in rr}
+              sources=[("retained",old["runners"])] if old else []
+              sources.extend(("saved",r["runners"]) for r in original)
+              sources.extend(("public",r) for r in pub)
+              print("FIELD_CONFLICT",json.dumps({"race":x,"declared":len(g),"sources":[{"name":name,"runners":compact(rr)} for name,rr in sources],"metadata_reviews":[y for y in state.get("metadata_reviews",[]) if y["race_id"]==rid]},default=str),flush=True)
+          print("PUBLIC_TABLES",len(public),"ERRORS",errors)
+          PY
