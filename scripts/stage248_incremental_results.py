@@ -542,10 +542,17 @@ def run(day):
             candidates+=recover_published_meeting(day,groups,candidates+list(payload.get("verified",{}).values()),now,errors)
         except (ImportError,OSError,ValueError,KeyError) as e:errors.append("MEETING_FALLBACK_"+type(e).__name__)
         track("meeting_results",offset)
-    verified,held,future,abandoned,changes=reconcile(day,groups,payload.get("verified",{}),candidates,now)
+    # Exact externally reviewed actual-rider facts supersede only the
+    # matched runner; the remainder of each candidate stays unchanged.
+    candidates=reviewed.apply_reviewed_people(sys.modules[__name__],day,groups,candidates,now)
+    prior_verified=payload.get("verified",{})
+    prior_keys=list(prior_verified)
+    prior_verified=dict(zip(prior_keys,reviewed.apply_reviewed_people(sys.modules[__name__],day,groups,[prior_verified[k] for k in prior_keys],now)))
+    verified,held,future,abandoned,changes=reconcile(day,groups,prior_verified,candidates,now)
     offset=len(errors)
     official=official_today_results(day,groups,now,errors,allow_remote=allow("official_free"))
     track("official_free",offset)
+    official=reviewed.apply_reviewed_people(sys.modules[__name__],day,groups,official,now)
     person_actions=enrich_from_official(verified,official)
     # Accept a complete official-only field when no other provider field conflicts.
     for q in official:
@@ -557,7 +564,7 @@ def run(day):
     conflict_actions=[]
     if any(x.get("reason") in ("CONFLICTING_FINAL_OUTCOMES","CONFLICTING_FINAL_METADATA","PRIOR_VERIFIED_FIELD_RECHECK_REQUIRED") for x in held) and allow("racingbrief"):
         offset=len(errors)
-        conflict_actions=reviewed.resolve_conflicts(sys.modules[__name__],day,groups,payload.get("verified",{}),candidates+official,verified,held,changes,now,errors)
+        conflict_actions=reviewed.resolve_conflicts(sys.modules[__name__],day,groups,prior_verified,candidates+official,verified,held,changes,now,errors)
         track("racingbrief",offset)
     # Yesterday's successful exact alternate field approach is now part of
     # every daily run, before another attempt at the blocked public endpoint.
@@ -574,6 +581,8 @@ def run(day):
         offset=len(errors)
         person_actions+=recover_actual_people(day,verified,errors)
         track("racing_post",offset)
+    verified_keys=list(verified)
+    verified=dict(zip(verified_keys,reviewed.apply_reviewed_people(sys.modules[__name__],day,groups,[verified[k] for k in verified_keys],now)))
     print("STAGE248_PERSON_ENRICHMENT",json.dumps({"filled_fields":len(person_actions),"races":len({x["race_id"] for x in person_actions})}),flush=True)
     # Separate missing result people from missing declaration pedigree; this
     # is diagnostic only and never promotes incomplete fields.
