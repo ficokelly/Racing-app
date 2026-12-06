@@ -1,0 +1,155 @@
+name: Stage249 Monday - Verified model selections and publication
+on:
+  workflow_dispatch:
+    inputs:
+      source_run:
+        description: Completed verified Monday final inputs run ID
+        required: true
+        type: string
+permissions:
+  contents: write
+  actions: read
+jobs:
+  jumps:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    concurrency:
+      group: stage249-monday-score
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TARGET_DAY: '2026-12-07'
+      ASKED_DATE: '2026-12-07'
+      RESULT_DAY: '2026-12-06'
+      SOURCE_RUN: ${{ inputs.source_run }}
+      JUMPS_MEETING: 'ALL'
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      RACING_API_USERNAME: ${{ secrets.RACING_API_USERNAME }}
+      RACING_API_PASSWORD: ${{ secrets.RACING_API_PASSWORD }}
+      PUNTERSEDGE_API_KEY: ${{ secrets.PUNTERSEDGE_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Check target and pin the latest confirmed recovered checkpoint
+        run: |
+          set -euo pipefail
+          trap 'echo "::error::Checkpoint setup failed at line $LINENO"' ERR
+          today=$(TZ=Europe/Dublin date +%F)
+          [[ "$today" == 2026-12-06 || "$today" == "$TARGET_DAY" ]]
+          [[ "$SOURCE_RUN" =~ ^[0-9]+$ ]]
+          mkdir -p stage239-work/{prior,evidence,restored,sealed} stage239-output
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .path==".github/workflows/stage249-monday-final-inputs.yml"' >/dev/null
+          timeout 60s gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name "stage249-monday-final-inputs-$TARGET_DAY" --dir stage239-work/prior
+          jq -e --arg d "$TARGET_DAY" '.target_exclusive==$d and .production_changed==false' stage239-work/prior/checkpoint-manifest.json >/dev/null
+          jq -e --argjson r "$SOURCE_RUN" '.source_run==$r and .status=="ENCRYPTED_ACTIONS_ARTIFACT_SAVED" and .artifact_id>0' stage239-work/prior/checkpoint-receipt.json >/dev/null
+          jq -e --arg d "$TARGET_DAY" '.target==$d and .score_ready==true and .unique_gap_horses==0 and .sunday_results=="VERIFIED_AND_INTEGRATED" and .final_live_census_required==false and .monthly_source_audit=="ALL_RUNNERS_AUDITED_V135" and (.hpr.status=="HPR_VERIFIED_SCOPE" or .hpr.status=="NO_APPLICABLE_RACES") and .hpr.gaps==0' stage239-work/prior/summary.json >/dev/null
+          intake=$(jq -er '.intake_run' stage239-work/prior/summary.json)
+          [[ "$intake" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$intake" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .path==".github/workflows/stage248-incremental-results.yml"' >/dev/null
+          timeout 60s gh run download "$intake" --repo "$GITHUB_REPOSITORY" --name stage248-intake-2026-12-06 --dir stage239-work/intake
+          jq -e '.result_day=="2026-12-06" and .status=="VERIFIED_DAY_INTAKE"' stage239-work/intake/state.json >/dev/null
+          echo "PINNED_CHECKPOINT_RECEIPT_VERIFIED $SOURCE_RUN"
+          cp stage239-work/prior/checkpoint-manifest.json stage239-work/evidence/manifest.json
+          cp stage239-work/prior/checkpoint-receipt.json stage239-work/checkpoint-input-receipt.json
+          pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7' 'beautifulsoup4>=4.12,<5'
+          python -m py_compile scripts/stage249_monday_verified_score.py
+      - name: Restore encrypted verified history and HPR
+        timeout-minutes: 18
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          w=stage239-work
+          aid=$(jq -er '.artifact_id' "$w/checkpoint-input-receipt.json")
+          expected=$(jq -er '.artifact_digest' "$w/checkpoint-input-receipt.json" | sed 's/^sha256://')
+          source=$(jq -er '.source_run' "$w/checkpoint-input-receipt.json")
+          timeout 30s gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" > "$w/artifact-meta.json"
+          jq -e --arg sha "sha256:$expected" --argjson source "$source" '.expired==false and .digest==$sha and .workflow_run.id==$source' "$w/artifact-meta.json" >/dev/null
+          timeout --kill-after=5s 900s curl --fail --location --show-error --progress-bar --connect-timeout 15 --max-time 420 --speed-time 45 --speed-limit 32768 --retry 1 --retry-all-errors --retry-delay 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$w/sealed.zip.part" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          mv "$w/sealed.zip.part" "$w/sealed.zip"
+          echo "$expected  $w/sealed.zip" | sha256sum --check
+          unzip -q "$w/sealed.zip" -d "$w/sealed";rm "$w/sealed.zip"
+          (cd "$w/sealed" && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage248-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          cat "$w"/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$w/restored"
+          rm -rf "$w/sealed"
+      - name: Refresh verified prior-day trainer and jockey strike rates
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, pathlib
+          from scripts import stage248_incremental_results as I
+          p=pathlib.Path("stage239-work/intake")
+          ck=json.loads((p/"checkpoint.json").read_text())
+          doc=json.loads((p/"verified-results.json").read_text())
+          st=json.loads((p/"state.json").read_text())
+          assert ck["result_day"]==doc["date"]=="2026-12-06" and ck["payload_sha256"]==I.digest(ck["payload"])
+          assert st["verified"]==len(doc["results"]) and st["verified"]+len(st.get("abandoned",[]))==st["declared"]
+          pathlib.Path("data/racing-results/2026-12-06.json").write_text(json.dumps(doc))
+          PY
+          timeout 150s python collect-racecards.py
+          python calculate-strike-rates.py --as-of 2026-12-06 --no-wrapper
+          python - <<'PY'
+          import datetime as D,json,pathlib
+          p=json.loads(pathlib.Path("data/strike-rates.json").read_text())
+          assert p["as_of"]=="2026-12-06"
+          rr=p["periods"]["14"]
+          assert rr["dates_available"]==[(D.date(2026,12,7)-D.timedelta(days=i)).isoformat() for i in range(14,0,-1)],"INCOMPLETE_PEOPLE_WINDOW"
+          eff=rr.get("effective_form_coverage",{})
+          assert eff and all(eff.get(k)==0 for k in ("api_missing_or_ambiguous_races","api_unresolved_declarations","api_unknown_fixture_days")),"PEOPLE_SOURCE_COVERAGE_REQUIRES_REVIEW"
+          assert not any(rr.get("identity_gaps",{}).values()),"PEOPLE_IDENTITY_GAPS_REQUIRE_REVIEW"
+          print("MONDAY_PEOPLE_READBACK",json.dumps({"as_of":p["as_of"],"effective":eff,"identity_gaps":rr.get("identity_gaps")}))
+          PY
+      - name: One model preparation per family, chronological validated publication
+        run: |
+          set -euo pipefail
+          python -u scripts/stage249_monday_verified_score.py
+      - name: Verify published Monday feed against approved race plan
+        if: success()
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          git show origin/main:data/strategy-combined-14d.json > "$RUNNER_TEMP/monday-feed.json"
+          python - <<'PY'
+          import json, pathlib, os
+          p=pathlib.Path("stage239-work/prior")
+          scope=json.loads((p/"hpr-applicable-race-plan.json").read_text())
+          feed=json.loads((pathlib.Path(os.environ["RUNNER_TEMP"])/"monday-feed.json").read_text())
+          expected={str(r["race_id"]):r for r in scope if r["status"] in ("HPR_VERIFIED_FIELD","HPR_NOT_REQUIRED")}
+          actual={str(r["race_id"]):r for r in feed.get("races",[]) if r.get("date")=="2026-12-07"}
+          valid=[]
+          for rid,r in actual.items():
+              if rid not in expected:continue
+              rr=r.get("runners",[])
+              if r.get("source_model")==expected[rid]["model"] and len(rr)>=2 and [x["rank"] for x in rr]==list(range(1,len(rr)+1)) and abs(sum(x["estimated_win_probability"] for x in rr)-1)<1e-8 and r.get("selection",{}).get("pre_off_valid") and r.get("declaration_validation")=="MATCHED":
+                  valid.append(rid)
+          missing=sorted(set(expected)-set(valid))
+          report={"target":"2026-12-07","status":"ALL_APPROVED_FIELDS_PUBLISHED" if not missing else "PUBLICATION_INCOMPLETE","expected":len(expected),"verified_published":len(valid),"missing":missing}
+          pathlib.Path("stage239-output/monday-publication-verification.json").write_text(json.dumps(report,indent=2))
+          print(json.dumps(report),flush=True)
+          PY
+      - name: Retain audit and explicit unresolved-input report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage249-monday-verified-score-${{ github.run_id }}
+          path: |
+            stage239-output/chronological-report.json
+            stage239-output/chronological-selections.json
+            stage239-output/priority-publication.json
+            stage239-output/monday-publication-verification.json
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Remove private datasets
+        if: always()
+        run: rm -rf stage239-work stage196-work "$RUNNER_TEMP/stage248-gnupg"
