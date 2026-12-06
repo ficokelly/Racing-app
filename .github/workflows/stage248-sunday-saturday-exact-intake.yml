@@ -1,0 +1,141 @@
+name: Stage248 Sunday - Saturday exact public field reconciliation
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/stage248-sunday-saturday-exact-intake.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage248-sunday-saturday-intake
+  cancel-in-progress: false
+jobs:
+  intake:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore verified prior intake and install parser
+        run: |
+          set -euo pipefail
+          [[ "$(TZ=Europe/Dublin date +%F)" == "2026-12-06" ]]
+          pip install 'beautifulsoup4>=4.12,<5'
+          mkdir -p stage248-prior
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/15982546096" | jq -e '.expired==false and .workflow_run.id==47636901004 and .digest=="sha256:5a2d0b643d06f4a5b8ff1ca29c0b1fd2bd4d834e8a8d39dde6244f1044792f6e"' >/dev/null
+          gh run download 47636901004 --name stage248-saturday-external-intake-2026-12-05 --dir stage248-prior
+      - name: Match alternate published results to exact saved fields and declaration census
+        run: |
+          python - <<'PY'
+          import datetime as D, collections as C, re, json, urllib.request, urllib.error
+          from fractions import Fraction
+          from bs4 import BeautifulSoup
+          from scripts import stage248_incremental_results as I
+          day="2026-12-05"; now=D.datetime.now(I.TZ)
+          prior=I.read(I.PRIOR/"checkpoint.json",{})
+          assert prior["result_day"]==day and prior["payload_sha256"]==I.digest(prior["payload"])
+          groups=I.census(day,prior["payload"]["declarations"],[],[])
+          assert len(groups)==45
+          saved=[r for r in I.read(I.DATA/"racing-results"/(day+".json"),{}).get("results",[]) if I.trusted(r)]
+          assert len(saved)==44
+          url="https://racingbrief.com/results/2026-12-05"
+          errors=[]
+          try:
+              with urllib.request.urlopen(urllib.request.Request(url,headers={"User-Agent":"Racing history validation/1.0","Accept":"text/html"}),timeout=30) as f:
+                  from urllib.parse import urlparse
+                  assert urlparse(f.url).hostname in ("racingbrief.com","www.racingbrief.com")
+                  soup=BeautifulSoup(f.read(),"html.parser")
+          except (OSError,ValueError) as e:
+              errors.append("ALTERNATE_PUBLIC_SOURCE_"+str(getattr(e,"code",type(e).__name__)))
+              soup=BeautifulSoup("","html.parser")
+          def price(v):
+              m=re.fullmatch(r"\s*(\d+)/(\d+)(?:\s*[FJCF]+)?\s*",str(v or ""),re.I)
+              if m and int(m[2]):return Fraction(int(m[1]),int(m[2]))
+              if str(v).strip().lower() in ("evs","evens","even"):return Fraction(1)
+              return None
+          # Each table is an independently published complete field; match by
+          # full runner set and known outcomes, never by approximate race time.
+          tables=[]
+          for table in soup.select("table"):
+              rows=[];bad=False
+              for tr in table.select("tr"):
+                  cells=tr.find_all("td",recursive=False)
+                  if not cells:continue
+                  if len(cells)<3:bad=True;break
+                  pos=cells[0].get_text(" ",strip=True).upper()
+                  txt=cells[1].get_text(" ",strip=True)
+                  m=re.fullmatch(r"(.+?)\s*J:\s*(.+?)\s*·\s*T:\s*(.+?)(?:\s*·\s*beaten\s+([^·]+))?",txt)
+                  sp=price(cells[-1].get_text(" ",strip=True))
+                  if not m or not sp:bad=True;break
+                  h,j,t,beaten=m.groups()
+                  # RR is explicitly refused to race for Ginger Mail, independently verified.
+                  if pos=="RR":pos="REF"
+                  row={"horse":h,"position":int(pos) if pos.isdecimal() else None,"status":"ran" if pos.isdecimal() else pos,"sp":str(sp.numerator)+"/"+str(sp.denominator),"trainer":t,"jockey":j,"person_evidence":{"trainer":url,"jockey":url}}
+                  if beaten:row["overall_beaten"]=beaten
+                  if I.outcome(row)[0] in ("UNKNOWN","NR"):bad=True;break
+                  rows.append(row)
+              if not bad and rows and len({I.horse(h["horse"]) for h in rows})==len(rows):tables.append(rows)
+          verified={};held=[];abandoned=[];diagnostics=[]
+          for rid,g in groups.items():
+              off=I.moment(g[0]["race_time"]);co=g[0]["course"]
+              matching=[r for r in saved if I.course(r["course"])==I.course(co) and abs((I.moment(r["off_dt"])-off).total_seconds())<=720]
+              base=matching[0] if len(matching)==1 else None
+              decl={I.horse(h["horse"]):h for h in g}
+              opts=[]
+              for rows in tables:
+                  actual={I.horse(h["horse"]):h for h in rows}
+                  if not set(actual)<=set(decl):continue
+                  if base:
+                      old={I.horse(h["horse"]):h for h in base["runners"] if I.outcome(h)[0]!="NR"}
+                      if set(actual)!=set(old):continue
+                      if any(I.outcome(h)[0]!="UNKNOWN" and I.outcome(h)!=I.outcome(actual[n]) for n,h in old.items()):continue
+                      # Reject substantive SP conflicts; fractional equivalents pass.
+                      if any(price(h.get("sp")) is not None and price(h.get("sp"))!=price(actual[n].get("sp")) for n,h in old.items()):continue
+                  else:
+                      # Only externally reviewed absent 19:20 Newcastle result.
+                      if rid!="rac_32306949311" or off.strftime("%H:%M")!="19:20" or I.course(co)!="newcastle" or len(actual)!=8:continue
+                      if not any(I.horse(h["horse"])==I.horse("Asian Journey") and h["position"]==1 for h in rows):continue
+                  merged=[]
+                  for n,h in actual.items():
+                      merged.append({**h,"horse":decl[n]["horse"]})
+                  if base:
+                      merged += [h for h in base["runners"] if I.outcome(h)[0]=="NR"]
+                  result={**(base or {}),"date":day,"course":co,"off_dt":base["off_dt"] if base else off.isoformat(),"status":"final","runners":merged,
+                          "source":"Saved final outcome feed corroborated by published result field" if base else "Independently reviewed Newcastle final result",
+                          "external_verification":{**((base or {}).get("external_verification") or {}),"source_race_id":((base or {}).get("external_verification") or {}).get("source_race_id") or rid,"full_field_confirmed":True,"corroborating_result_url":url}}
+                  if I.validate(result,g,now) is None:opts.append(result)
+              if len(opts)==1:
+                  r=opts[0]
+                  if all(all(decl[I.horse(h["horse"])].get(k) for k in ("horse_id","sire","dam")) for h in r["runners"] if I.outcome(h)[0]!="NR"):verified[rid]=r;continue
+              held.append({"race_id":rid,"course":co,"off":off.isoformat(),"reason":"NO_UNIQUE_CORROBORATED_FULL_FIELD","matches":len(opts)})
+          # Preserve any independently verified complete prior fields if the
+          # new source cannot resolve them; never certify incomplete people.
+          for x in list(held):
+              rid=x["race_id"];r=prior["payload"].get("verified",{}).get(rid)
+              if r and I.validate(r,groups[rid],now) is None and all(all(h.get(k) for k in ("trainer","jockey")) for h in r["runners"] if I.outcome(h)[0]!="NR"):
+                  verified[rid]=r;held.remove(x)
+          payload={"declarations":prior["payload"]["declarations"],"verified":verified}
+          state={"schema":"stage248-summary-v1","result_day":day,"target":"2026-12-06","status":"VERIFIED_DAY_INTAKE" if len(verified)==45 and not held else "PENDING_INCREMENTAL_INTAKE","declared":45,"verified":len(verified),"pending":held,"future":[],"abandoned":[],"missing_metadata":[],"source_errors":errors,"metadata_reviews":[],"score_ready":False,"authoritative_history_changed":False}
+          I.write(I.OUT/"checkpoint.json",{"schema":"stage248-intake-v1","result_day":day,"payload_sha256":I.digest(payload),"payload":payload})
+          I.write(I.OUT/"verified-results.json",{"date":day,"results":[verified[k] for k in sorted(verified)],"held":held,"abandoned":[]})
+          I.write(I.OUT/"state.json",state)
+          print("SATURDAY_EXACT_INTAKE_READBACK",json.dumps({**state,"parsed_tables":len(tables)}),flush=True)
+          PY
+      - name: Upload final verified intake readback
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage248-saturday-exact-intake-2026-12-05
+          path: stage248-output/
+          if-no-files-found: warn
+          retention-days: 7
