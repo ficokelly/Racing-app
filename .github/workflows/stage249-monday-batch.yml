@@ -4,15 +4,25 @@ on:
     workflows: ['Stage249 Monday - Pinned v135 career audit']
     types: [completed]
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      source_run:
+        description: 'Successful preceding Stage249 batch run ID'
+        required: true
+        type: string
+      batch_number:
+        description: 'Bounded continuation number'
+        required: true
+        type: string
 permissions:
   contents: write # read access to retained private draft release
-  actions: read
+  actions: write
 concurrency:
   group: stage249-monday-batch
   cancel-in-progress: false
 jobs:
   recover:
-    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main'
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main')
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -25,11 +35,12 @@ jobs:
       RACING_API_PASSWORD: ${{ secrets.RACING_API_PASSWORD }}
       PUNTERSEDGE_API_KEY: ${{ secrets.PUNTERSEDGE_API_KEY }}
       REQUESTED_TARGET: '2026-12-07'
-      CHAIN_SOURCE_RUN: ${{ github.event.workflow_run.id }}
+      CHAIN_SOURCE_RUN: ${{ github.event.workflow_run.id || inputs.source_run }}
+      BATCH_NUMBER: ${{ inputs.batch_number || '1' }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -55,8 +66,14 @@ jobs:
             if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed"' >/dev/null; then break; fi
             sleep 5
           done
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .path==".github/workflows/stage249-monday-monthly-audit.yml"' >/dev/null
-          timeout 60s gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "stage249-monday-monthly-audit-2026-12-07" --dir "$w/prior"
+          [[ "$BATCH_NUMBER" =~ ^[1-6]$ ]]
+          if [[ "$BATCH_NUMBER" == 1 ]]; then
+            predecessor=stage249-monday-monthly-audit
+          else
+            predecessor=stage249-monday-batch
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e --arg p ".github/workflows/$predecessor.yml" '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .path==$p' >/dev/null
+          timeout 60s gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "$predecessor-2026-12-07" --dir "$w/prior"
           jq -e --argjson run "$run" '.source_run==$run and .status=="ENCRYPTED_ACTIONS_ARTIFACT_SAVED" and .artifact_id>0 and (.artifact_digest|length)>0' "$w/prior/checkpoint-receipt.json" >/dev/null
           jq -e '.target_exclusive=="2026-12-06"' "$w/prior/checkpoint-manifest.json" >/dev/null
           cp "$w/prior/checkpoint-manifest.json" "$w/evidence/manifest.json"
@@ -263,6 +280,42 @@ jobs:
           path: stage239-output/
           if-no-files-found: error
           retention-days: 7
+      - name: Evaluate verified progress and queue next bounded batch
+        if: success()
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os, pathlib
+          p=pathlib.Path("stage239-work/prior")
+          o=pathlib.Path("stage239-output")
+          prior=json.loads((p/"summary.json").read_text())
+          current=json.loads((o/"summary.json").read_text())
+          actions=json.loads((o/"batch-actions.json").read_text())
+          def pairs(path):
+              obj=json.loads(path.read_text())
+              return {(str(r["horse_id"]),str(r.get("expected")),v) for v,rows in obj.items() for r in rows}
+          before=pairs(p/"exact-date-tasks.json")
+          after=pairs(o/"exact-date-tasks.json")
+          remaining=current["unique_gap_horses"]
+          progressed=(remaining<prior["unique_gap_horses"] or len(after)<len(before))
+          n=int(os.environ["BATCH_NUMBER"])
+          reason=("FORM_CENSUS_CLEAR" if not remaining else
+                  "NO_EXACT_DATE_SCOPE" if not actions["dates"] else
+                  "NO_VERIFIED_PROGRESS_REVIEW_REQUIRED" if not progressed else
+                  "BATCH_LIMIT_REVIEW_REQUIRED" if n>=6 else
+                  "CONTINUE_BOUNDED_REPAIR")
+          report={"batch":n,"remaining_horses":remaining,"previous_horses":prior["unique_gap_horses"],
+                  "previous_exact_tasks":len(before),"current_exact_tasks":len(after),
+                  "reason":reason,"hpr":"NOT_RUN","score_ready":False}
+          print(json.dumps(report),flush=True)
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              f.write("### Stage249 bounded recovery decision\n\n"+json.dumps(report,indent=2)+"\n")
+          pathlib.Path("stage239-work/continue.txt").write_text("yes" if reason=="CONTINUE_BOUNDED_REPAIR" else "no")
+          PY
+          if [[ "$(cat stage239-work/continue.txt)" == yes ]]; then
+            gh workflow run stage249-monday-batch.yml --repo "$GITHUB_REPOSITORY" --ref main -f source_run="$GITHUB_RUN_ID" -f batch_number="$((BATCH_NUMBER+1))"
+          fi
       - name: Remove restored private datasets
         if: always()
         run: rm -rf stage239-work "$RUNNER_TEMP/stage248-gnupg"
