@@ -1,0 +1,325 @@
+name: Stage248 Sunday - Saturday integration and final form readback
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/stage248-sunday-saturday-merge.yml'
+  workflow_dispatch:
+permissions:
+  contents: write # read access to retained private draft release
+  actions: read
+concurrency:
+  group: stage248-sunday-private-checkpoint-writer
+  cancel-in-progress: false
+jobs:
+  recover:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      RACING_API_USERNAME: ${{ secrets.RACING_API_USERNAME }}
+      RACING_API_PASSWORD: ${{ secrets.RACING_API_PASSWORD }}
+      PUNTERSEDGE_API_KEY: ${{ secrets.PUNTERSEDGE_API_KEY }}
+      REQUESTED_TARGET: '2026-12-06'
+      CHAIN_SOURCE_RUN: '47635605602'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'push' && github.sha || 'main' }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Set Sunday target and guard date
+        run: |
+          set -euo pipefail
+          today=$(TZ=Europe/Dublin date +%F)
+          [[ "$today" == 2026-12-05 || "$today" == 2026-12-06 ]]
+          echo "TARGET_DAY=2026-12-06" >> "$GITHUB_ENV"
+          echo "ASKED_DATE=2026-12-06" >> "$GITHUB_ENV"
+          echo "RESULT_DAY=2026-12-05" >> "$GITHUB_ENV"
+          mkdir -p stage239-work/{sealed,restored,evidence,prior} stage239-output stage248-intake
+      - name: Restore receipt from pinned verified checkpoint
+        id: source
+        run: |
+          set -euo pipefail
+          w=stage239-work
+          run=47635605602
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .path==".github/workflows/stage248-sunday-external-10.yml"' >/dev/null
+          for status in in_progress queued; do
+            gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?status=$status&per_page=100" --jq '.workflow_runs[] | [.id,.path] | @tsv' > "$w/active-$status.tsv"
+            awk -v own="$GITHUB_RUN_ID" '$1 != own && $2 ~ /stage248.*sunday/ {print; found=1} END {exit found?1:0}' "$w/active-$status.tsv"
+          done
+          timeout 60s gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "stage248-sunday-external-10-2026-12-06" --dir "$w/prior"
+          jq -e '.source_run==47635605602 and .status=="ENCRYPTED_ACTIONS_ARTIFACT_SAVED" and .artifact_id==15982590357 and (.artifact_digest|sub("^sha256:";""))=="2085b493e332a8e11184233d73275c9c4fd6f071e3731b45a72333cf602eb3f9"' "$w/prior/checkpoint-receipt.json" >/dev/null
+          jq -e '.target_exclusive=="2026-12-05"' "$w/prior/checkpoint-manifest.json" >/dev/null
+          echo "VERIFIED_CHAIN_SOURCE=$run" >> "$GITHUB_ENV"
+          cp "$w/prior/checkpoint-manifest.json" "$w/evidence/manifest.json"
+          cp "$w/prior/checkpoint-receipt.json" "$w/checkpoint-input-receipt.json"
+      - name: Install pinned dependencies and refresh declarations
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7' 'beautifulsoup4>=4.12,<5'
+          python -m py_compile scripts/stage248_form_hpr.py
+          timeout 150s python collect-racecards.py
+      - name: Restore encrypted history checkpoint (HPR unchanged)
+        timeout-minutes: 30
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          w=stage239-work
+          aid=$(jq -er '.artifact_id' "$w/checkpoint-input-receipt.json")
+          expected=$(jq -er '.artifact_digest' "$w/checkpoint-input-receipt.json" | sed 's/^sha256://')
+          source=$(jq -er '.source_run' "$w/checkpoint-input-receipt.json")
+          timeout 30s gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" > "$w/artifact-meta.json"
+          jq -e --arg sha "sha256:$expected" --argjson source "$source" '.expired==false and .digest==$sha and .workflow_run.id==$source' "$w/artifact-meta.json" >/dev/null
+          timeout --kill-after=5s 1500s curl --fail --location --show-error --progress-bar --connect-timeout 15 --max-time 1100 --speed-time 45 --speed-limit 32768 --retry 1 --retry-all-errors --retry-delay 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$w/sealed.zip.part" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          mv "$w/sealed.zip.part" "$w/sealed.zip"
+          echo "$expected  $w/sealed.zip" | sha256sum --check
+          unzip -q "$w/sealed.zip" -d "$w/sealed";rm "$w/sealed.zip"
+          (cd "$w/sealed" && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage248-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          cat "$w"/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$w/restored"
+          rm -rf "$w/sealed"
+      - name: Integrate verified Saturday results and audit both views
+        timeout-minutes: 40
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import datetime as D, collections as C, json
+          from scripts import stage248_form_hpr as R
+          T=R.T
+          m=R.restore()
+          ev=R.evidence()
+          # Restore exact independently reviewed race exceptions from successful Batch 4.
+          R.SATURDAY_RULES_REVIEW.update({"941144":("2026-10-01","Southwell","GB","Hurdle"),"941761":("2026-10-05","Stratford","GB","Chase")})
+          # Reapply prior approved scope only from the verified encrypted checkpoint and independently matching report.
+          prior_scope=T.read(R.DB/"stage248-sunday-approved-scope-evidence.json",{})
+          assert prior_scope==T.read(R.W/"prior/approved-scope-evidence.json",{}), "SCOPE_RECEIPT_MISMATCH"
+          assert prior_scope.get("target")==R.TARGET and len(prior_scope.get("scope",[]))==29
+          for k,v in T.read(R.DB/"stage248-sunday-exact-rules-allowlist.json",{}).items():
+              assert len(v)==4 and v[0]<R.PREV and v[2] in ("GB","IRELAND")
+              R.SATURDAY_RULES_REVIEW[str(k)]=tuple(v)
+          prior_ids={str(e["horse_id"]) for e in prior_scope["scope"]}
+          ev["scope"]=[e for e in ev.get("scope",[]) if str(e["horse_id"]) not in prior_ids]+prior_scope["scope"]
+          T.dump(R.OUT/"approved-scope-evidence.json",prior_scope)
+          z=T.read(R.DATA/"racecards.json")
+          stamp=D.datetime.fromisoformat(z["collected_at"].replace("Z","+00:00"))
+          assert 0<=(T.now()-stamp).total_seconds()<3600,"STALE_CARD"
+          print("SUNDAY_PINNED_DECLARATION_AGE",int((T.now()-stamp).total_seconds()),flush=True)
+          active=[r for r in z["runners"] if r.get("date")==R.TARGET and T.active_runner(r)]
+          assert active and len({r["horse_id"] for r in active})==len(active),"SUNDAY_DECLARATIONS_UNAVAILABLE_OR_DUPLICATE"
+          previous=T.grouped(T.read(R.DATA/"racecards-archive.json",{}).get("runners",[]),R.PREV)
+          if not previous:previous=T.grouped(z["runners"],R.PREV)
+          ov=T.overlap(active,previous)
+          for r in active:
+              if T.E.expected(r,R.TARGET)!=R.PREV:continue
+              options=[p for g in previous.values() for p in g if T.E.exact(r,p)]
+              earlier={T.E.expected(p,R.PREV) for p in options if T.E.expected(p,R.PREV)}
+              if len(earlier)==1:
+                  d=next(iter(earlier))
+                  r["last_run"]=(D.date.fromisoformat(R.TARGET)-D.date.fromisoformat(d)).days
+          before=R.reviews(active,ov,ev)
+          index=T.read(R.DB/"stage248-monthly-source-index.json",{})
+          assert index.get("version")==135 and index.get("cutoff")==R.PREV
+          prior=T.read(R.W/"prior/summary.json")
+          assert prior["target"]==R.TARGET and prior["monthly_source_audit"]=="ALL_RUNNERS_AUDITED_V135" and all(prior["counts"][v]["gap_horses"]==0 for v in T.VIEWS)
+          cards={str(h["horse_id"]):h for h in active}
+          monthly={v:T.read(R.W/"prior"/(v+"-monthly-source-audit.json")) for v in T.VIEWS}
+          assert all(isinstance(rr,list) for rr in monthly.values()),"INVALID_SAVED_MONTHLY_REPORT"
+          old_by_view={v:{str(r["horse_id"]):r for r in rr} for v,rr in monthly.items()}
+          old_ids=set.intersection(*(set(rr) for rr in old_by_view.values()))
+          assert len(old_ids)==prior["active_runners"] and all(set(rr)==old_ids for rr in old_by_view.values()),"INCOMPLETE_PRIOR_AUDIT"
+          identity=lambda h:[str(h.get(k)) for k in ("horse","sire","dam")]
+          previous_identity=index.get("sunday_identities",{})
+          delta_ids={hid for hid,h in cards.items() if hid not in old_ids or any(T.V.n(rr[hid]["horse"])!=T.V.n(h["horse"]) for rr in old_by_view.values()) or (hid in previous_identity and previous_identity[hid]!=identity(h))}
+          removed=old_ids-set(cards)
+          declaration_delta={"previous":len(old_ids),"current":len(cards),"removed":sorted(removed),"new_or_changed":sorted(delta_ids)}
+          T.dump(R.OUT/"declaration-delta.json",declaration_delta)
+          print("SUNDAY_DECLARATION_DELTA",json.dumps(declaration_delta),flush=True)
+          if delta_ids:
+              src=R.retained_kaggle_source()
+              version=int((R.W/"retained-kaggle"/"verified").read_text().rsplit("/",1)[1])
+              assert version==135,"PINNED_V135_REQUIRED"
+              delta=R.Monthly.source_index(T,src,[cards[hid] for hid in sorted(delta_ids)],R.PREV,version,R.W/"sunday-delta-source-index.json")
+              for k in ("events","uncertain","excluded"):
+                  dest=index.setdefault(k,{})
+                  for hid in delta_ids:
+                      dest.pop(hid,None)
+                      if hid in delta[k]:dest[hid]=delta[k][hid]
+              assert delta["source_latest_eligible_date"]==index["source_latest_eligible_date"],"SOURCE_VERSION_DRIFT"
+              index["key"]=T.digest({"prior_key":index["key"],"delta_key":delta["key"]})
+          index["sunday_identities"]={hid:identity(h) for hid,h in cards.items()}
+          T.dump(R.DB/"stage248-monthly-source-index.json",index)
+          monthly=R.monthly_compare(active,index)
+          assert all({str(r["horse_id"]) for r in rr}==set(cards) for rr in monthly.values()),"CURRENT_AUDIT_INCOMPLETE"
+          import sqlite3,subprocess,os
+          # Merge the independently verified Saturday result checkpoint, not the stale hourly one.
+          dest=R.W/"saturday-intake";dest.mkdir(exist_ok=True)
+          repo=os.environ["GITHUB_REPOSITORY"];run=47637629936;aid=15982866651
+          def gh_api(path):
+              return json.loads(subprocess.check_output(["gh","api",path],text=True,timeout=45))
+          meta=gh_api("repos/"+repo+"/actions/runs/"+str(run))
+          assert meta["status"]=="completed" and meta["conclusion"]=="success" and meta["path"]==".github/workflows/stage248-sunday-saturday-exact-intake.yml"
+          ar=gh_api("repos/"+repo+"/actions/artifacts/"+str(aid))
+          assert not ar["expired"] and ar["workflow_run"]["id"]==run and ar["digest"]=="sha256:47a76dddb972127ce22d1f4d5737602207bb53f19bccd3cca0ea257e738a5f1a"
+          subprocess.run(["gh","run","download",str(run),"--repo",repo,"--name","stage248-saturday-exact-intake-2026-12-05","--dir",str(dest)],check=True,timeout=90)
+          st=T.read(dest/"state.json");ck=T.read(dest/"checkpoint.json");doc=T.read(dest/"verified-results.json")
+          assert st["status"]=="VERIFIED_DAY_INTAKE" and st["result_day"]==ck["result_day"]==doc["date"]==R.PREV
+          assert st["declared"]==st["verified"]==len(doc["results"])==45 and not st["pending"] and not st["future"] and not st["missing_metadata"] and not st["source_errors"]
+          assert ck["payload_sha256"]==R.Intake.digest(ck["payload"])
+          # Match every accepted field against its exact declaration and then read back the imported database.
+          groups=R.Intake.census(R.PREV,ck["payload"]["declarations"],[],[])
+          assert len(groups)==45
+          fields={}
+          for result in doc["results"]:
+              matches=[rid for rid,g in groups.items() if R.Intake.validate(result,g,D.datetime.now(R.Intake.TZ)) is None]
+              assert len(matches)==1 and matches[0] not in fields
+              fields[matches[0]]=result
+          assert set(fields)==set(groups)
+          actions,profiles,held=R.ingest(dest)
+          checks={};all_integrated=True
+          for v in T.VIEWS:
+              db=R.DB/v/"candidate.sqlite";refs=T.refmap(R.DB/v/"candidate-reference.csv")
+              good={};fail=[]
+              with sqlite3.connect(db) as c:
+                  for rid,result in fields.items():
+                      expected={R.Intake.horse(h["horse"]):R.Intake.outcome(h) for h in result["runners"] if R.Intake.outcome(h)[0]!="NR"}
+                      declared={R.Intake.horse(h["horse"]):h for h in groups[rid]}
+                      possible=[]
+                      for dbid,co in c.execute("select id,course from historical_races where race_date=?",(R.PREV,)):
+                          if T.venue(co)!=T.venue(result["course"]) or not T.eligible_ref(refs.get(dbid)):continue
+                          full=T.get_full(c,dbid)
+                          if not full:continue
+                          by={R.Intake.horse(x[3]):x for x in full[1] if T.V.st(x)[0]!="NR"}
+                          if set(by)!=set(expected) or any(T.V.st(by[n])!=expected[n] or not T.E.exact(declared[n],T.V.aid(by[n])) or not all(by[n][i] for i in (9,10,17,18)) for n in by):continue
+                          possible.append(dbid)
+                      if len(possible)==1:good[rid]=possible[0]
+                      else:fail.append({"race_id":rid,"reason":"NO_UNIQUE_VERIFIED_DB_FIELD","matches":len(possible)})
+              checks[v]={"integrated":len(good),"held":fail,"matched":good}
+              if fail or len(good)!=45:all_integrated=False
+          # Saturday declarations can include non-runners. Only an explicit result NR
+          # or a fully read-back completed start resolves an overlap.
+          unresolved=[];overlap_audit=[]
+          for o in ov:
+              rid_list={x["race_id"] for x in o["monday"]};h=cards[str(o["horse_id"])]
+              if len(rid_list)!=1:
+                  unresolved.append(o);continue
+              rid=next(iter(rid_list));r=fields.get(rid);g=groups.get(rid,[])
+              decl=[x for x in g if T.E.exact(h,x)]
+              rr=[x for x in (r or {}).get("runners",[]) if T.V.n(x["horse"])==T.V.n(h["horse"])]
+              if len(decl)!=1 or len(rr)!=1:
+                  unresolved.append(o);continue
+              outcome=R.Intake.outcome(rr[0])
+              verified=outcome[0]=="NR" or (outcome[0]!="UNKNOWN" and all(rid in checks[v]["matched"] for v in T.VIEWS))
+              overlap_audit.append({"horse":o["horse"],"race_id":rid,"outcome":outcome,"verified":verified})
+              if not verified:unresolved.append(o)
+          # Retain earlier form and monthly source checks; the prior-day scan is
+          # intentionally cut off before Saturday. Completed overlaps are separately verified.
+          reviews=R.reviews(active,unresolved,ev)
+          monthly=R.monthly_compare(active,index)
+          reviews=R.monthly_gate(reviews,monthly)
+          for v,rows in monthly.items():T.dump(R.OUT/(v+"-monthly-source-audit.json"),rows)
+          T.dump(R.OUT/"exact-date-tasks.json",{v:[x for x in rr if R.gap(x)] for v,rr in R.monthly_tasks(reviews,monthly).items()})
+          source_uncertain={v:sum(bool(x.get("unresolved_identity_or_scope_rows")) for x in rr) for v,rr in monthly.items()}
+          report={"saturday_run":run,"verified_result_fields":45,"integration_complete":all_integrated,"integration_actions":actions,"integration_held":held,"database_readback":checks,"overlap_readback":overlap_audit,"unresolved_overlap_count":len(unresolved),"historical_gaps":{v:sum(R.gap(x) for x in rr) for v,rr in reviews.items()},"unresolved_source_horses":source_uncertain,"fresh_declarations_required":True,"hpr":"NOT_RUN","score_ready":False}
+          T.dump(R.OUT/"saturday-merge-readback.json",report)
+          T.dump(R.DB/"stage248-saturday-merge-readback.json",report)
+          T.dump(R.DB/"stage248-saturday-verified-intake.json",{"checkpoint":ck,"state":st,"results":doc})
+          print("SUNDAY_SATURDAY_MERGE_READBACK",json.dumps({**report,"database_readback":{v:{"integrated":q["integrated"],"held":q["held"]} for v,q in checks.items()}},default=str),flush=True)
+          ov=unresolved
+          import sqlite3
+          views={}
+          for v in T.VIEWS:
+              db=R.DB/v/"candidate.sqlite";ref=R.DB/v/"candidate-reference.csv"
+              with sqlite3.connect(db) as c:
+                  assert c.execute("pragma quick_check").fetchone()==("ok",) and not c.execute("pragma foreign_key_check").fetchone()
+                  d,n=c.execute("select max(race_date),count(*) from historical_races").fetchone()
+                  nr=c.execute("select count(*) from historical_runs").fetchone()[0]
+                  assert d<R.TARGET
+              views[v]={"through":d,"races":n,"runners":nr,"database_sha256":T.sha(db),"reference_sha256":T.sha(ref)}
+          # Keep the prior cutoff label until Saturday's complete results are integrated.
+          new={**m,"target_exclusive":R.TARGET if all_integrated else m["target_exclusive"],"views":views,"candidate_hpr_sha256":T.sha(R.CAND) if R.CAND.is_file() else None,"production_changed":False}
+          T.dump(R.DB/"manifest.json",new)
+          T.dump(R.OUT/"checkpoint-manifest.json",new)
+          T.dump(R.OUT/"local-repair-actions.json",actions)
+          cards={str(x["horse_id"]):x for x in active}
+          work={}
+          counts={}
+          for v,rows in reviews.items():
+              assert len(rows)==len(active),"INCOMPLETE_RUNNER_CENSUS"
+              outstanding=[]
+              for row in rows:
+                  if not R.gap(row):continue
+                  h=cards[str(row["horse_id"])]
+                  outstanding.append({**row,"horse":h["horse"],"course_today":h.get("course"),"time_today":h.get("race_time")})
+              work[v]=outstanding
+              counts[v]={"audited":len(rows),"gap_horses":len({str(x["horse_id"]) for x in outstanding}),"status_counts":dict(C.Counter(x["status"] for x in rows))}
+              T.dump(R.OUT/(v+"-form-review.json"),rows)
+          summary={"target":R.TARGET,"source_run":47635605602,"status":"EXTERNAL_REVIEWED_FIELD_READBACK","races":len({r["race_id"] for r in active}),"active_runners":len(active),"meetings":dict(C.Counter(r.get("course") for r in active)),"counts":counts,"unique_gap_horses":len({str(x["horse_id"]) for rows in work.values() for x in rows}),"unique_horse_date_pairs":len({(str(x["horse_id"]),x.get("expected")) for rows in work.values() for x in rows}),"overlap":ov,"monthly_source_audit":"ALL_RUNNERS_AUDITED_V135","saturday_results":"VERIFIED_AND_INTEGRATED" if all_integrated else "INTEGRATION_HELD","hpr":"NOT_RUN","score_ready":False,"production_changed":False,"declaration_source":"FRESH_DECLARATION_SNAPSHOT","final_live_census_required":True}
+          T.dump(R.OUT/"gap-worklist.json",work)
+          print("SUNDAY_REMAINING_WORKLIST",json.dumps([{"horse":x["horse"],"id":x["horse_id"],"meeting":x["course_today"],"expected":x.get("expected"),"status":x["status"],"eligible_latest":x.get("eligible_latest"),"outside_events":x.get("outside_events",[])} for x in work["g5-stage167"]],default=str),flush=True)
+          print("SUNDAY_SCOPE_REVIEW",json.dumps({v:[x for x in rr if T.V.n(x["horse"]) in (T.V.n("Turn And Finish"),T.V.n("Bellahill"))] for v,rr in reviews.items()},default=str),flush=True)
+          T.dump(R.OUT/"summary.json",summary)
+          print("SUNDAY_CENSUS",json.dumps(summary,default=str),flush=True)
+          PY
+      - name: Encrypt and validate reusable private checkpoint
+        timeout-minutes: 16
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          w=stage239-work;mkdir -p "$w/sealed"
+          export GNUPGHOME="$RUNNER_TEMP/stage248-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          tar -C "$w/restored" -cf - . | gzip -1 > "$w/history.tar.gz"
+          expected=$(sha256sum "$w/history.tar.gz" | cut -d' ' -f1)
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --cipher-algo AES256 --s2k-mode 3 --s2k-digest-algo SHA512 --compress-algo none --output "$w/history.tar.gz.gpg" --symmetric "$w/history.tar.gz" 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          actual=$(gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$w/history.tar.gz.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE" | sha256sum | cut -d' ' -f1)
+          test "$expected" = "$actual"
+          split -b 900M -d -a 3 "$w/history.tar.gz.gpg" "$w/sealed/history.tar.gz.gpg.part-"
+          (cd "$w/sealed" && sha256sum history.tar.gz.gpg.part-* > SHA256SUMS)
+          rm -f "$w/history.tar.gz" "$w/history.tar.gz.gpg"
+      - name: Upload encrypted checkpoint
+        id: sealed
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage248-sunday-saturday-merge-sealed-${{ github.run_id }}
+          path: |
+            stage239-work/sealed/history.tar.gz.gpg.part-*
+            stage239-work/sealed/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - name: Record checkpoint receipt
+        if: steps.sealed.outcome == 'success'
+        env:
+          SEALED_ID: ${{ steps.sealed.outputs.artifact-id }}
+          SEALED_DIGEST: ${{ steps.sealed.outputs.artifact-digest }}
+        run: |
+          python - <<'PY'
+          import json,os,pathlib as P
+          r={'status':'ENCRYPTED_ACTIONS_ARTIFACT_SAVED','source_run':int(os.environ['GITHUB_RUN_ID']),'artifact_id':int(os.environ['SEALED_ID']),'artifact_digest':os.environ['SEALED_DIGEST'],'production_changed':False}
+          P.Path('stage239-output/checkpoint-receipt.json').write_text(json.dumps(r,indent=2))
+          PY
+      - name: Persist recovery readback
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage248-sunday-saturday-merge-2026-12-06
+          path: stage239-output/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Remove restored private datasets
+        if: always()
+        run: rm -rf stage239-work "$RUNNER_TEMP/stage248-gnupg"
