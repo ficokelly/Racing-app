@@ -4,7 +4,7 @@ No raw source comments are emitted. Candidate gaps are not automatic approvals.
 import collections as C
 import csv, json, sqlite3, math
 from pathlib import Path
-from scripts import rules_race_scope as Scope
+from scripts import rules_race_scope as Scope, horse_identity_policy as Identity
 
 def present_numeric(T,value):
     x=T.I.number(value)
@@ -14,12 +14,12 @@ def source_index(T,source,active,cutoff,version,cache):
     # Index all declared horses, not just the previous gap list. Cache private
     # derived facts by source manifest, date cutoff and exact identity census.
     manifest=Path(source).parent/"sealed/source-manifest.json"
-    key=T.digest({"source_manifest":T.sha(manifest),"version":version,"cutoff":cutoff,"feature_schema":"typed-v2","scope_policy":Scope.POLICY_VERSION,
+    key=T.digest({"source_manifest":T.sha(manifest),"version":version,"cutoff":cutoff,"feature_schema":"typed-v2","scope_policy":Scope.POLICY_VERSION,"identity_policy":Identity.POLICY_VERSION,
         "identities":sorted((str(r["horse_id"]),str(r.get("horse")),str(r.get("sire")),str(r.get("dam"))) for r in active)})
     prior=T.read(cache,{})
     if prior.get("key")==key:return prior
     wanted=C.defaultdict(list)
-    for r in active:wanted[T.V.n(r["horse"])].append(r)
+    for r in active:wanted[Identity.key(r["horse"])].append(r)
     events=C.defaultdict(dict); uncertain=C.Counter();excluded=C.Counter();scanned=0;recognized=0;latest=None;earliest=None;invalid_numeric=C.Counter()
     for filename,opener in T.I.source_iter(source):
         with opener() as f:
@@ -35,7 +35,7 @@ def source_index(T,source,active,cutoff,version,cache):
                 co=v("course")
                 if T.R.region(co) not in ("GB","IRELAND"):continue
                 latest=max(latest or d,d);earliest=min(earliest or d,d)
-                h=v("horse");n=T.V.n(h)
+                h=v("horse");n=Identity.key(h)
                 if n not in wanted:continue
                 identity={"horse":h,"horse_id":v("horse_id"),"sire":v("sire"),"dam":v("dam")}
                 title=next((str(row.get(k) or "").strip() for k in titles if str(row.get(k) or "").strip()),"")
@@ -65,17 +65,17 @@ def source_index(T,source,active,cutoff,version,cache):
 
 def compare(T,index,active,db,ref,cutoff):
     wanted=C.defaultdict(list)
-    for a in active:wanted[T.V.n(a["horse"])].append(a)
+    for a in active:wanted[Identity.key(a["horse"])].append(a)
     refs=T.refmap(ref);matches=C.defaultdict(lambda:C.defaultdict(list))
     with sqlite3.connect(db) as c:
-        c.create_function("wanted",1,lambda s:int(T.V.n(s) in wanted),deterministic=True)
+        c.create_function("wanted",1,lambda s:int(Identity.key(s) in wanted),deterministic=True)
         for d,rid,n,hid,sire,dam,co,p,st,comment,rpr,ts,beaten in c.execute(
             """select r.race_date,r.id,u.horse_name,u.horse_source_id,u.sire,u.dam,r.course,
             u.finish_pos,u.outcome,u.race_comment,u.rpr,u.topspeed,u.beaten
             from historical_runs u join historical_races r on r.id=u.race_id
             where r.race_date<? and wanted(u.horse_name)=1""",(cutoff,)):
             if not T.eligible_ref(refs.get(rid)):continue
-            for a in wanted[T.V.n(n)]:
+            for a in wanted[Identity.key(n)]:
                 if T.E.exact(a,{"horse":n,"horse_id":hid,"sire":sire,"dam":dam}):
                     matches[str(a["horse_id"])][(d,T.venue(co))].append(
                         (rid,list(T.S.state({"position":p,"status":st})),
