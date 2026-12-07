@@ -142,6 +142,7 @@ def chronological_cached():
     def fresh(force=False):
         z=T.read(DATA/"racecards.json")
         if force or not z or now()-A.stamp(z["collected_at"])>D.timedelta(minutes=5):
+            print("RACECARD_REFRESH",flush=True)
             S.run([sys.executable,"collect-racecards.py"],check=True,timeout=150);z=T.read(DATA/"racecards.json")
         assert D.timedelta(0)<=now()-A.stamp(z["collected_at"])<D.timedelta(minutes=10)
         return z
@@ -261,11 +262,37 @@ def chronological_cached():
                 engine=P.Path("stage196-work/engine.py");txt=engine.read_text()
                 # Exact same restored, pre-target history across all families.
                 # Preserve the heavy prepared copies and immutable downloads.
-                txt=txt.replace(" shutil.copy2(persistent/view/f,p)"," if not p.exists():shutil.copy2(persistent/view/f,p)")
-                txt=txt.replace("hpr=W/'hpr.sqlite';shutil.copy2(ROOT/'stage239-work/hpr-candidate.sqlite',hpr)","hpr=W/'hpr.sqlite'\nif not hpr.exists():shutil.copy2(ROOT/'stage239-work/hpr-candidate.sqlite',hpr)")
+                assert txt.count(" shutil.copy2(persistent/view/f,p)")==1,"HISTORY_REUSE_ANCHOR_CHANGED"
+                txt=txt.replace(" shutil.copy2(persistent/view/f,p)"," if not p.exists():shutil.copy2(persistent/view/f,p);print(\"LOCAL_HISTORY_COPY\",str(p),flush=True)")
+                assert txt.count("hpr=W/'hpr.sqlite';shutil.copy2(ROOT/'stage239-work/hpr-candidate.sqlite',hpr)")==1,"HPR_REUSE_ANCHOR_CHANGED"
+                txt=txt.replace("hpr=W/'hpr.sqlite';shutil.copy2(ROOT/'stage239-work/hpr-candidate.sqlite',hpr)","hpr=W/'hpr.sqlite'\nif not hpr.exists():shutil.copy2(ROOT/'stage239-work/hpr-candidate.sqlite',hpr);print(\"LOCAL_HPR_COPY\",flush=True)")
                 txt=txt.replace("NOW()+dt.timedelta(minutes=10)","NOW()+dt.timedelta(minutes=2)")
-                txt=txt.replace(" dest.mkdir(parents=True,exist_ok=True);S.run(['gh','run','download'"," if (dest/'.download-complete').is_file():return\n dest.mkdir(parents=True,exist_ok=True);S.run(['gh','run','download'")
-                txt=txt.replace("check=True,timeout=1200)\ndef exactly(root,name):","check=True,timeout=1200)\n (dest/'.download-complete').touch()\ndef exactly(root,name):",1)
+                # Cache by immutable artifact identity, not family destination.
+                # G5 and G2/G3 use the same Stage109 artifact in different paths.
+                old_download="def download(run,name,dest):\n dest.mkdir(parents=True,exist_ok=True);S.run(['gh','run','download',str(run),'--repo',os.environ['GITHUB_REPOSITORY'],'--name',name,'--dir',str(dest)],check=True,timeout=1200)"
+                new_download="""def download(run,name,dest):
+ import hashlib
+ key=hashlib.sha256((str(run)+':'+name).encode()).hexdigest()
+ root=W/'immutable-artifacts';root.mkdir(exist_ok=True)
+ cached=root/key;marker=cached/'.download-complete'
+ if not marker.is_file():
+  temp=root/(key+'.partial')
+  shutil.rmtree(temp,ignore_errors=True);temp.mkdir()
+  try:
+   print('MODEL_ARTIFACT_DOWNLOAD',run,name,flush=True)
+   S.run(['gh','run','download',str(run),'--repo',os.environ['GITHUB_REPOSITORY'],'--name',name,'--dir',str(temp)],check=True,timeout=1200)
+   assert any(p.is_file() for p in temp.rglob('*')),'EMPTY_MODEL_ARTIFACT'
+   (temp/'.download-complete').write_text(str(run)+':'+name)
+   assert not cached.exists()
+   temp.rename(cached)
+  finally:shutil.rmtree(temp,ignore_errors=True)
+ else:print('MODEL_ARTIFACT_REUSED',run,name,flush=True)
+ assert marker.read_text()==str(run)+':'+name
+ if dest.is_symlink():assert dest.resolve()==cached.resolve()
+ elif dest.exists():raise RuntimeError('Unexpected artifact destination: '+str(dest))
+ else:dest.parent.mkdir(parents=True,exist_ok=True);dest.symlink_to(cached.resolve(),target_is_directory=True)"""
+                assert txt.count(old_download)==1,"DOWNLOAD_CACHE_ANCHOR_CHANGED"
+                txt=txt.replace(old_download,new_download,1)
                 # Child timeouts are enforced inside the original adapter
                 # runner too, so no orphan process can hold up the next group.
                 txt=txt.replace("timeout=7200)","timeout=600)")
@@ -319,7 +346,7 @@ def chronological_cached():
                     print("CACHED_FAMILY_HELD",group,repr(exc)[:350],flush=True)
             if rid not in cache:raise RuntimeError(errors.get(rid,"NO_VERIFIED_CACHED_RANKS"))
             race=cache[rid];assert race["source_model"]==model and race["alternate_status"]!="FALLBACK"
-            current=fresh(force=not aw);rr=fields(current).get(rid,[])
+            current=fresh();rr=fields(current).get(rid,[])
             assert rr and field_ok(rr) and clock(rr[0])>now()+D.timedelta(seconds=45)
             fp=PUBLISH.fingerprint(current)
             assert fp.get(rid)==batch_fps.get(rid),"DECLARATIONS_CHANGED_SINCE_SCORING"
