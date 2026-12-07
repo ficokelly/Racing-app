@@ -76,7 +76,9 @@ def link_candidates(db,ref,target,affected,old_slots):
     # relevant careers. Duplicate full fields require identical outcome signatures.
     refs=refmap(ref);old_links=C.defaultdict(list);careers=C.defaultdict(list);bad=C.defaultdict(list);count=C.Counter()
     ev=evidence();reviewed={(e['date'],venue(e['result']['course']),digest(sorted(states(e['result']['runners']).items()))) for e in ev.get('fields',[])}
-    abandoned={(e['date'],venue(e['course']),str(e['time'])) for e in ev.get('abandoned',[])}
+    # Abandoned evidence includes both race-specific and meeting-level records.
+    # The old unused time-keyed set crashed on valid meeting-level evidence.
+    # Exact exclusions are handled only by reviewed_unrun_fields below.
     unrun=reviewed_unrun_fields(target)
     known_abandoned={'kaggle-deltaromeo-ukie:2026-05-23:haydock:918561'}
     # Prior validated exact ties from today's Stage238B diagnostic. New tie fields
