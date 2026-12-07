@@ -408,11 +408,29 @@ def recover_fields(active,review_by_view,external,ev,cutoff):
             if relevant and not candidates[rid]:
                 opt,why=A.options(rid,groups,meta,DATA)
                 if opt and valid_field(opt[1]):candidates[rid].append(opt[1])
-                else:requests.append({'stage':'ARCHIVE_OR_SOURCE','race_id':rid,'date':d,'horses':[r['horse'] for r in relevant],'reasons':why})
+                else:
+                    # An empty options error list means no eligible complete
+                    # archive/public anchor was found, not successful recovery.
+                    reasons=list(why or [])
+                    if opt and not valid_field(opt[1]):reasons.append('CORROBORATED_FIELD_FAILED_VALIDATION')
+                    if matching:reasons.append('MATCHING_EXTERNAL_FIELD_FAILED_EXACT_VALIDATION')
+                    if not reasons:reasons.append('NO_CORROBORATING_COMPLETE_FIELD_OR_DECLARATION_ANCHOR')
+                    requests.append({'stage':'ARCHIVE_OR_SOURCE','race_id':rid,'date':d,'course':meta[rid][0][2],'horses':[r['horse'] for r in relevant],'reasons':reasons})
         for r in rows:
             # Rich exact actual provider field, no invented metadata.
             data,why=V.build_archive(r,{V.n(h['horse']):h for h in r.get('runners',[])},{})
             if data and valid_field(data) and any(E.exact(card,V.aid(x)) and E.expected(card,TARGET)==d for card in active for x in data[1]):candidates[data[0][0]].append(data)
+    # No selected horse/date may silently disappear from the repair report.
+    for view,review_rows in review_by_view.items():
+        for g in review_gaps(review_rows):
+            day=g.get('expected')
+            if day not in dates:continue
+            horse=g.get('horse')
+            card=next((x for x in active if x['horse_id']==g['horse_id']),None)
+            if not card:continue
+            matches=[rid for rid in groups if meta[rid][0][1]==day and any(E.exact(card,V.aid(x)) for x in A.source_field(groups,rid).get(V.n(horse),[]))]
+            if not matches and not any(E.exact(card,h) for r in external.get(day,[]) for h in r.get('runners',[])):
+                requests.append({'stage':'EXACT_SCOPE_OR_SOURCE_REVIEW','view':view,'date':day,'horse_id':g['horse_id'],'horses':[horse],'reasons':['NO_EXACT_ELIGIBLE_HISTORICAL_FIELD_CHECK_OVERSEAS_P2P_OR_IDENTITY']})
     for rid,options in candidates.items():
         unique={digest(x):x for x in options}
         if not unique:continue
