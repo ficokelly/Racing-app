@@ -357,6 +357,59 @@ def repair_reviewed_overlap(R,db,ref,e,r,data):
             rr,rows=T.get_full(c,rid)
             details.append({"race_id":rid,"course":rr[2],"reference":refs.get(rid),"rows":[{"horse":x[3],"id":x[2],"sire":x[17],"dam":x[18],"outcome":T.V.st(x)} for x in rows]})
         print("EXACT_OVERLAP_FIELD_READBACK",json.dumps({"date":d,"course":r["course"],"fields":details},default=str),flush=True)
+        # A distinct horse with the same base name can race elsewhere on
+        # the same date. Never waive a canonical-ID collision. Require exact
+        # reviewed identities, both different parents, different country
+        # suffixes, distinct canonical IDs and an independently reviewed
+        # race reference for the unrelated horse.
+        proofs=e.get("reviewed_distinct_name_collisions",[])
+        if proofs and collision:
+            distinct=True
+            verified=[]
+            for oldrid in sorted(collision):
+                rr,oldrows=T.get_full(c,oldrid)
+                refrow=refs.get(oldrid)
+                if T.venue(rr[2])==T.venue(race[2]) or not T.eligible_ref(refrow):
+                    distinct=False;break
+                for x in oldrows:
+                    n=T.V.n(x[3])
+                    if n not in names and str(x[2]) not in ids:continue
+                    y=source.get(n)
+                    if y is None or str(x[2]) in ids:
+                        distinct=False;break
+                    a,b=T.V.aid(x),T.V.aid(y)
+                    matched=[p for p in proofs if p.get("existing_race_id")==oldrid
+                             and str(p.get("existing_source_race_id"))==str(refrow.get("source_race_id"))
+                             and p.get("existing_course")==rr[2]
+                             and str(p.get("existing",{}).get("horse_id"))==str(x[2])
+                             and str(p.get("incoming",{}).get("horse_id"))==str(y[2])
+                             and Identity.exact(a,p["existing"]) and Identity.exact(b,p["incoming"])
+                             and Identity.pedigree_key(a)==Identity.pedigree_key(p["existing"])
+                             and Identity.pedigree_key(b)==Identity.pedigree_key(p["incoming"])
+                             and tuple(p.get("existing_outcome",[]))==T.V.st(x)
+                             and tuple(p.get("incoming_outcome",[]))==T.V.st(y)
+                             and len(W.sources(p))>=2]
+                    if (len(matched)!=1 or not str(x[2]).startswith("hrs_") or not str(y[2]).startswith("hrs_")
+                        or not Identity.pedigree_key(a) or not Identity.pedigree_key(b)
+                        or not Identity.conflict_value(a["horse"],b["horse"])
+                        or not all(Identity.conflict_value(a[k],b[k]) for k in ("sire","dam"))):
+                        distinct=False;break
+                    verified.append({"existing_race_id":oldrid,"existing":a,"incoming":b})
+                if not distinct:break
+            if distinct and verified:
+                rid=race[0]
+                if rid in refids or c.execute("select 1 from historical_races where id=?",(rid,)).fetchone():
+                    return "HELD_DISTINCT_NAME_RACE_ID_EXISTS"
+                c.execute("insert into historical_races values(?,?,?,?,?,?,?,?,?)",race)
+                c.executemany("insert into historical_runs values("+",".join("?" for _ in range(23))+")",runs)
+                rr,check=T.get_full(c,rid)
+                if len(check)!=len(exp) or {T.V.n(x[3]):T.V.st(x) for x in check}!=exp or any(not Identity.exact(T.V.aid(x),T.V.aid(source[T.V.n(x[3])])) for x in check):
+                    c.rollback();return "HELD_DISTINCT_NAME_READBACK"
+                assert c.execute("pragma quick_check").fetchone()==("ok",) and not c.execute("pragma foreign_key_check").fetchone()
+                c.commit()
+                T.V.write_refs(ref,columns,[{"stage2_race_id":rid,"date":d,"course":race[2],"race_type":race[3],"race_name":title,"region_scope":T.R.region(race[2]),"source_race_id":raw}])
+                print("DISTINCT_SAME_NAME_HORSES_VERIFIED",json.dumps(verified),flush=True)
+                return "ADDED_VERIFIED_DISTINCT_NAME_FIELD"
         if len(collision)!=1:return "HELD_MULTIPLE_OR_ABSENT_OVERLAPPING_FIELDS"
         rid=next(iter(collision)); oldrace,oldruns=T.get_full(c,rid)
         if T.venue(oldrace[2])!=T.venue(race[2]) or oldrace[1]!=d:return "HELD_OVERLAP_WRONG_EVENT"
