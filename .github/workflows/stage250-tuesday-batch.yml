@@ -85,7 +85,7 @@ jobs:
           jq -e '.target=="2026-12-08" and .monthly_source_audit=="ALL_RUNNERS_AUDITED_V135" and .production_changed==false' "$w/prior/summary.json" >/dev/null
           cp "$w/prior/checkpoint-manifest.json" "$w/evidence/manifest.json"
           cp "$w/prior/checkpoint-receipt.json" "$w/checkpoint-input-receipt.json"
-      - name: Install pinned dependencies and refresh declarations
+      - name: Install pinned dependencies; reuse verified declaration census
         timeout-minutes: 6
         run: |
           set -euo pipefail
@@ -93,7 +93,9 @@ jobs:
           python -m py_compile scripts/stage248_form_hpr.py scripts/stage249_recovery_queue.py
           python scripts/stage249_recovery_queue.py
           python scripts/stage250_exact_queue.py
-          timeout 150s python collect-racecards.py
+          # Historical-only repair does not require another live provider call.
+          # Reuse the preceding snapshot, or authenticate the checked-out card
+          # against the preceding census below. Final inputs require live refresh.
       - name: Restore encrypted history checkpoint (HPR unchanged)
         timeout-minutes: 30
         env:
@@ -130,10 +132,19 @@ jobs:
           T=R.T
           m=R.restore()
           ev=R.evidence()
-          z=T.read(R.DATA/"racecards.json")
+          prior_snapshot=R.W/"prior/historical-declaration-snapshot.json"
+          z=T.read(prior_snapshot) if prior_snapshot.is_file() else T.read(R.DATA/"racecards.json")
           stamp=D.datetime.fromisoformat(z["collected_at"].replace("Z","+00:00"))
-          assert 0<=(T.now()-stamp).total_seconds()<3600,"STALE_CARD"
-          active=[r for r in z["runners"] if r.get("date")==R.TARGET and T.active_runner(r)]
+          assert stamp.date().isoformat() in (R.PREV,R.TARGET) and stamp<=T.now(),"INVALID_HISTORICAL_SNAPSHOT_DATE"
+          prior_ids={str(r["horse_id"]) for r in T.read(R.W/"prior/shared-monthly-source-audit.json")}
+          candidates=[r for r in z["runners"] if r.get("date")==R.TARGET and str(r["horse_id"]) in prior_ids]
+          assert len(candidates)==len(prior_ids) and {str(r["horse_id"]) for r in candidates}==prior_ids,"RETAINED_CENSUS_MISSING_ID"
+          assert all(T.active_runner(r) for r in candidates),"RETAINED_CENSUS_STATUS_CONFLICT"
+          active=candidates
+          snapshot={**z,"runners":active}
+          # This is not a live declaration certificate and must not feed publication.
+          T.dump(R.OUT/"historical-declaration-snapshot.json",snapshot)
+          T.dump(R.OUT/"historical-declaration-source.json",{"mode":"PRIOR_VERIFIED_CENSUS","collected_at":z["collected_at"],"live_refresh_required":True,"runners":len(active),"source_run":int(os.environ["CHAIN_SOURCE_RUN"])})
           assert active and len({r["horse_id"] for r in active})==len(active),"TUESDAY_DECLARATIONS_UNAVAILABLE_OR_DUPLICATE"
           previous=T.grouped(T.read(R.DATA/"racecards-archive.json",{}).get("runners",[]),R.PREV)
           if not previous:previous=T.grouped(z["runners"],R.PREV)
@@ -159,6 +170,7 @@ jobs:
           identity=lambda h:[str(h.get(k)) for k in ("horse","sire","dam")]
           previous_identity=index.get("tuesday_identities",index.get("monday_identities",{}))
           delta_ids={hid for hid,h in cards.items() if hid not in old_ids or any(T.V.n(rr[hid]["horse"])!=T.V.n(h["horse"]) for rr in old_by_view.values()) or (hid in previous_identity and previous_identity[hid]!=identity(h))}
+          assert not delta_ids and set(cards)==old_ids,"RETAINED_CENSUS_IDENTITY_MISMATCH"
           removed=old_ids-set(cards)
           declaration_delta={"previous":len(old_ids),"current":len(cards),"removed":sorted(removed),"new_or_changed":sorted(delta_ids)}
           T.dump(R.OUT/"declaration-delta.json",declaration_delta)
@@ -364,7 +376,7 @@ jobs:
               work[v]=outstanding
               counts[v]={"audited":len(rows),"gap_horses":len({str(x["horse_id"]) for x in outstanding}),"status_counts":dict(C.Counter(x["status"] for x in rows))}
               T.dump(R.OUT/(v+"-form-review.json"),rows)
-          summary={"target":R.TARGET,"source_run":int(__import__('os').environ['CHAIN_SOURCE_RUN']),"status":"EXACT_DATE_BATCH_READBACK","races":len({r["race_id"] for r in active}),"active_runners":len(active),"meetings":dict(C.Counter(r.get("course") for r in active)),"counts":counts,"unique_gap_horses":len({str(x["horse_id"]) for rows in work.values() for x in rows}),"unique_horse_date_pairs":len({(str(x["horse_id"]),x.get("expected")) for rows in work.values() for x in rows}),"overlap":ov,"monthly_source_audit":"ALL_RUNNERS_AUDITED_V135","sunday_results":"VERIFIED_INTEGRATED","monday_results":"PENDING_COMPLETE_DAY_INTAKE","hpr":"NOT_RUN","score_ready":False,"production_changed":False}
+          summary={"target":R.TARGET,"source_run":int(__import__('os').environ['CHAIN_SOURCE_RUN']),"status":"EXACT_DATE_BATCH_READBACK","races":len({r["race_id"] for r in active}),"active_runners":len(active),"meetings":dict(C.Counter(r.get("course") for r in active)),"counts":counts,"unique_gap_horses":len({str(x["horse_id"]) for rows in work.values() for x in rows}),"unique_horse_date_pairs":len({(str(x["horse_id"]),x.get("expected")) for rows in work.values() for x in rows}),"overlap":ov,"monthly_source_audit":"ALL_RUNNERS_AUDITED_V135","sunday_results":"VERIFIED_INTEGRATED","monday_results":"PENDING_COMPLETE_DAY_INTAKE","hpr":"NOT_RUN","score_ready":False,"production_changed":False,"final_live_census_required":True}
           T.dump(R.OUT/"gap-worklist.json",work)
           T.dump(R.OUT/"summary.json",summary)
           print("TUESDAY_CENSUS",json.dumps(summary,default=str),flush=True)
