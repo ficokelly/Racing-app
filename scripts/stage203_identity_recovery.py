@@ -6,6 +6,7 @@ from scripts import stage201_recent_history as S
 from scripts import stage171_recent_history as M
 import stage108_model_g2 as G
 from scripts.rhp_runner_eligibility import eligibility
+from scripts import horse_identity_policy as Identity
 LEDGER=P.Path('data/stage203-identity')
 SOURCE='STAGE203_EXACT_PROVIDER_RESULT'
 
@@ -16,13 +17,8 @@ def val(x,*keys):
   v=x.get(k)
   if v is not None and v!='':return v
  return None
-def parent(x):return G.norm(x)
-def exact(a,b):
- if G.norm(a.get('horse'))!=G.norm(b.get('horse')):return False
- sameid=bool(a.get('horse_id') and a.get('horse_id')==b.get('horse_id'))
- pairs=[(parent(a.get(k)),parent(b.get(k))) for k in ('sire','dam')]
- if any(x and y and x!=y for x,y in pairs):return False
- return sameid or all(x and y and x==y for x,y in pairs)
+def parent(x):return Identity.key(x)
+def exact(a,b):return Identity.exact(a,b)
 def expected(r,target):
  try:
   n=int(r.get('last_run'));return (D.date.fromisoformat(target)-D.timedelta(days=n)).isoformat() if n>0 else None
@@ -34,13 +30,13 @@ def card(h):
  return dict(horse=val(h,'horse','horse_name','name'),horse_id=val(h,'horse_id','horse_source_id'),sire=h.get('sire'),dam=h.get('dam'))
 def scan(db,rows,target):
  hits=C.defaultdict(list);others=C.defaultdict(list); byname=C.defaultdict(list)
- for r in rows:byname[G.norm(r['horse'])].append(r)
+ for r in rows:byname[Identity.key(r['horse'])].append(r)
  with sqlite3.connect(db) as c:
-  c.create_function('wanted',1,lambda s:int(G.norm(s) in byname),deterministic=True)
+  c.create_function('wanted',1,lambda s:int(Identity.key(s) in byname),deterministic=True)
   for d,rid,rk,n,hid,sire,dam,pos,st,co in c.execute('select r.race_date,r.id,u.runner_key,u.horse_name,u.horse_source_id,u.sire,u.dam,u.finish_pos,u.outcome,r.course from historical_runs u join historical_races r on r.id=u.race_id where r.race_date<? and wanted(u.horse_name)=1',(target,)):
    if state({'position':pos,'status':st})[0] in ('NR','UNKNOWN'):continue
    h={'horse':n,'horse_id':hid,'sire':sire,'dam':dam};event={'date':d,'race_id':rid,'runner_key':rk,'course':co,**h}
-   for r in byname[G.norm(n)]:
+   for r in byname[Identity.key(n)]:
     (hits if exact(r,h) else others)[r['horse_id']].append(event)
  return hits,others
 def classify(rows,hits,others,target):
