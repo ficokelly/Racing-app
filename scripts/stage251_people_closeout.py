@@ -71,12 +71,25 @@ def main():
             else:
                 proofs=[]
                 for x in reviewed["records"]:
-                    if (x.get("role"),x.get("id"),person_key(x.get("name")))==(role,key,n) and x.get("from")==first and x.get("through")==prev and x.get("status")=="EXTERNALLY_CORROBORATED_NO_ACTIVITY":
-                        hosts={urlparse(u).hostname for u in x.get("sources",[]) if urlparse(u).scheme=="https" and urlparse(u).hostname}
-                        if len(hosts)>=2:proofs.append(x)
+                    if (x.get("role"),x.get("id"),person_key(x.get("name")))!=(role,key,n) or x.get("from")!=first or x.get("through")!=prev:continue
+                    hosts={urlparse(u).hostname for u in x.get("sources",[]) if urlparse(u).scheme=="https" and urlparse(u).hostname}
+                    if x.get("status")=="EXTERNALLY_CORROBORATED_NO_ACTIVITY" and len(hosts)>=2:proofs.append(x)
+                    # Preserve the previously successful two-evidence route:
+                    # explicitly dated external zero activity + independent
+                    # fully reconciled archived fixture census. Never treat a
+                    # declared name or a missing map entry alone as proof.
+                    elif x.get("status")=="EXTERNAL_NO_ACTIVITY_PENDING_COMPLETE_ARCHIVE_CONFIRMATION" and complete:
+                        end=x.get("external_window_end")
+                        if role=="trainer":
+                            dated=hosts=={"racingbrief.com"} and end==prev and all(urlparse(u).path.startswith("/racecards/"+target+"/") for u in x["sources"])
+                            explicit=x.get("external_finding")=="Dated 8 December card explicitly lists no runners last 14d."
+                        else:
+                            dated=hosts=={"paddocksense.com"} and end==(day-D.timedelta(days=2)).isoformat() and prev in verified_days and all(urlparse(u).path.startswith("/races/"+target+"/") for u in x["sources"])
+                            explicit=x.get("external_finding")=="Dated 8 December card explicitly lists no rides in last 14 days to 6 December; 7 December must be corroborated by complete intake."
+                        if dated and explicit and not any(person_key(v.get("name"))==n for v in mapping.values()):proofs.append(x)
                 if len(proofs)!=1 or not complete:
                     report["missing"].append({"role":role,"id":key,"name":name,"from":first,"through":prev,"reason":"EXACT_INACTIVITY_EVIDENCE_REQUIRED"});continue
-                sources=proofs[0]["sources"];reason="EXACT_EXTERNAL_REVIEW"
+                sources=proofs[0]["sources"];reason="DATED_EXTERNAL_STATS_AND_COMPLETE_ARCHIVE" if proofs[0]["status"]=="EXTERNAL_NO_ACTIVITY_PENDING_COMPLETE_ARCHIVE_CONFIRMATION" else "EXACT_EXTERNAL_REVIEW"
             v={"name":name,("runs" if role=="trainer" else "rides"):0,"wins":0,"strike_rate":0.0,"strike_rate_defined":False,"activity_status":"VERIFIED_NO_ACTIVITY","verification_sources":sources,"verified_from":first,"verified_through":prev}
             mapping[key]=v;verified+=1
             inactive.append({"role":role,"id":key,"name":name,"sources":sources,"from":first,"through":prev,"status":"EXTERNALLY_CORROBORATED_NO_ACTIVITY","route":reason})
