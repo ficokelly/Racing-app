@@ -4,6 +4,71 @@ No provider retry, no invented ID or pedigree, no bypass of complete-field gates
 import json
 from collections import defaultdict
 
+# Reuse the pinned-declaration identity method from Stage248's successful
+# 3 December recovery. These commits predate the relevant race off-times.
+PINNED_CARDS={
+ "2026-10-15":"2d15557f8e13ca9048799364b35ed7e840b8728f",
+ "2026-10-22":"164d73a03f3554fb9e06bb41875cebe862e9f8fe",
+ "2026-11-02":"77c6b4f598793e862d926e858a5653c32e1fbd31",
+ "2026-11-04":"28dfa6aafdba19f04d62df01eb69d8a0b0efa491",
+ "2026-11-07":"c480ca9b0c4f48332458e9b409215fb5b353b316",
+ "2026-11-21":"b3dd9cbae6384096be4efe47b1e4dfcfc05ad908",
+ "2026-11-22":"61d0aaf88d7ccc31b45f006ca2bee98206e12323",
+ "2026-11-23":"465cfa457ba85e033cb9bf2a5540002d2c363e03",
+}
+
+def pinned_cards(R, evidence, groups, meta, known):
+    import datetime as D, os, subprocess
+    from zoneinfo import ZoneInfo
+    T=R.T
+    snapshots={};reports=[]
+    for e,r,ids in evidence:
+        d=r["date"];commit=PINNED_CARDS.get(d)
+        if not commit:continue
+        if d not in snapshots:
+            try:
+                raw=subprocess.check_output(["gh","api","-H","Accept: application/vnd.github.raw+json",
+                    "repos/"+os.environ["GITHUB_REPOSITORY"]+"/contents/data/racecards.json?ref="+commit],text=True,timeout=60)
+                snapshots[d]=json.loads(raw)
+            except (OSError,ValueError,subprocess.SubprocessError) as exc:
+                snapshots[d]={}
+                reports.append({"date":d,"commit":commit,"status":"SNAPSHOT_UNAVAILABLE","error":type(exc).__name__})
+        doc=snapshots[d]
+        if not doc:continue
+        stamp=D.datetime.fromisoformat(doc["collected_at"].replace("Z","+00:00"))
+        exp=T.states(r["runners"]);fields=defaultdict(list)
+        for h in doc["runners"]:
+            if h.get("date")!=d or T.venue(h.get("course"))!=T.venue(r["course"]) or not h.get("race_id"):continue
+            off=D.datetime.fromisoformat(h["race_time"].replace("Z","+00:00"))
+            clock=off.astimezone(ZoneInfo("Europe/London")).strftime("%H:%M")
+            if clock==str(r["race_time"])[:5] and stamp<off:fields[h["race_id"]].append(h)
+        matches=[]
+        for field in fields.values():
+            by={T.V.n(h["horse"]):h for h in field}
+            if len(by)==len(field) and set(exp)<=set(by):matches.append(by)
+        # Exact source race: full starters and all already known outcomes
+        # must agree with the independent published result.
+        candidates=[]
+        for rid in groups:
+            if meta[rid][0][1]!=d or T.venue(meta[rid][0][2])!=T.venue(r["course"]):continue
+            source=T.A.source_field(groups,rid)
+            if set(source)!=set(exp):continue
+            if any(T.V.st(x)[0]!="UNKNOWN" and T.V.st(x)!=exp[n] for n,vv in source.items() for x in vv):continue
+            candidates.append(rid)
+        if len(matches)!=1 or len(candidates)!=1:
+            reports.append({"date":d,"course":r["course"],"off":r["race_time"],"commit":commit,"status":"HELD_NONUNIQUE_FIELD","declarations":len(matches),"source_fields":len(candidates)})
+            continue
+        by=matches[0];rid=candidates[0];source=T.A.source_field(groups,rid);updates=0;held=[]
+        for n,vv in source.items():
+            h=by[n];key=R.jumps_identity_key(h);hid=str(h.get("horse_id") or "")
+            if not key or not hid or not all(R.jumps_identity_key(T.V.aid(x))==key and (T.blank(x[2]) or str(x[2])==hid) for x in vv):
+                held.append(n);continue
+            known[key].add(hid);updates+=1
+        reports.append({"date":d,"course":r["course"],"off":r["race_time"],"commit":commit,"status":"VERIFIED_PREOFF_IDENTITIES","matched":updates,"starters":len(exp),"held":held})
+    print("STAGE249_PINNED_DECLARATIONS",json.dumps(reports),flush=True)
+    T.dump(R.OUT/"pinned-declaration-identity-review.json",reports)
+    return known
+
 def run(R,active,impact,ev,index,cards):
     T=R.T
     wanted={(d,hid) for d,ids in impact.items() for hid in ids}
@@ -22,7 +87,9 @@ def run(R,active,impact,ev,index,cards):
     groups,meta=R.dec4_source_field_cache(impact,cards,index)
     # This is the proven Sunday exact-field path, including unique name + both
     # parents lookup for missing IDs from verified private history.
-    groups,filled=R.jumps_fill_source_ids(groups,R.jumps_identity_index(active,groups))
+    known=R.jumps_identity_index(active,groups)
+    known=pinned_cards(R,evidence,groups,meta,known)
+    groups,filled=R.jumps_fill_source_ids(groups,known)
     print("STAGE249_REVIEWED_IDENTITY_IDS_FILLED",filled,flush=True)
     for e,r,ids in evidence:
         d=r["date"];exp=T.states(r["runners"])
