@@ -208,6 +208,58 @@ def repair_final_existing(R,db,ref,r,ids,cards,archive):
     print("FINAL_EXISTING_FIELD",d,target,status,flush=True)
     return status
 
+
+def reviewed_existing_identity(R,db,ref,e,r,ids,cards):
+    """Repair only a uniquely anchored existing runner with reviewed pedigree.
+    Never change results, nonblank conflicting IDs, or unrelated rows."""
+    import sqlite3
+    from scripts import recovery_validation_worklist as W
+    T=R.T
+    if e.get("reviewed_existing_identity") is not True or not W.complete_field(e):
+        return []
+    exp=T.states(r["runners"]); refs=T.refmap(ref)
+    raw=str(e.get("source_race_id") or "")
+    actions=[]
+    with sqlite3.connect(db) as c:
+        c.execute("pragma foreign_keys=ON")
+        for hid in sorted(ids):
+            card=cards[hid]; name=T.V.n(card["horse"]); key=archived_identity_key(T,card)
+            published=[h for h in r["runners"] if T.V.n(h["horse"])==name]
+            if len(published)!=1 or not key or archived_identity_key(T,published[0])!=key:
+                continue
+            hits=[]
+            for rid,co in c.execute("select id,course from historical_races where race_date=?",(r["date"],)):
+                rr=refs.get(rid)
+                if T.venue(co)!=T.venue(r["course"]) or not T.eligible_ref(rr):
+                    continue
+                full=T.get_full(c,rid)
+                if not full:continue
+                _,rows=full
+                starters=[x for x in rows if T.V.st(x)[0]!="NR"]
+                by={T.V.n(x[3]):x for x in starters}
+                exact_field=len(by)==len(starters) and {n:T.V.st(x) for n,x in by.items()}==exp
+                exact_reference=bool(raw and str(rr.get("source_race_id") or "").rsplit(":",1)[-1]==raw)
+                # A reviewed exact source race reference permits a single-run
+                # repair even if an unrelated runner prevents full-field equality.
+                if not (exact_field or exact_reference):continue
+                candidates=[x for x in starters if T.V.n(x[3])==name and archived_identity_key(T,T.V.aid(x))==key and T.V.st(x)==exp.get(name)]
+                if len(candidates)!=1:continue
+                x=candidates[0]
+                if not T.blank(x[2]) and str(x[2])!=str(hid):continue
+                if c.execute("select 1 from historical_runs where race_id=? and horse_source_id=? and runner_key<>?",(rid,hid,x[1])).fetchone():continue
+                hits.append((rid,x))
+            if len(hits)!=1:
+                actions.append({"horse_id":hid,"status":"HELD_NONUNIQUE_REVIEWED_EXISTING_IDENTITY","matches":len(hits)})
+                continue
+            rid,x=hits[0]
+            c.execute("update historical_runs set horse_source_id=?,sire=?,dam=? where race_id=? and runner_key=?",(hid,card["sire"],card["dam"],rid,x[1]))
+            check=c.execute("select * from historical_runs where race_id=? and runner_key=?",(rid,x[1])).fetchone()
+            assert T.E.exact(card,T.V.aid(check)) and T.V.st(check)==exp[name]
+            actions.append({"horse_id":hid,"race_id":rid,"status":"REPAIRED_REVIEWED_EXISTING_ID_AND_SUFFIX"})
+        assert c.execute("pragma quick_check").fetchone()==("ok",) and not c.execute("pragma foreign_key_check").fetchone()
+        c.commit()
+    return actions
+
 def run(R,active,impact,ev,index,cards):
     T=R.T
     wanted={(d,hid) for d,ids in impact.items() for hid in ids}
@@ -286,6 +338,7 @@ def run(R,active,impact,ev,index,cards):
             unique={T.digest(x):x for x in matches}
             for v in T.VIEWS:
                 db=R.DB/v/"candidate.sqlite";ref=R.DB/v/"candidate-reference.csv"
+                actions.extend({"view":v,"date":d,"course":r["course"],"route":"REVIEWED_EXISTING_IDENTITY",**x} for x in reviewed_existing_identity(R,db,ref,e,r,ids,cards))
                 final_status=repair_final_existing(R,db,ref,r,ids,cards,confirmed.get((d,T.venue(r["course"]),T.off(r))))
                 if final_status!="NOT_APPLICABLE":
                     actions.append({"view":v,"date":d,"course":r["course"],"route":"FINAL_EXACT_EXISTING_FIELD","status":final_status})
