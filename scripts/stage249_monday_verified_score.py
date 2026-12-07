@@ -4,6 +4,7 @@ T=R.T
 from scripts import stage239_trial_publish as PUBLISH, stage239_trial_score as Q
 from scripts import stage242_combined_14d as A
 from scripts import stage246nh_priority as N, stage246nl_targeted as NL
+from scripts.form_person_aliases import person_key
 W,DB,OUT,DATA=R.W,R.DB,R.OUT,R.DATA
 DAY=R.TARGET
 MEETING=os.environ["JUMPS_MEETING"]
@@ -129,13 +130,13 @@ def chronological_cached():
         for h in rr:
             out[h["horse_id"]]={}
             for role in ("trainer","jockey"):
-                pid=h.get(role+"_id");key=(role,str(pid or "name:"+A.norm(h.get(role))),people["as_of"],14)
+                pid=h.get(role+"_id");key=(role,str(pid or "name:"+person_key(h.get(role))),people["as_of"],14)
                 if key not in person_cache:
-                    mapping=period[role+"s"];person_cache[key]=(mapping.get(str(pid)) if pid else None) or mapping.get("name:"+A.norm(h.get(role)))
+                    mapping=period[role+"s"];person_cache[key]=(mapping.get(str(pid)) if pid else None) or mapping.get("name:"+person_key(h.get(role)))
                 p=person_cache[key]
                 if p is not None:
                     n=p.get("runs" if role=="trainer" else "rides");w=p.get("wins");sr=p.get("strike_rate")
-                    if A.norm(p.get("name"))!=A.norm(h.get(role)) or not isinstance(n,int) or not isinstance(w,int) or not 0<=w<=n or not isinstance(sr,(int,float)) or abs(sr-(100*w/n if n else 0))>0.11:p=None
+                    if person_key(p.get("name"))!=person_key(h.get(role)) or not isinstance(n,int) or not isinstance(w,int) or not 0<=w<=n or not isinstance(sr,(int,float)) or abs(sr-(100*w/n if n else 0))>0.11:p=None
                 out[h["horse_id"]][role]=p
         return out
     def fresh(force=False):
