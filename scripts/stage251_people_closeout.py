@@ -56,11 +56,13 @@ def main():
         for key,name in declared.items():
             n=person_key(name);v=mapping.get(key) or mapping.get("name:"+n)
             if not v:
-                same=[x for x in mapping.values() if person_key(x.get("name"))==n]
+                same=list({json.dumps(x,sort_keys=True):x for x in mapping.values() if person_key(x.get("name"))==n}.values())
                 if len(same)==1:v=same[0]
                 elif same:report["invalid"].append({"role":role,"id":key,"name":name,"reason":"AMBIGUOUS_EXISTING_NAME"});continue
             if v is not None:
-                if valid(role,v,name):verified+=1
+                if valid(role,v,name):
+                    # Make the exact declared ID resolvable by the scorer too.
+                    mapping[key]=v;verified+=1
                 else:report["invalid"].append({"role":role,"id":key,"name":name,"reason":"INVALID_PERSON_RECORD","record":v})
                 continue
             proof=old.get((role,key))
