@@ -457,8 +457,8 @@ def jumps_source_self_test():
 
 def jumps_identity_key(h):
     # IDs may be recovered only from the same name AND both exact parents.
-    key=(T.V.n(h.get("horse")),T.E.parent(h.get("sire")),T.E.parent(h.get("dam")))
-    return key if all(key) else None
+    from scripts import horse_identity_policy as Identity
+    return Identity.pedigree_key(h)
 
 def jumps_identity_index(active,groups):
     names={T.I.normname(row[3]) for gg in groups.values() for vv in gg.values() for row in vv if T.blank(row[2]) and jumps_identity_key(T.V.aid(row))}
