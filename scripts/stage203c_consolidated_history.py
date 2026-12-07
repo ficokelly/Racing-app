@@ -5,13 +5,14 @@ import stage4_match_all_recurring_races as R
 import stage108_model_g2 as G
 from scripts import stage201_recent_history as S, stage203_identity_recovery as E, stage171_recent_history as M
 from scripts.rhp_runner_eligibility import eligibility
+from scripts import horse_identity_policy as Identity
 ROOT=P.Path('data'); LEDGER=ROOT/'stage203c-history'; SOURCE='STAGE203C_CORROBORATED_HISTORY'
 def digest(x):return hashlib.sha256(json.dumps(x,sort_keys=True,ensure_ascii=False,separators=(',',':')).encode()).hexdigest()
 def dump(p,x):p.parent.mkdir(parents=True,exist_ok=True);p.write_text(json.dumps(x,indent=2,ensure_ascii=False,sort_keys=True)+'\n')
 def n(x):return G.norm(x)
 def st(x):return S.state({'position':x[7],'status':x[8]})
 def aid(x):return {'horse':x[3],'horse_id':x[2],'sire':x[17],'dam':x[18]}
-def conflict(a,b):return any(n(a.get(k)) and n(b.get(k)) and n(a[k])!=n(b[k]) for k in ('sire','dam'))
+def conflict(a,b):return Identity.conflict(a,b)
 def blank(v):return v is None or v==''
 def num(v):return I.number(v)
 def load_source(src,dates):
