@@ -462,10 +462,16 @@ def jumps_identity_key(h):
 
 def jumps_identity_index(active,groups):
     names={T.I.normname(row[3]) for gg in groups.values() for vv in gg.values() for row in vv if T.blank(row[2]) and jumps_identity_key(T.V.aid(row))}
-    index=C.defaultdict(set)
-    def add(h):
-        key=jumps_identity_key(h)
-        if key and h.get("horse_id"):index[key].add(str(h["horse_id"]))
+    class ProfileIndex(C.defaultdict):
+        def __init__(self):
+            super().__init__(set);self.profiles=C.defaultdict(list)
+        def add_profile(self,h):
+            key=jumps_identity_key(h)
+            if key and h.get("horse_id"):
+                hid=str(h["horse_id"])
+                self[key].add(hid);self.profiles[hid].append(dict(h))
+    index=ProfileIndex()
+    def add(h):index.add_profile(h)
     for h in active:add(h)
     for view in T.VIEWS:
         db=DB/view/"candidate.sqlite";refs=T.refmap(DB/view/"candidate-reference.csv")
@@ -486,7 +492,13 @@ def jumps_fill_source_ids(groups,index):
                 row=list(original)
                 ids=index.get(jumps_identity_key(T.V.aid(row)),set())
                 if T.blank(row[2]) and len(ids)==1:
-                    row[2]=next(iter(ids));row[1]="id:"+row[2];filled+=1
+                    hid=next(iter(ids))
+                    # The normalised key is a candidate lookup, not proof.
+                    # Retain explicit country checks against every known profile.
+                    profiles=getattr(index,"profiles",{}).get(hid,[])
+                    if hasattr(index,"profiles") and (not profiles or not any(T.E.exact(T.V.aid(row),p) for p in profiles) or any(T.E.Identity.conflict_value(T.V.aid(row).get(k),p.get(k)) for p in profiles for k in ("horse","sire","dam"))):
+                        rows.append(row);continue
+                    row[2]=hid;row[1]="id:"+row[2];filled+=1
                 rows.append(row)
             out[rid][key]=rows
     return out,filled
