@@ -69,6 +69,98 @@ def pinned_cards(R, evidence, groups, meta, known):
     T.dump(R.OUT/"pinned-declaration-identity-review.json",reports)
     return known
 
+def archive_identity_fields(R,evidence,groups,meta,known):
+    """Use retained official result archives, independently checked against full published fields.
+    No name-only joins and no live provider calls."""
+    T=R.T
+    confirmed={}
+    for e,r,ids in evidence:
+        d=r["date"]
+        if d not in ("2026-10-08","2026-10-15","2026-11-07"):continue
+        archived=T.read(R.DATA/"racing-results"/(d+".json"),{})
+        exp=T.states(r["runners"])
+        options=[]
+        for a in archived.get("results",[]):
+            if a.get("date")!=d or T.venue(a.get("course"))!=T.venue(r["course"]):continue
+            if T.off(a)!=T.off(r):continue
+            rows=[h for h in a.get("runners",[]) if T.S.state(h)[0]!="NR"]
+            by={T.V.n(h.get("horse")):h for h in rows}
+            if len(by)!=len(rows) or T.states(rows)!=exp:continue
+            if not all(R.jumps_identity_key(h) and h.get("horse_id") for h in rows):continue
+            if len({h["horse_id"] for h in rows})!=len(rows):continue
+            options.append(by)
+        if len(options)!=1:
+            print("FINAL_ARCHIVE_IDENTITY_HELD",d,r["course"],len(options),flush=True)
+            continue
+        by=options[0]
+        # Corroborate the exact source field and outcomes; reject contradictory
+        # nonblank IDs or parents. The archive is independent of Kaggle.
+        candidates=[]
+        for rid in groups:
+            if meta[rid][0][1]!=d or T.venue(meta[rid][0][2])!=T.venue(r["course"]):continue
+            source=T.A.source_field(groups,rid)
+            if set(source)!=set(exp):continue
+            if any(T.V.st(x)[0]!="UNKNOWN" and T.V.st(x)!=exp[n] for n,vv in source.items() for x in vv):continue
+            if any(R.jumps_identity_key(T.V.aid(x))!=R.jumps_identity_key(by[n]) or (not T.blank(x[2]) and str(x[2])!=str(by[n]["horse_id"])) for n,vv in source.items() for x in vv):continue
+            candidates.append(rid)
+        if len(candidates)!=1:
+            print("FINAL_ARCHIVE_SOURCE_MATCH_HELD",d,r["course"],len(candidates),flush=True)
+            continue
+        for h in by.values():known[R.jumps_identity_key(h)].add(str(h["horse_id"]))
+        confirmed[(d,T.venue(r["course"]),T.off(r))]=by
+        print("FINAL_ARCHIVE_FULL_FIELD_IDENTITIES",d,r["course"],len(by),flush=True)
+    return confirmed
+
+def repair_final_existing(R,db,ref,r,ids,cards,archive):
+    """Exact, narrowly scoped fixes for the two known existing-row blockers."""
+    import sqlite3,re
+    T=R.T
+    d=r["date"];venue=T.venue(r["course"])
+    if (d,venue) not in (("2025-02-17","wolverhamptonaw"),("2026-11-07","uttoxeter")) and not (d=="2025-02-17" and venue==T.venue("Wolverhampton (AW)")):return "NOT_APPLICABLE"
+    target="Fast Society" if d=="2025-02-17" else "Minniemum"
+    wanted=[cards[h] for h in ids if T.V.n(cards[h]["horse"])==T.V.n(target)]
+    if len(wanted)!=1:return "NOT_APPLICABLE"
+    card=wanted[0];name=T.V.n(target);exp=T.states(r["runners"])
+    def parent(v):
+        return T.E.parent(re.sub(r"\\s+(?:GB|IRE|FR|USA|GER|JPN|CAN|AUS)$","",str(v or ""),flags=re.I))
+    refs=T.refmap(ref);fields,refids=T.V.refs(ref)
+    with sqlite3.connect(db) as c:
+        candidates=[]
+        for rid,co in c.execute("select id,course from historical_races where race_date=?",(d,)):
+            if T.venue(co)!=venue:continue
+            race,rows=T.get_full(c,rid)
+            by={T.V.n(x[3]):x for x in rows if T.V.st(x)[0]!="NR"}
+            if len(by)!=len(rows) or set(by)!=set(exp) or any(T.V.st(x)!=exp[n] for n,x in by.items()):continue
+            candidates.append((rid,race,by))
+        if len(candidates)!=1:return "HELD_FINAL_NONUNIQUE_EXISTING_FIELD"
+        rid,race,by=candidates[0];x=by[name]
+        if d=="2025-02-17":
+            # Irish Racing independently confirms Fast Company / The Singing
+            # Hills (GB), fifth in this exact complete result. Legacy row has
+            # blank ID and an unparenthesized country suffix on the dam.
+            if rid!="kaggle-deltaromeo-ukie:2025-02-17:wolverhampton_aw:886397" or not T.eligible_ref(refs.get(rid)):return "HELD_FAST_SOCIETY_SCOPE"
+            if not all(parent(x[i]) and parent(x[i])==parent(card[k]) for i,k in ((17,"sire"),(18,"dam"))):return "HELD_FAST_SOCIETY_PEDIGREE"
+            if T.E.parent(card["sire"])!=T.E.parent("Fast Company") or T.E.parent(card["dam"])!=T.E.parent("The Singing Hills"):return "HELD_FAST_SOCIETY_EXTERNAL_PEDIGREE"
+            if not T.blank(x[2]) and str(x[2])!=str(card["horse_id"]):return "HELD_FAST_SOCIETY_ID_CONFLICT"
+            if c.execute("select 1 from historical_runs where race_id=? and horse_source_id=? and runner_key<>?",(rid,card["horse_id"],x[1])).fetchone():return "HELD_FAST_SOCIETY_DUPLICATE"
+            c.execute("update historical_runs set horse_source_id=?,sire=?,dam=? where race_id=? and runner_key=?",(card["horse_id"],card["sire"],card["dam"],rid,x[1]))
+            status="REPAIRED_FAST_SOCIETY_VERIFIED_ID_AND_COUNTRY_SUFFIX"
+        else:
+            # Complete independent result, archived identities and known exact
+            # Rules chase establish the missing reference for the existing race.
+            if rid!="STAGE65L|2026-11-07|uttoxeter|1430" or not archive or not T.E.exact(card,T.V.aid(x)):return "HELD_MINNIEMUM_IDENTITY"
+            if set(archive)!=set(by) or any(not T.E.exact(archive[n],T.V.aid(y)) or T.V.conflict(archive[n],T.V.aid(y)) for n,y in by.items()):return "HELD_MINNIEMUM_FIELD_IDENTITY"
+            if rid in refids:return "MINNIEMUM_REFERENCE_ALREADY_PRESENT" if T.eligible_ref(refs.get(rid)) else "HELD_MINNIEMUM_REFERENCE_CONFLICT"
+            if T.R.region(race[2])!="GB":return "HELD_MINNIEMUM_REGION"
+            # Preserve the existing race and all outcomes; only register its
+            # independently verified licensed race reference, avoiding duplicates.
+            T.V.write_refs(ref,fields,[dict(stage2_race_id=rid,date=d,course=race[2],race_type="Chase",race_name=r["race_name"],region_scope="GB",source_race_id="947491")])
+            status="REPAIRED_MINNIEMUM_MISSING_LICENSED_RACE_REFERENCE"
+        assert c.execute("pragma quick_check").fetchone()==("ok",) and not c.execute("pragma foreign_key_check").fetchone()
+        c.commit()
+    print("FINAL_EXISTING_FIELD",d,target,status,flush=True)
+    return status
+
 def run(R,active,impact,ev,index,cards):
     T=R.T
     wanted={(d,hid) for d,ids in impact.items() for hid in ids}
@@ -89,6 +181,7 @@ def run(R,active,impact,ev,index,cards):
     # parents lookup for missing IDs from verified private history.
     known=R.jumps_identity_index(active,groups)
     known=pinned_cards(R,evidence,groups,meta,known)
+    confirmed=archive_identity_fields(R,evidence,groups,meta,known)
     groups,filled=R.jumps_fill_source_ids(groups,known)
     print("STAGE249_REVIEWED_IDENTITY_IDS_FILLED",filled,flush=True)
     for e,r,ids in evidence:
@@ -146,6 +239,9 @@ def run(R,active,impact,ev,index,cards):
             unique={T.digest(x):x for x in matches}
             for v in T.VIEWS:
                 db=R.DB/v/"candidate.sqlite";ref=R.DB/v/"candidate-reference.csv"
+                final_status=repair_final_existing(R,db,ref,r,ids,cards,confirmed.get((d,T.venue(r["course"]),T.off(r))))
+                if final_status!="NOT_APPLICABLE":
+                    actions.append({"view":v,"date":d,"course":r["course"],"route":"FINAL_EXACT_EXISTING_FIELD","status":final_status})
                 status=T.repair_existing_verified_field(db,ref,r)
                 if status in ("ALREADY_PRESENT","NO_EXISTING_EXACT_FIELD"):
                     # Explain why a seemingly present race still fails the
