@@ -49,7 +49,7 @@ def run(R,active,index):
                     source,diffs=T.V.merge_values(vv);race,md=T.V.merge_values(meta)
                     if set(md)&{0,1,2,3,9,10} or set(diffs)&{0,2,3,4,7,8,17,18} or not all(identity(card,T.V.aid(x)) for x in vv) or len({T.V.st(x) for x in vv})!=1 or T.V.st(source)[0] in ("UNKNOWN","NR"):
                         action["status"]="SOURCE_IDENTITY_OR_OUTCOME_CONFLICT";continue
-                    if race[1]!=day or T.venue(race[2])!=course or rawid(race[10])!=raw or not race[9] or "pointtopoint" in T.V.n(str(race[9])+" "+str(race[3])) or T.R.region(race[2]) not in ("GB","IRELAND"):
+                    if race[1]!=day or T.venue(race[2])!=course or rawid(race[10])!=raw or R.rules_scope(race[1],race[2],race[3],race[9],race[10])!="RULES":
                         action["status"]="SOURCE_SCOPE_CONFLICT";continue
                     # Exact source race ID or verified reference to that ID,
                     # not a date-and-name guess. Search all same-day candidates.
