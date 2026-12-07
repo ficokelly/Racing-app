@@ -119,7 +119,31 @@ class Controller:
             p=self.download(r,"stage248-intake-"+RESULT_DAY);s=self.read(p,"state.json")
             if complete_intake(s,RESULT_DAY):return r
         return None
+    def retry_transient(self,stage,r):
+        # A known infrastructure failure can be retried once; a data or
+        # authorization failure requires a different, reviewed repair route.
+        if r.get("run_attempt")!=1 or r.get("conclusion")!="failure":return False
+        jobs=self.api(f"actions/runs/{r['id']}/jobs")["jobs"]
+        failed=[s["name"] for j in jobs for s in j.get("steps",[]) if s.get("conclusion")=="failure"]
+        if failed and all(x in ("Set up job","Run actions/checkout@v4","Run actions/setup-python@v5") for x in failed):
+            self.gh("api","--method","POST",f"repos/{self.repo}/actions/runs/{r['id']}/rerun-failed-jobs")
+            self.report("BOUNDED_INFRASTRUCTURE_RETRY",stage=stage,run_id=r["id"]);return True
+        if stage=="FINAL_INPUTS":
+            names={x["name"] for x in self.artifacts(r) if not x["expired"]}
+            if FINAL+"-"+TARGET in names:
+                p=self.download(r,FINAL+"-"+TARGET)
+                if (p/"racecard-cooldown.json").is_file():
+                    q=self.read(p,"racecard-cooldown.json")
+                    assert q["status"]=="DECLARATION_REFRESH_DEFERRED_429" and q["target"]==TARGET and str(q["run_id"])==str(r["id"])
+                    due=stamp(q["retry_after"])
+                    if self.now>=due:
+                        self.gh("api","--method","POST",f"repos/{self.repo}/actions/runs/{r['id']}/rerun-failed-jobs")
+                        self.report("BOUNDED_DECLARATION_COOLDOWN_RETRY",run_id=r["id"],retry_after=due.isoformat())
+                    else:self.report("DECLARATION_COOLDOWN",run_id=r["id"],retry_after=due.isoformat())
+                    return True
+        return False
     def review(self,stage,r,**extra):
+        if self.retry_transient(stage,r):return
         self.report(stage+"_REVIEW_REQUIRED",run_id=r["id"],conclusion=r.get("conclusion"),url=r.get("html_url"),**extra)
     def execute(self):
         if not in_window(self.now):
@@ -143,9 +167,12 @@ class Controller:
                 self.review("ROLLING_RECOVERY",r);return
             names={x["name"] for x in self.artifacts(r) if not x["expired"]}
             if SESSION+"-"+TARGET in names:session=r;break
-        if not session:
+        if not session and form_clear(astate):
+            session=a;sp,ss=ap,astate
+        elif not session:
             self.dispatch(SESSION,target_day=TARGET,source_run=a["id"]);return
-        sp,ss=self.checkpoint(session,SESSION)
+        else:
+            sp,ss=self.checkpoint(session,SESSION)
         if not form_clear(ss):
             batch=self.read(sp,"batch-actions.json")
             changed=[f for f in self.changed(session["head_sha"]) if EVIDENCE_PATTERN.fullmatch(f) and "people-inactivity" not in f and "official-results" not in f]
