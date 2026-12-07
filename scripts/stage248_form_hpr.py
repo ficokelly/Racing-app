@@ -45,6 +45,9 @@ SATURDAY_RULES_REVIEW={
     # Exact IDs only; genuine point-to-point races remain excluded.
     "893449": ("2025-04-21", "Cork", "IRELAND", "NH Flat"),
     "893450": ("2025-04-21", "Cork", "IRELAND", "NH Flat"),
+    # Independently corroborated licensed Rules races; exact source IDs only.
+    "942175": ("2026-10-07", "Sedgefield", "GB", "Chase"),
+    "780909": ("2021-03-24", "Tipperary", "IRELAND", "NH Flat"),
 }
 original_eligible_ref=T.eligible_ref
 def rules_eligible_ref(r):
@@ -85,6 +88,21 @@ def exact_valid_field(data):
         return prior_valid_field((race,rows,"Verified Exeter handicap hurdle",raw))
     return False
 T.valid_field=exact_valid_field
+
+# Persist the same narrowly reviewed title exception across recovery and HPR.
+_prior_monday_valid=T.valid_field
+def monday_reviewed_rules_field(data):
+    if _prior_monday_valid(data):return True
+    race,rows,title,raw=data
+    source=str(raw).rsplit(":",1)[-1]
+    reviewed={"942175":("2026-10-07","Sedgefield","chase"),"780909":("2021-03-24","Tipperary","nhflat")}.get(source)
+    if not reviewed:return False
+    day,course,kind=reviewed
+    kinds={"chase":{"chase","steeplechase"},"nhflat":{"nhflat","nationalhuntflat","nhf"}}
+    if race[1]!=day or T.venue(race[2])!=T.venue(course) or T.V.n(race[3]).lower() not in kinds[kind]:return False
+    if "pointtopoint" not in T.V.n(title).lower():return False
+    return _prior_monday_valid((race,rows,"Verified licensed Rules race",raw))
+T.valid_field=monday_reviewed_rules_field
 
 T.EVIDENCE=T.W/"stage248-evidence.json"
 W,DB,OUT,DATA=T.W,T.DB,T.REPORT,T.DATA
