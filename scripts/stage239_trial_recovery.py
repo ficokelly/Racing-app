@@ -116,24 +116,31 @@ def fetch_external(dates,cache):
                 q['external_verification']={'source':'PuntersEdge documented final full field','source_race_id':r.get('race_id'),'full_field_confirmed':True}
                 out[q['date']].append(q)
     return out,errors
+# Historical-results access is a persistent capability decision, not a date
+# or worker retry decision. Both routes returned HTTP 401 in Stage250 batch 1
+# (47822048783), after earlier access denials. Re-enable only by a reviewed code
+# change following verified entitlement/access; no daily probe or env override.
+HISTORICAL_RACING_API_ACCESS_VERIFIED = False
+
 def fetch_racing_api(dates,active,review):
-    # Authorized provider first; standard-result access can be unavailable on
-    # the current plan. A 401/403 disables that route, never bypasses it.
+    if not HISTORICAL_RACING_API_ACCESS_VERIFIED:
+        return C.defaultdict(list),[{'source':'The Racing API','error':'HISTORICAL_ACCESS_DISABLED_KNOWN_DENIAL','scope':'authenticated historical results and horse results'}]
     import requests
     user=os.environ.get('RACING_API_USERNAME');pw=os.environ.get('RACING_API_PASSWORD')
-    found=C.defaultdict(list);errors=[];disabled=set();calls=0
+    found=C.defaultdict(list);errors=[];disabled=set();calls=0;access_denied=False
     if not user or not pw:return found,[{'source':'The Racing API','error':'NO_CREDENTIAL'}]
     session=requests.Session();session.auth=(user,pw)
     def get(path,params=None):
-        nonlocal calls
+        nonlocal calls,access_denied
         family=path.split('/')[2]
-        if family in disabled or calls>=48:return None
+        if access_denied or family in disabled or calls>=48:return None
         calls+=1
         try:
             q=session.get('https://api.theracingapi.com'+path,params=params,timeout=25)
             if q.status_code!=200:
                 errors.append({'source':'The Racing API','endpoint':family,'http':q.status_code})
-                if q.status_code in (401,402,403,429):disabled.add(family)
+                if q.status_code in (401,402,403,406):access_denied=True
+                if q.status_code==429 or 500<=q.status_code<=599:disabled.add(family)
                 return None
             return q.json()
         except (requests.RequestException,ValueError) as e:
