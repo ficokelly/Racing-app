@@ -10,7 +10,7 @@ concurrency:
 jobs:
   recover:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 150
     env:
       GH_TOKEN: ${{ github.token }}
       PYTHONPATH: .:scripts
@@ -140,8 +140,8 @@ jobs:
           T.dump(R.OUT/"monday-integration-readback.json",{"verified_fields":len(merged),"source_run":47939394376,"actions":merged,"hpr":"UNCHANGED"})
           print("MONDAY_BASELINE_VERIFIED",len(merged),flush=True)
           PY
-      - name: Audit Wednesday declarations and exact career gaps in both views once
-        timeout-minutes: 40
+      - name: Import full retained V135 careers and audit Wednesday declarations once
+        timeout-minutes: 85
         env:
           HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
         run: |
@@ -177,7 +177,28 @@ jobs:
           index=R.Monthly.source_index(T,src,active,R.PREV,version,R.DB/"stage248-monthly-source-index.json")
           index["tuesday_identities"]={str(h["horse_id"]):[str(h.get(k)) for k in ("horse","sire","dam")] for h in active}
           T.dump(R.DB/"stage248-monthly-source-index.json",index)
-          monthly=R.monthly_compare(active,index)
+          # Complete the full monthly import in the same runner that already
+          # restored V135; never decrypt the monthly archive again merely to
+          # move from the initial index to the career and individual passes.
+          from scripts import stage250_career_import as CI, stage250_individual_import as IR
+          from scripts import horse_identity_policy as Identity, rules_race_scope as Scope
+          Identity.selftest();Scope.selftest()
+          monthly,imported=CI.run(R,active,src,index)
+          assert imported["source_index"]==index["key"] and imported["declared_horses"]==len(active)
+          updates=IR.canonicalize_verified_runs(R,active)
+          normalization={"policy":Identity.POLICY_VERSION,"target":R.TARGET,"horses_in_scope":len(active),"updated_rows":len(updates),"hpr_ledger_keys_changed":False}
+          T.dump(R.DB/"verified-identity-policy-receipt.json",normalization)
+          T.dump(R.OUT/"verified-identity-policy-receipt.json",normalization)
+          monthly,individual=IR.run(R,active,index)
+          if any(x["missing_starts"] for rr in monthly.values() for x in rr):
+              repairs=R.jumps_monthly_merge(active,monthly,src,135,bulk_index=index)
+              monthly=R.monthly_compare(active,index)
+              individual["complete_field_actions"]=dict(C.Counter(x["view"]+":"+x["status"] for x in repairs))
+              individual["after_complete_field_pass"]={v:R.Monthly.summary(rr) for v,rr in monthly.items()}
+          T.dump(R.DB/"individual-import-receipt.json",individual)
+          T.dump(R.OUT/"individual-import-receipt.json",individual)
+          T.dump(R.OUT/"kaggle-bulk-receipt.json",{"status":"VERIFIED_CENSUS_BULK_MERGE_READBACK","after_unique_features":imported["after_unique_features"]})
+          before=R.reviews(active,ov,ev)
           impact=Q.impact_dates(before,monthly,R.PREV,R.gap)
           tasks=R.monthly_tasks(copy.deepcopy(before),monthly)
           reviews=R.monthly_gate(copy.deepcopy(before),monthly)
@@ -221,6 +242,7 @@ jobs:
               T.dump(R.OUT/(v+"-form-review.json"),rows)
           summary={"target":R.TARGET,"source_run":int(os.environ["BASELINE_RUN"]),"status":"MONTHLY_CAREER_AUDIT_READBACK","races":len({r["race_id"] for r in active}),"active_runners":len(active),"meetings":dict(C.Counter(r.get("course") for r in active)),"counts":counts,"unique_gap_horses":len({str(x["horse_id"]) for rows in work.values() for x in rows}),"unique_horse_date_pairs":len({(str(x["horse_id"]),x.get("expected")) for rows in work.values() for x in rows}),"overlap":ov,"monthly_source_audit":"ALL_RUNNERS_AUDITED_V135","monday_results":"VERIFIED_INTEGRATED","tuesday_results":"PENDING_COMPLETE_DAY_INTAKE","queue_schema":"stage249-finite-v2","eligible_historical_dates":sorted(impact),"fresh_declarations":True,"final_live_census_required":True,"hpr":"NOT_RUN","score_ready":False,"production_changed":False}
           T.dump(R.OUT/"gap-worklist.json",work)
+          summary.update(kaggle_full_career_import=imported["status"],kaggle_individual_import=individual["status"],kaggle_bulk_integration="VERIFIED_CENSUS_BULK_MERGE_READBACK",race_scope_policy=index["scope_policy"],kaggle_bulk_feature_tasks_remaining=len({(str(h["horse_id"]),x["date"],str(x["source_race_id"]),k) for rows in monthly.values() for h in rows for x in h["richer_source_fields"] for k in x["fields"]}))
           T.dump(R.OUT/"summary.json",summary)
           print("WEDNESDAY_CENSUS",json.dumps(summary,default=str),flush=True)
           PY
