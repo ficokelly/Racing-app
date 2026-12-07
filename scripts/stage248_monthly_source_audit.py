@@ -4,6 +4,7 @@ No raw source comments are emitted. Candidate gaps are not automatic approvals.
 import collections as C
 import csv, json, sqlite3, math
 from pathlib import Path
+from scripts import rules_race_scope as Scope
 
 def present_numeric(T,value):
     x=T.I.number(value)
@@ -13,7 +14,7 @@ def source_index(T,source,active,cutoff,version,cache):
     # Index all declared horses, not just the previous gap list. Cache private
     # derived facts by source manifest, date cutoff and exact identity census.
     manifest=Path(source).parent/"sealed/source-manifest.json"
-    key=T.digest({"source_manifest":T.sha(manifest),"version":version,"cutoff":cutoff,"feature_schema":"typed-v2",
+    key=T.digest({"source_manifest":T.sha(manifest),"version":version,"cutoff":cutoff,"feature_schema":"typed-v2","scope_policy":Scope.POLICY_VERSION,
         "identities":sorted((str(r["horse_id"]),str(r.get("horse")),str(r.get("sire")),str(r.get("dam"))) for r in active)})
     prior=T.read(cache,{})
     if prior.get("key")==key:return prior
@@ -38,13 +39,14 @@ def source_index(T,source,active,cutoff,version,cache):
                 if n not in wanted:continue
                 identity={"horse":h,"horse_id":v("horse_id"),"sire":v("sire"),"dam":v("dam")}
                 title=next((str(row.get(k) or "").strip() for k in titles if str(row.get(k) or "").strip()),"")
-                scope=T.V.n(title+" "+v("race_type"))
+                scope=Scope.classify(v("race_type"),title,T.R.region(co))
                 pos,st=T.I.intpos(v("finish"))
                 outcome=T.S.state({"position":pos,"status":st})
                 for a in wanted[n]:
                     hid=str(a["horse_id"])
                     if not T.E.exact(a,identity):uncertain[hid]+=1;continue
-                    if "pointtopoint" in scope or outcome[0]=="NR":excluded[hid]+=1;continue
+                    if scope==Scope.P2P or outcome[0]=="NR":excluded[hid]+=1;continue
+                    if scope==Scope.REVIEW:uncertain[hid]+=1;continue
                     if outcome[0]=="UNKNOWN" or not v("race_id") or not title:
                         uncertain[hid]+=1;continue
                     slot=(d,T.venue(co),v("race_id"))
@@ -57,7 +59,7 @@ def source_index(T,source,active,cutoff,version,cache):
                     events[hid].setdefault("|".join(slot),{})[sig]=fact
     assert recognized and scanned and latest,"MONTHLY_SOURCE_SCHEMA_NOT_RECOGNIZED"
     result={"key":key,"version":version,"cutoff":cutoff,"source_latest_eligible_date":latest,"source_rows_scanned":scanned,
-            "recognized_files":recognized,"source_earliest_eligible_date":earliest,"feature_schema":"typed-v2","non_numeric_nonblank_rating_rows":dict(invalid_numeric),"events":dict(events),"uncertain":dict(uncertain),"excluded":dict(excluded)}
+            "recognized_files":recognized,"source_earliest_eligible_date":earliest,"feature_schema":"typed-v2","scope_policy":Scope.POLICY_VERSION,"non_numeric_nonblank_rating_rows":dict(invalid_numeric),"events":dict(events),"uncertain":dict(uncertain),"excluded":dict(excluded)}
     T.dump(cache,result)
     return result
 
