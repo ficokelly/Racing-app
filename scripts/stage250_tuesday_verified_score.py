@@ -8,7 +8,8 @@ from scripts.form_person_aliases import person_key
 W,DB,OUT,DATA=R.W,R.DB,R.OUT,R.DATA
 DAY=R.TARGET
 MEETING=os.environ["JUMPS_MEETING"]
-assert DAY=="2026-12-08" and MEETING=="ALL"
+assert DAY in ("2026-12-08","2026-12-09") and MEETING=="ALL"
+RESULT_KEY={"2026-12-08":"monday_results","2026-12-09":"tuesday_results"}[DAY]
 assert Q.TARGET==PUBLISH.TARGET==DAY,"TARGET_BINDING_MISMATCH"
 def emit(k,v):
     if os.environ.get("GITHUB_OUTPUT"):
@@ -51,7 +52,7 @@ def publish():
             git("config","user.name","github-actions[bot]",cwd=dest);git("config","user.email","41898282+github-actions[bot]@users.noreply.github.com",cwd=dest)
             git("add","--",str(feed),cwd=dest)
             assert git("diff","--cached","--name-only",cwd=dest)==str(feed)
-            git("commit","-m","Stage250 Tuesday: publish verified-form Combined 14D paper forecasts "+MEETING,cwd=dest)
+            git("commit","-m","Verified "+DAY+": publish Combined 14D paper forecasts "+MEETING,cwd=dest)
             if any(clock(r)<=now()+D.timedelta(seconds=15) for r in ready):continue
             if S.run(["git","push","origin","HEAD:main"],cwd=dest).returncode:continue
             git("fetch","origin","main",cwd=dest)
@@ -105,7 +106,7 @@ def chronological_cached():
     assert index.get("version")==135 and index.get("cutoff")==R.PREV
     aw=False
     prior=T.read(W/"prior/summary.json")
-    assert prior["target"]==DAY and prior["unique_gap_horses"]==0 and prior["monday_results"]=="VERIFIED_AND_INTEGRATED" and not prior["final_live_census_required"]
+    assert prior["target"]==DAY and prior["unique_gap_horses"]==0 and prior[RESULT_KEY]=="VERIFIED_AND_INTEGRATED" and not prior["final_live_census_required"]
     scope=T.read(W/"prior/hpr-applicable-race-plan.json")
     assert prior.get("held_races")==0
     assert len(scope)==prior["races"] and len({str(x["race_id"]) for x in scope})==len(scope)
