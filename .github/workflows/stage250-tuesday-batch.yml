@@ -94,6 +94,7 @@ jobs:
           python -m py_compile scripts/stage248_form_hpr.py scripts/stage249_recovery_queue.py
           python scripts/stage249_recovery_queue.py
           python scripts/stage250_exact_queue.py
+          python -m scripts.recovery_evidence_gate
           # Historical-only repair does not require another live provider call.
           # Reuse the preceding snapshot, or authenticate the checked-out card
           # against the preceding census below. Final inputs require live refresh.
@@ -189,46 +190,13 @@ jobs:
           monthly=R.monthly_compare(active,index)
           assert all({str(r["horse_id"]) for r in rr}==set(cards) for rr in monthly.values()),"CURRENT_AUDIT_INCOMPLETE"
           impact=Q.impact_dates(before,monthly,R.PREV,R.gap)
-          q=T.read(R.DB/"stage248-provider-queue.json",{})
-          attempts=q.get("attempts",{}) if q.get("target")==R.TARGET else {}
-          # Never stop the entire queue because one exact date is held.
-          # Work untouched dates first, or revisit a date only with NEW evidence.
-          import hashlib
-          def applicable_review(d):
-              names={T.V.n(cards[hid]["horse"]) for hid in impact[d]}
-              return [e for e in ev.get("fields",[]) if e.get("date")==d and e.get("verified_by")=="external_review" and T.source_urls(e) and any(T.V.n(h.get("horse")) in names for h in e.get("result",{}).get("runners",[]))]
-          reviewed={d:T.digest(applicable_review(d)) for d in impact if applicable_review(d)}
+          from scripts import recovery_evidence_gate as G
           ledger=T.read(R.DB/"stage249-recovery-playbook.json",{})
-          if ledger.get("target")!=R.TARGET:ledger={"target":R.TARGET,"evidence_attempted":{},"held_dates":{}}
-          ledger.setdefault("evidence_attempted",{});ledger.setdefault("held_dates",{})
-          # The generic local/provider route and the exact reviewed-field route
-          # are separate attempts. The latter is not consumed by a generic retry.
-          taskwork=X.tasks(impact,cards)
-          ledger.setdefault("generic_tasks",{})
-          ledger.setdefault("reviewed_tasks",{})
-          ledger.setdefault("temporary_tasks",{})
-          now=D.datetime.now(D.timezone.utc)
-          untouched,reviewed_ready,retry_ready,waiting=X.eligible(taskwork,ledger["generic_tasks"],reviewed,ledger["reviewed_tasks"],ledger["temporary_tasks"],now)
-          untouched |= retry_ready
-          external_mode=os.environ.get("EXTERNAL_REVIEW")=="true"
-          # Apply newly corroborated evidence as soon as it exists, not after
-          # every generic date is exhausted. An exact reviewed attempt consumes
-          # only its evidence fingerprint, never the generic recovery allowance.
-          if reviewed_ready:
-              external_mode=True
-              candidates=reviewed_ready
-          else:
-              external_mode=False
-              candidates=untouched
-          # Four dates per restore, rather than two; all impacted horses retained.
-          dates=sorted(candidates,key=lambda d:(-len(impact[d]),-D.date.fromisoformat(d).toordinal()))[:4]
-          selected_ids={hid for d in dates for hid in impact[d]}
-          selected=[h for h in active if str(h["horse_id"]) in selected_ids]
-          overlaps=[r for r in ov if str(r["horse_id"]) in selected_ids]
-          scoped={v:[{**r,"missing_starts":[x for x in r["missing_starts"] if x["date"] in dates],"richer_source_fields":[]} for r in monthly[v] if str(r["horse_id"]) in selected_ids] for v in T.VIEWS}
-          print("TUESDAY_BATCH_SCOPE",json.dumps({"mode":"EXACT_EXTERNAL_REVIEW" if external_mode else "LOCAL_CROSS_VIEW_AND_AUTHORISED_SOURCE","dates":dates,"horses":[{"horse":h["horse"],"id":h["horse_id"],"course":h.get("course")} for h in selected]},default=str),flush=True)
-          batch_before=R.reviews(selected,overlaps,ev)
-          assert not candidates or (dates and selected),"NONEMPTY_QUEUE_WITHOUT_SCOPE"
+          if ledger.get("target")!=R.TARGET:ledger={"target":R.TARGET}
+          ledger.setdefault("external_verified_tasks",{})
+          ledger.setdefault("held_dates",{})
+          # Revalidate older evidence at the exact task level. Never treat an
+          # attempted date or a generic source match as permission to write.
           # Keep source fields cached for the original worklist; shrinking gaps
           # should not force another bulk restore of retained V135.
           original_cache=R.dec4_source_field_cache
@@ -245,76 +213,49 @@ jobs:
               T.dump(path,{"target":R.TARGET,"version":135,"index_key":idx["key"],"pairs":sorted(requested),"digest":T.digest(payload),**payload})
               return groups,meta
           R.dec4_source_field_cache=reusable_cache
-          # Carry denial/cooldown state across all historical batches for this
-          # target, and cache authorised full fields by exact provider date.
-          health=T.read(R.DB/"stage250-historical-provider-health.json",{})
-          if health.get("target")!=R.TARGET:
-              # Authentication/entitlement denials survive day boundaries.
-              # Date caches and temporary cooldown tasks are separate.
-              health={"target":R.TARGET,"providers":{k:v for k,v in health.get("providers",{}).items() if v.get("blocked")},"date_cache":{}}
-          providers=health["providers"]
-          if not T.HISTORICAL_RACING_API_ACCESS_VERIFIED:
-              providers["The Racing API"]={"blocked":True,"http":401,"reason":"KNOWN_HISTORICAL_ACCESS_DENIAL","evidence_run":47822048783}
-          T.dump(R.DB/"stage250-historical-provider-health.json",health)
-          def allowed(name):
-              h=providers.get(name,{})
-              if h.get("blocked"):return False
-              retry=h.get("retry_after")
-              return not retry or D.datetime.now(D.timezone.utc)>=D.datetime.fromisoformat(retry)
-          def record(name,errs):
-              for e in errs:
-                  code=e.get("http")
-                  if not code:
-                      match=re.search(r"HTTP[_ ]?(\d{3})",str(e.get("error","")))
-                      code=int(match.group(1)) if match else None
-                  if code in (401,402,403,406):
-                      providers[name]={"blocked":True,"http":code};break
-                  if code==429 or (isinstance(code,int) and 500<=code<=599):
-                      providers[name]={"http":code,"retry_after":(D.datetime.now(D.timezone.utc)+D.timedelta(minutes=60 if code==429 else 20)).isoformat()};break
-              T.dump(R.DB/"stage250-historical-provider-health.json",health)
-          pe,official=T.fetch_external,T.fetch_racing_api
-          def fetch_external(ds,cache):
-              # Use cached complete historic days even when remote access is held.
-              if not allowed("PuntersEdge"):
-                  cached={d for d in ds if all(x<R.PREV and health["date_cache"].get(x) for x in (d,(D.date.fromisoformat(d)+D.timedelta(days=1)).isoformat()))}
-                  out,errs=pe(cached,health["date_cache"]) if cached else (C.defaultdict(list),[])
-                  return out,errs+[{"source":"PuntersEdge","error":"HELD_PROVIDER_HEALTH"}]
-              out,errs=pe(ds,health["date_cache"]);record("PuntersEdge",errs);return out,errs
-          def fetch_official(ds,aa,rr):
-              if not allowed("The Racing API"):return C.defaultdict(list),[{"source":"The Racing API","error":"HELD_PROVIDER_HEALTH"}]
-              out,errs=official(ds,aa,rr);record("The Racing API",errs);return out,errs
-          T.fetch_external=fetch_external;T.fetch_racing_api=fetch_official
-          if external_mode:
+          def validation_plan(work):
+              external_fields=[e for e in ev.get("fields",[]) if e.get("date") in work and e.get("verified_by")=="external_review" and T.source_urls(e)]
+              groups,meta=R.dec4_source_field_cache(work,cards,index) if external_fields else ({},{})
+              def identity_link(day,card,result):
+                  name=T.V.n(card["horse"])
+                  exp=T.states(result["runners"])
+                  published=next((h for h in result["runners"] if T.V.n(h.get("horse"))==name),{})
+                  # An independently verified exact pedigree link is accepted;
+                  # otherwise require a unique full-field/outcome/source link.
+                  if all(published.get(k) and card.get(k) and T.E.parent(published[k])==T.E.parent(card[k]) for k in ("sire","dam")) and T.E.exact(card,published):
+                      return True
+                  matches=[]
+                  for rid in groups:
+                      if meta[rid][0][1]!=day or T.venue(meta[rid][0][2])!=T.venue(result["course"]):continue
+                      field=T.A.source_field(groups,rid)
+                      if set(field)!=set(exp):continue
+                      if not any(T.E.exact(card,T.V.aid(x)) for x in field.get(name,[])):continue
+                      if any(T.V.st(x)[0]!="UNKNOWN" and T.V.st(x)!=exp[n] for n,vv in field.items() for x in vv):continue
+                      matches.append(rid)
+                  return len(matches)==1
+              return G.plan(work,cards,external_fields,parse_field=T.external_field,source_urls=T.source_urls,digest=T.digest,normal=T.V.n,identity_link=identity_link,task_key=X.task_key,attempted=ledger["external_verified_tasks"])
+          ready,receipts,waiting_tasks=validation_plan(impact)
+          dates=sorted(ready,key=lambda d:(-len(ready[d]),-D.date.fromisoformat(d).toordinal()))[:4]
+          selected_impact={d:ready[d] for d in dates}
+          approved_keys={X.task_key(d,h,cards[h]) for d,ids in selected_impact.items() for h in ids}
+          approved=[receipts[k] for k in sorted(approved_keys)]
+          approved_fields=list({T.digest(e):e for r in approved for e in r["fields"]}.values())
+          T.dump(R.OUT/"external-validation-before-repair.json",{"target":R.TARGET,"authorized_tasks":[{k:v for k,v in x.items() if k!="fields"} for x in approved],"waiting_validation_or_new_evidence":waiting_tasks,"historical_write_gate":"EXTERNAL_EVIDENCE_REQUIRED"})
+          print("TUESDAY_EXTERNAL_VALIDATION_GATE",json.dumps({"authorized_tasks":len(approved),"pending_validation_or_new_evidence":len(waiting_tasks),"dates":dates}),flush=True)
+          print("TUESDAY_BATCH_SCOPE",json.dumps({"mode":"EXTERNAL_EVIDENCE_FIRST","dates":dates,"horses":[{"horse":r["horse"],"id":r["horse_id"]} for r in approved]}),flush=True)
+          assert all(k in receipts for k in approved_keys),"UNVERIFIED_REPAIR_TASK"
+          if approved:
               from scripts import stage249_monday_reviewed_repair as ER
-              # Prime the full current worklist cache once, not only the two dates.
-              if dates:R.dec4_source_field_cache(impact,cards,index)
-              actions,errors,requests=ER.run(R,active,{d:impact[d] for d in dates},ev,index,cards)
+              # Only approved exact tasks and validated fields can enter the
+              # reconciliation route. No generic historical provider requests.
+              actions,errors,requests=ER.run(R,active,selected_impact,{**ev,"fields":approved_fields},index,cards)
           else:
-              # The legacy helper treats 429 as permanent; the Stage250 health
-              # ledger instead owns cooldown and denial for this target.
-              if dates:
-                  q=T.read(R.DB/"stage248-provider-queue.json",{})
-                  if q.get("target")==R.TARGET:
-                      q.pop("official_denied",None);T.dump(R.DB/"stage248-provider-queue.json",q)
-              actions,errors,requests=R.dec4_fast_repair(selected,overlaps,ev,scoped,dates,impact,cards,batch_before)
-          T.dump(R.DB/"stage250-historical-provider-health.json",health)
-          T.dump(R.OUT/"provider-health.json",{"target":R.TARGET,"providers":providers})
-          # Record attempts at exact horse/date/identity level. A new horse on
-          # an attempted date remains eligible. One cooldown retry per task.
-          cooling=[h["retry_after"] for h in providers.values() if not h.get("blocked") and h.get("retry_after") and D.datetime.fromisoformat(h["retry_after"])>now]
-          for d in dates:
-              for k in taskwork[d]:
-                  if external_mode and d in reviewed:
-                      ledger["reviewed_tasks"][k]=reviewed[d]
-                  elif not external_mode:
-                      ledger["generic_tasks"][k]=True
-                      if d in retry_ready and k in ledger["temporary_tasks"]:
-                          ledger["temporary_tasks"][k]["retried"]=True
-                      elif cooling and k not in ledger["temporary_tasks"]:
-                          ledger["temporary_tasks"][k]={"retry_after":max(cooling),"retried":False}
-              if external_mode and d in reviewed:ledger["evidence_attempted"][d]=reviewed[d]
-              ledger["held_dates"][d]=[x for x in requests if x.get("date")==d]
+              actions,errors,requests=[],[],[]
+          for k in approved_keys:ledger["external_verified_tasks"][k]=receipts[k]["evidence_sha256"]
+          for d in dates:ledger["held_dates"][d]=[x for x in requests if x.get("date")==d]
           T.dump(R.DB/"stage249-recovery-playbook.json",ledger)
+          health=T.read(R.DB/"stage250-historical-provider-health.json",{})
+          T.dump(R.OUT/"provider-health.json",{"target":R.TARGET,"providers":health.get("providers",{}),"mode":"EXTERNAL_REVIEWED_ONLY"})
           reviews=R.reviews(active,ov,ev)
           monthly=R.monthly_compare(active,index)
           # Derive the successor queue before monthly_gate changes labels in-place.
@@ -328,22 +269,19 @@ jobs:
           for v,rows in monthly.items():
               T.dump(R.OUT/(v+"-monthly-source-audit.json"),rows)
           T.dump(R.OUT/"exact-date-tasks.json",exact_tasks)
-          updated_queue=T.read(R.DB/"stage248-provider-queue.json",{})
-          attempted=updated_queue.get("attempts",{}) if updated_queue.get("target")==R.TARGET else {}
-          pending_tasks=X.tasks(pending_impact,cards)
-          impact=pending_impact
-          pending_review={d:T.digest(applicable_review(d)) for d in pending_impact if applicable_review(d)}
-          unattempted,fresh_evidence,retry_ready,waiting=X.eligible(pending_tasks,ledger["generic_tasks"],pending_review,ledger["reviewed_tasks"],ledger["temporary_tasks"],D.datetime.now(D.timezone.utc))
-          unattempted |= retry_ready
-          unattempted,fresh_evidence=sorted(unattempted),sorted(fresh_evidence)
-          assert not set(unattempted+fresh_evidence)-pending_dates,"PHANTOM_SUCCESSOR_DATE"
+          next_ready,next_receipts,waiting_tasks=validation_plan(pending_impact)
+          fresh_evidence=sorted(next_ready)
+          unattempted=[]
+          waiting={}
+          T.dump(R.OUT/"external-validation-worklist.json",{"target":R.TARGET,"pending_tasks":waiting_tasks,"verified_ready_tasks":[{"date":d,"horse_id":h,"horse":cards[h]["horse"]} for d,ids in sorted(next_ready.items()) for h in sorted(ids)],"requires_external_validation":True})
+          assert not set(fresh_evidence)-pending_dates,"PHANTOM_SUCCESSOR_DATE"
           if not dates:
-              assert not (unattempted or fresh_evidence),"EMPTY_BATCH_CANNOT_CHAIN"
+              assert not fresh_evidence,"EMPTY_BATCH_CANNOT_CHAIN"
           debutants={str(x["horse_id"]):{"horse":cards[str(x["horse_id"])]["horse"],"horse_id":str(x["horse_id"]),"sire":cards[str(x["horse_id"])].get("sire"),"dam":cards[str(x["horse_id"])].get("dam"),"course":cards[str(x["horse_id"])].get("course"),"time":cards[str(x["horse_id"])].get("race_time")} for rr in reviews.values() for x in rr if x["status"]=="POSSIBLE_DEBUT"}
-          plan={"target":R.TARGET,"cooldown_waiting_tasks":waiting,"attempt_tracking":"horse_date_pedigree_method","exact_historical_tasks":{d:[{"horse_id":hid,"horse":cards[hid]["horse"],"sire":cards[hid].get("sire"),"dam":cards[hid].get("dam")} for hid in sorted(ids)] for d,ids in sorted(pending_impact.items())},"nonhistorical_reviews":{v:[dict(x) for x in rr if R.gap(x) and (not x.get("expected") or x.get("expected")>=R.PREV)] for v,rr in reviews.items()},"unattempted_dates":unattempted,"new_evidence_dates":fresh_evidence,"held_dates":ledger["held_dates"],"potential_debutants":list(debutants.values()),"requires_external_review":sorted(pending_dates-set(unattempted)-set(fresh_evidence))}
+          plan={"target":R.TARGET,"cooldown_waiting_tasks":waiting,"attempt_tracking":"horse_date_pedigree_method","exact_historical_tasks":{d:[{"horse_id":hid,"horse":cards[hid]["horse"],"sire":cards[hid].get("sire"),"dam":cards[hid].get("dam")} for hid in sorted(ids)] for d,ids in sorted(pending_impact.items())},"nonhistorical_reviews":{v:[dict(x) for x in rr if R.gap(x) and (not x.get("expected") or x.get("expected")>=R.PREV)] for v,rr in reviews.items()},"unattempted_dates":unattempted,"new_evidence_dates":fresh_evidence,"held_dates":ledger["held_dates"],"potential_debutants":list(debutants.values()),"requires_external_review":sorted({x["date"] for x in waiting_tasks}),"external_validation_worklist":waiting_tasks,"policy":"EXTERNAL_VALIDATION_BEFORE_RECONCILIATION"}
           T.dump(R.OUT/"recovery-playbook.json",plan)
           print("STAGE249_RECOVERY_PLAYBOOK",json.dumps(plan,default=str),flush=True)
-          T.dump(R.OUT/"batch-actions.json",{"queue_schema":"stage249-finite-v2","batch_number":int(__import__("os").environ["BATCH_NUMBER"]),"dates":dates,"actions":actions,"errors":errors,"requests":requests,"remaining_eligible_dates":sorted(set(unattempted)|set(fresh_evidence))})
+          T.dump(R.OUT/"batch-actions.json",{"queue_schema":"stage249-finite-v2","batch_number":int(__import__("os").environ["BATCH_NUMBER"]),"dates":dates,"actions":actions,"errors":errors,"requests":requests,"remaining_eligible_dates":fresh_evidence,"external_validation_required":len(waiting_tasks),"policy":"EXTERNAL_VALIDATION_BEFORE_RECONCILIATION"})
           print("TUESDAY_BATCH_READBACK",json.dumps({"dates":dates,"actions":actions,"errors":errors,"requests":requests,"monthly":{v:R.Monthly.summary(rows) for v,rows in monthly.items()}},default=str),flush=True)
           import shutil
           shutil.rmtree(R.W/"retained-kaggle",ignore_errors=True)
