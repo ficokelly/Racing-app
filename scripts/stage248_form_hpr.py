@@ -52,6 +52,10 @@ SATURDAY_RULES_REVIEW={
     # Independently corroborated licensed Rules races; exact source IDs only.
     "942175": ("2026-10-07", "Sedgefield", "GB", "Chase"),
     "780909": ("2021-03-24", "Tipperary", "IRELAND", "NH Flat"),
+    # Exact independently reviewed licensed NH Flat races; not actual point-to-point races.
+    "780054": ("2021-03-15", "Punchestown", "IRELAND", "NH Flat"),
+    "839960": ("2023-05-04", "Tipperary", "IRELAND", "NH Flat"),
+    "881647": ("2024-11-12", "Fairyhouse", "IRELAND", "NH Flat"),
 }
 original_eligible_ref=T.eligible_ref
 def rules_eligible_ref(r):
@@ -99,7 +103,7 @@ def monday_reviewed_rules_field(data):
     if _prior_monday_valid(data):return True
     race,rows,title,raw=data
     source=str(raw).rsplit(":",1)[-1]
-    reviewed={"942175":("2026-10-07","Sedgefield","chase"),"780909":("2021-03-24","Tipperary","nhflat"),"917073":("2026-04-06","Cork","nhflat"),"917074":("2026-04-06","Cork","nhflat")}.get(source)
+    reviewed={"942175":("2026-10-07","Sedgefield","chase"),"780909":("2021-03-24","Tipperary","nhflat"),"917073":("2026-04-06","Cork","nhflat"),"917074":("2026-04-06","Cork","nhflat"),"780054":("2021-03-15","Punchestown","nhflat"),"839960":("2023-05-04","Tipperary","nhflat"),"881647":("2024-11-12","Fairyhouse","nhflat")}.get(source)
     if not reviewed:return False
     day,course,kind=reviewed
     kinds={"chase":{"chase","steeplechase"},"nhflat":{"nhflat","nationalhuntflat","nhf"}}
