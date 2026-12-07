@@ -9,6 +9,7 @@ on:
       - '.github/workflows/stage250-tuesday-final-inputs.yml'
       - 'scripts/stage250_exact_queue.py'
       - 'scripts/stage249_monday_reviewed_repair.py'
+      - 'scripts/stage239_trial_recovery.py'
   workflow_dispatch:
 permissions:
   contents: read
@@ -29,7 +30,30 @@ jobs:
           python scripts/stage250_exact_queue.py
           python -m py_compile scripts/stage249_monday_reviewed_repair.py scripts/stage248_form_hpr.py
           python - <<'PY'
-          import pathlib,re,yaml
+          import pathlib,re,yaml,ast,collections,sys,types,os
+          # Exercise the actual request-boundary function without private DBs.
+          source=ast.parse(pathlib.Path("scripts/stage239_trial_recovery.py").read_text())
+          nodes=[n for n in source.body if (isinstance(n,ast.FunctionDef) and n.name=="fetch_racing_api") or (isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=="HISTORICAL_RACING_API_ACCESS_VERIFIED" for t in n.targets))]
+          assert len(nodes)==2
+          calls=[]
+          class Session:
+              def get(self,url,**kwargs):
+                  calls.append(url)
+                  return types.SimpleNamespace(status_code=401)
+          sys.modules["requests"]=types.SimpleNamespace(Session=Session,RequestException=RuntimeError)
+          ns={"C":collections,"os":os,"PREV":"2026-12-07","review_gaps":lambda rows:rows}
+          exec(compile(ast.Module(body=nodes,type_ignores=[]),"<actual historical provider>", "exec"),ns)
+          os.environ["RACING_API_USERNAME"]="test-only"
+          os.environ["RACING_API_PASSWORD"]="test-only"
+          for target in ("2026-12-08","2026-12-09"):
+              ns["TARGET"]=target
+              out,err=ns["fetch_racing_api"]({"2026-11-26"},[],{})
+              assert not out and err[0]["error"]=="HISTORICAL_ACCESS_DISABLED_KNOWN_DENIAL" and not calls
+          # A future legitimate re-enable must still stop after the first 401.
+          ns["HISTORICAL_RACING_API_ACCESS_VERIFIED"]=True
+          out,err=ns["fetch_racing_api"]({"2026-11-26","2026-11-25"},[{"horse_id":"test"}],{"shared":[{"horse_id":"test"}]})
+          assert len(calls)==1 and err[0]["http"]==401
+          print("HISTORICAL_ACCESS_DENIAL_REGRESSION_OK: zero calls across target rollover; one call on first 401 after simulated re-enable")
           for p in pathlib.Path(".github/workflows").glob("stage250-tuesday-*.yml"):
               doc=yaml.safe_load(p.read_text())
               count=0
