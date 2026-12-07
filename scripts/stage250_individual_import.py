@@ -10,20 +10,13 @@ import math
 import sqlite3
 
 def run(R,active,index):
-    from scripts.stage249_monday_reviewed_repair import normalized_parent
+    from scripts import horse_identity_policy as Identity
     T=R.T
     assert index["version"]==135 and index["cutoff"]==R.PREV
     cards={str(x["horse_id"]):x for x in active}
     before=R.monthly_compare(active,index)
-    def parent(value):return normalized_parent(T,value)
-    def parents(h):return tuple(parent(h.get(k)) for k in ("sire","dam"))
-    def identity(a,b):
-        if T.V.n(a.get("horse"))!=T.V.n(b.get("horse")):return False
-        pa,pb=parents(a),parents(b)
-        if any(x and y and x!=y for x,y in zip(pa,pb)):return False
-        ida,idb=str(a.get("horse_id") or ""),str(b.get("horse_id") or "")
-        if ida and idb and ida.startswith("hrs_") and idb.startswith("hrs_") and ida!=idb:return False
-        return bool((ida and ida==idb) or (all(pa) and pa==pb))
+    def parents(h):return tuple(Identity.key(h.get(k)) for k in ("sire","dam"))
+    identity=Identity.exact
     def clean(x):
         return None if isinstance(x,float) and not math.isfinite(x) else x
     def rawid(x):return str(x or "").rsplit(":",1)[-1]
@@ -90,7 +83,7 @@ def run(R,active,index):
                     # nonblank IDs and never rewrite contradictory parents.
                     if all(parents(card)) and parents(card)==parents(T.V.aid(old))==parents(T.V.aid(source)):
                         for i,k in ((17,"sire"),(18,"dam")):
-                            if T.E.parent(old[i])!=T.E.parent(card[k]):
+                            if str(old[i] or "")!=str(card[k] or "") and not Identity.conflict_value(old[i],card[k]):
                                 c.execute("update historical_runs set "+cols[i]+"=? where race_id=? and runner_key=?",(card[k],old[0],old[1]));changed.append(cols[i])
                         if T.blank(old[2]) and not c.execute("select 1 from historical_runs where race_id=? and horse_source_id=? and runner_key<>?",(old[0],hid,old[1])).fetchone():
                             c.execute("update historical_runs set horse_source_id=? where race_id=? and runner_key=?",(hid,old[0],old[1]));changed.append("horse_source_id")
