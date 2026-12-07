@@ -63,6 +63,54 @@ def source_index(T,source,active,cutoff,version,cache):
     T.dump(cache,result)
     return result
 
+def verified_amendments(T,cutoff):
+    from scripts import recovery_validation_worklist as W
+    out=C.defaultdict(list)
+    for p in sorted(T.DATA.glob("stage*-evidence-????-??-??.json")):
+        doc=T.read(p,{})
+        if doc.get("schema")!="stage239-evidence-v1":continue
+        for e in doc.get("fields",[]):
+            correction=e.get("monthly_official_amendment")
+            if not isinstance(correction,dict) or not W.complete_field(e) or e.get("date","")>=cutoff:continue
+            if correction.get("source_race_id")!=str(e.get("source_race_id")):continue
+            if correction.get("authority") not in W.sources(e):continue
+            try:r=T.external_field(e)
+            except (AssertionError,ValueError,TypeError,KeyError):continue
+            exp=T.states(r["runners"])
+            original=correction.get("original_outcomes",{})
+            old={T.V.n(n):tuple(v) for n,v in original.items() if isinstance(v,list) and len(v)==2}
+            if set(old)!=set(exp) or not T.rank_complete(old) or old==exp:continue
+            # This route requires the full original and amended field, not
+            # simply a claimed replacement finishing position.
+            key=(e["date"],T.venue(r["course"]),str(e["source_race_id"]))
+            out[key].append((e,r,old,exp))
+    return out
+
+def verified_amended_match(T,db,refs,a,fact,row,amendments):
+    key=(fact["date"],T.venue(fact["course"]),str(fact["slot"][2]))
+    if key not in amendments:return None
+    n=T.V.n(a["horse"])
+    rid,outcome,_=row
+    proofs=[]
+    for e,r,old,exp in amendments[key]:
+        published=[h for h in r["runners"] if T.V.n(h["horse"])==n]
+        if len(published)!=1 or not Identity.pedigree_key(published[0]) or not Identity.exact(a,published[0]):continue
+        if tuple(fact["outcome"])!=old.get(n) or tuple(outcome)!=exp.get(n):continue
+        if not T.eligible_ref(refs.get(rid)):continue
+        with sqlite3.connect(Path(db).resolve().as_uri()+"?mode=ro",uri=True) as c:
+            full=T.get_full(c,rid)
+            if not full:continue
+            race,runs=full
+            if race[1]!=key[0] or T.venue(race[2])!=key[1]:continue
+            starters=[x for x in runs if T.V.st(x)[0]!="NR"]
+            if len(starters)!=len(exp) or {T.V.n(x[3]):T.V.st(x) for x in starters}!=exp:continue
+            if not any(T.V.n(x[3])==n and Identity.exact(a,T.V.aid(x)) for x in starters):continue
+        proofs.append({"date":fact["date"],"course":fact["course"],"source_race_id":key[2],"original_outcome":fact["outcome"],"official_outcome":outcome,"evidence_sha256":T.digest(e),"race_id":rid})
+    # Multiple documents are fine only when the reviewed official result is identical.
+    if not proofs:return None
+    if len({(tuple(p["original_outcome"]),tuple(p["official_outcome"]),p["race_id"]) for p in proofs})!=1:return None
+    return proofs[0]
+
 def compare(T,index,active,db,ref,cutoff):
     wanted=C.defaultdict(list)
     for a in active:wanted[Identity.key(a["horse"])].append(a)
@@ -80,9 +128,9 @@ def compare(T,index,active,db,ref,cutoff):
                     matches[str(a["horse_id"])][(d,T.venue(co))].append(
                         (rid,list(T.S.state({"position":p,"status":st})),
                         {"comment":bool(comment),"rpr":rpr is not None,"ts":ts is not None,"beaten":bool(beaten)}))
-    report=[]
+    report=[];amendments=None
     for a in active:
-        hid=str(a["horse_id"]);missing=[];conflicts=[];rich=[];matched=0
+        hid=str(a["horse_id"]);missing=[];conflicts=[];rich=[];matched=0;official_amendments=[]
         source=index["events"].get(hid,{})
         counts=C.Counter(tuple(next(iter(v.values()))["slot"][:2]) for v in source.values())
         for variants in source.values():
@@ -93,14 +141,21 @@ def compare(T,index,active,db,ref,cutoff):
             rows=matches[hid].get(slot,[])
             if not rows:
                 missing.append(info);continue
-            if len(rows)!=1 or rows[0][1]!=fact["outcome"]:
+            if len(rows)!=1:
                 conflicts.append({**info,"reason":"EXISTING_FIELD_OR_OUTCOME_CONFLICT"});continue
+            if rows[0][1]!=fact["outcome"]:
+                if amendments is None:amendments=verified_amendments(T,cutoff)
+                proof=verified_amended_match(T,db,refs,a,fact,rows[0],amendments)
+                if not proof:
+                    conflicts.append({**info,"reason":"EXISTING_FIELD_OR_OUTCOME_CONFLICT"});continue
+                official_amendments.append(proof)
+                print("MONTHLY_OFFICIAL_AMENDMENT_VERIFIED",json.dumps({"horse":a["horse"],**proof}),flush=True)
             matched+=1
             fields=[k for k,v in fact["features"].items() if v and not rows[0][2][k]]
             if fields:rich.append({**info,"fields":fields})
         report.append({"horse":a["horse"],"horse_id":hid,"race_id":a["race_id"],
             "source_starts":len(source),"matched_starts":matched,"missing_starts":missing,"conflicts":conflicts,
-            "richer_source_fields":rich,"unresolved_identity_or_scope_rows":index["uncertain"].get(hid,0),
+            "richer_source_fields":rich,"verified_official_amendments":official_amendments,"unresolved_identity_or_scope_rows":index["uncertain"].get(hid,0),
             "excluded_source_rows":index["excluded"].get(hid,0)})
     assert len(report)==len(active)
     return report
