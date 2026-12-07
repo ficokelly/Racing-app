@@ -81,6 +81,26 @@ def main():
             mapping[key]=v;verified+=1
             inactive.append({"role":role,"id":key,"name":name,"sources":sources,"from":first,"through":prev,"status":"EXTERNALLY_CORROBORATED_NO_ACTIVITY","route":reason})
         report["people"][role]={"required":len(declared),"verified":verified}
+    # Emit exact historical identity gaps (not only the aggregate count).
+    # Read the same repaired local archive and normalization as the rebuild.
+    if any(q.get("identity_gaps",{}).values()):
+        from scripts import stage32_form_rebuild as F
+        cache=F.cache_index(F.load_json(F.CACHE_FILE)); audit=C.Counter()
+        for f in (P.Path("data/racecards-archive.json"),P.Path("data/racecards.json")):
+            if f.exists():F.combine_person_cache(cache,F.load_json(f),f.name,audit)
+        rows,_=F.get_best_rows(D.date.fromisoformat(prev),cache,audit)
+        exact=[]
+        for g in rows:
+            if g.get("trainer") and g.get("jockey"):continue
+            for race in F.load_json(F.RESULTS_DIR/(g["date"]+".json")).get("results",[]):
+                if F.course_key(race.get("course"))!=g["form_course"]:continue
+                for h in race.get("runners",[]):
+                    if F.horse_key(h.get("horse"))!=g["form_horse"] or not F.is_starter(h):continue
+                    key=F.runner_key(g["date"],race["course"],race.get("off_dt") or race.get("race_time") or race.get("off"),h["horse"])
+                    ref=cache.get(key) or {}
+                    row={"key":key,"horse":h["horse"],"position":h.get("position"),"status":h.get("status"),"trainer":h.get("trainer"),"jockey":h.get("jockey"),"jockey_id":h.get("jockey_id"),"declared_jockey":ref.get("jockey"),"declared_jockey_id":ref.get("jockey_id"),"missing_trainer":not g.get("trainer"),"missing_jockey":not g.get("jockey"),"source":race.get("source"),"external_verification":race.get("external_verification"),"person_evidence":h.get("person_evidence")}
+                    exact.append(row);print("EXACT_HISTORICAL_PERSON_GAP",json.dumps(row),flush=True)
+        report["exact_historical_person_gaps"]=exact
     report["verified_inactivity"]=inactive
     report["status"]="ALL_CURRENT_DECLARED_PEOPLE_VERIFIED" if complete and not report["missing"] and not report["invalid"] and all(x["required"]==x["verified"] for x in report["people"].values()) else "PEOPLE_REVIEW_REQUIRED"
     report["source_run"]=int(os.environ["GITHUB_RUN_ID"]);report["final_source_run"]=int(os.environ["SOURCE_RUN"]);report["cards_collected_at"]=cards["collected_at"]
