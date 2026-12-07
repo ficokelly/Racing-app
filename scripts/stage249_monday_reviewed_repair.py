@@ -111,13 +111,15 @@ def archive_identity_fields(R,evidence,groups,meta,known):
     confirmed={}
     for e,r,ids in evidence:
         d=r["date"]
-        if d not in ("2026-10-08","2026-10-15","2026-11-07"):continue
+        # Date-independent lookup; new archives must pass the same trusted-result gate.
+        previously_reviewed=d in ("2026-10-08","2026-10-15","2026-11-07")
         archived=T.read(R.DATA/"racing-results"/(d+".json"),{})
         exp=T.states(r["runners"])
         options=[]
         for a in archived.get("results",[]):
             if a.get("date")!=d or T.venue(a.get("course"))!=T.venue(r["course"]):continue
             if T.off(a)!=T.off(r):continue
+            if not previously_reviewed and not T.S.trusted(a):continue
             rows=[h for h in a.get("runners",[]) if T.S.state(h)[0]!="NR"]
             by={T.V.n(h.get("horse")):h for h in rows}
             if len(by)!=len(rows) or T.states(rows)!=exp:continue
