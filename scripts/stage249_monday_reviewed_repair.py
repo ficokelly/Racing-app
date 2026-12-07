@@ -264,6 +264,67 @@ def reviewed_existing_identity(R,db,ref,e,r,ids,cards):
         c.commit()
     return actions
 
+def reviewed_archive_candidate(R,e,r,ids,cards):
+    """Build only a unique retained complete result, independently reviewed."""
+    T=R.T
+    from scripts import recovery_validation_worklist as W
+    if not W.complete_field(e):return None
+    exp=T.states(r["runners"])
+    published={T.V.n(h["horse"]):h for h in r["runners"] if T.S.state(h)[0]!="NR"}
+    archive=T.read(R.DATA/"racing-results"/(r["date"]+".json"),{})
+    options={}
+    for a in archive.get("results",[]):
+        if a.get("date")!=r["date"] or T.venue(a.get("course"))!=T.venue(r["course"]) or T.off(a)!=T.off(r):continue
+        rows=[h for h in a.get("runners",[]) if T.S.state(h)[0]!="NR"]
+        by={T.V.n(h["horse"]):h for h in rows}
+        if len(by)!=len(rows) or set(by)!=set(exp):continue
+        if any(T.V.conflict(by[n],published[n]) for n in by):continue
+        if not any(T.E.exact(cards[h],by.get(T.V.n(cards[h]["horse"]),{})) for h in ids):continue
+        actual=T.states(rows)
+        if actual!=exp:
+            # Explicit, independently reviewed archive encoding of a final DQ.
+            # Nothing else in the source field may disagree.
+            corrections=e.get("reviewed_archive_outcomes",{})
+            expected=dict(exp)
+            for name,old in corrections.items():
+                n=T.V.n(name)
+                if n not in expected or expected[n][0]!="DQ" or old.get("status")!="FINISHED" or not isinstance(old.get("position"),int):break
+                expected[n]=("FINISHED",old["position"])
+            else:
+                if actual!=expected:continue
+                corrections=None
+            if corrections is not None:continue
+        if not all(h.get("horse_id") and h.get("sire") and h.get("dam") and h.get("trainer") and h.get("jockey") for h in rows):continue
+        if len({h["horse_id"] for h in rows})!=len(rows):continue
+        fixed=[]
+        for n,h in by.items():
+            p=published[n];st,pos=exp[n]
+            # Do not silently change a published nonblank price.
+            oldsp=T.V.M.sp_decimal(h.get("sp")); newsp=T.V.M.sp_decimal(p.get("sp"))
+            if oldsp is not None and newsp is not None and abs(oldsp-newsp)>1e-7:break
+            fixed.append({**h,"status":st,"position":pos,"sp":h.get("sp") or p.get("sp")})
+        if len(fixed)!=len(rows):continue
+        candidate={**a,"status":"final","runners":fixed}
+        data,reason=T.V.build_archive(candidate,{T.V.n(h["horse"]):h for h in fixed},{})
+        if data and T.valid_field(data):options[T.digest(data)]=data
+    return next(iter(options.values())) if len(options)==1 else None
+
+
+def resolve_reviewed_price_variants(T,rid,groups,r):
+    """Only reconcile column 13 when a published price matches a retained variant."""
+    import copy
+    by={T.V.n(h["horse"]):h for h in r["runners"]}
+    scoped={rid:copy.deepcopy(groups[rid])}
+    for vv in scoped[rid].values():
+        if not vv:continue
+        h=by.get(T.V.n(vv[0][3]),{})
+        price=T.V.M.sp_decimal(h.get("sp"))
+        _,conflicts=T.V.merge_values(vv,ignore=(7,8))
+        if set(conflicts or [])!={13} or price is None:continue
+        if not any(x[13] is not None and abs(float(x[13])-price)<1e-7 for x in vv):continue
+        for x in vv:x[13]=price
+    return scoped
+
 def reviewed_cross_view_transfer(R,r,ids,cards):
     """Reuse a unique complete eligible field from either verified view only
     when its starter list and outcomes match the independent reviewed result."""
@@ -368,6 +429,8 @@ def run(R,active,impact,ev,index,cards):
             matches=[]
             for rid in selected:
                 data=T.exact_field_from_source(rid,groups,meta,r,active)
+                if not data:
+                    data=T.exact_field_from_source(rid,resolve_reviewed_price_variants(T,rid,groups,r),meta,r,active)
                 if data:
                     matches.append(data)
                 else:
@@ -407,6 +470,13 @@ def run(R,active,impact,ev,index,cards):
                     data=next(iter(unique.values()))
                     status=T.merge_field(db,ref,data)
                     actions.append({"view":v,"date":d,"course":r["course"],"route":"EXTERNAL_REVIEWED_CACHED_FIELD","race_id":data[0][0],"status":status})
+            if not unique:
+                archived=reviewed_archive_candidate(R,e,r,ids,cards)
+                if archived:
+                    for v in T.VIEWS:
+                        db=R.DB/v/"candidate.sqlite";ref=R.DB/v/"candidate-reference.csv"
+                        actions.append({"view":v,"date":d,"course":r["course"],"race_id":archived[0][0],
+                                        "route":"EXTERNALLY_VERIFIED_COMPLETE_ARCHIVE","status":T.merge_field(db,ref,archived)})
             actions.extend(reviewed_cross_view_transfer(R,r,ids,cards))
             if len(unique)!=1:
                 requests.append({"date":d,"course":r["course"],"horses":[cards[h]["horse"] for h in sorted(ids)],"reason":"NO_UNIQUE_VALID_COMPLETE_SOURCE_MATCH","source_matches":selected,"valid_matches":len(unique)})
