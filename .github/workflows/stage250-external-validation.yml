@@ -1,0 +1,61 @@
+name: Stage250 - Evidence first validation and contract test
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/stage250-external-validation.yml'
+  workflow_dispatch:
+    inputs:
+      source_run:
+        description: Successful audit or recovery checkpoint run
+        required: true
+        type: string
+permissions:
+  actions: read
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_RUN: ${{ inputs.source_run || '47861695241' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Test evidence and exact-task contracts
+        run: |
+          set -euo pipefail
+          python -m scripts.recovery_validation_worklist --self-test
+          python -m scripts.recovery_evidence_gate
+          python -m scripts.stage250_exact_queue
+          python -m py_compile scripts/recovery_validation_worklist.py scripts/recovery_evidence_gate.py
+      - name: Authenticate and download only the small audit report
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_RUN" =~ ^[0-9]+$ ]]
+          mkdir -p validation-input validation-output
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" > validation-output/source-run.json
+          jq -e --arg repo "$GITHUB_REPOSITORY" '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .head_repository.full_name==$repo and (.path|test("^.github/workflows/stage25[0-9]+-[a-z]+-(batch|form-audit).yml$"))' validation-output/source-run.json >/dev/null
+          name=$(jq -er '.path|split("/")[-1]|sub("\\.yml$";"")' validation-output/source-run.json)
+          artifact=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN/artifacts" | jq -er --arg name "$name" '[.artifacts[]|select(.expired==false and (.name|startswith($name+"-")) and .size_in_bytes<20000000)]|if length==1 then .[0].name else error("NO_UNIQUE_SMALL_AUDIT_REPORT") end')
+          gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name "$artifact" --dir validation-input
+          jq -e --argjson source "$SOURCE_RUN" '.source_run==$source and .status=="ENCRYPTED_ACTIONS_ARTIFACT_SAVED" and .artifact_id>0' validation-input/checkpoint-receipt.json >/dev/null
+          jq -e '.monthly_source_audit=="ALL_RUNNERS_AUDITED_V135" and .production_changed==false' validation-input/summary.json >/dev/null
+      - name: Build exact external validation worklist and classify reviewed evidence
+        run: |
+          set -euo pipefail
+          python -m scripts.recovery_validation_worklist --prior validation-input --out validation-output/external-validation-worklist.json
+          jq -e '.database_writes==0 and .score_ready==false and (.tasks|length)==.exact_tasks' validation-output/external-validation-worklist.json
+      - name: Preserve evidence-first readback
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage250-external-validation-worklist
+          path: validation-output/
+          if-no-files-found: warn
+          retention-days: 7
