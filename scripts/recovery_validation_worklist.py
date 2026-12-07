@@ -87,6 +87,22 @@ def audit_tasks(folder):
     assert expected=={k[0] for k in tasks},"TASK_CENSUS_DOES_NOT_MATCH_AUDIT"
     return summary,list(tasks.values())
 
+def result_signature(e):
+    from fractions import Fraction
+    r=e["result"]
+    def outcome(h):
+        p=h.get("position")
+        if isinstance(p,int) and p>0:return ("FINISHED",p)
+        st=norm(h.get("status"))
+        aliases={"pulledup":"pu","unseatedrider":"ur","fell":"f","broughtdown":"bd","ranout":"ro","nonrunner":"nr"}
+        return (aliases.get(st,st),None)
+    def price(s):
+        s=str(s or "").strip().upper().rstrip("FJ").strip()
+        if s in ("EVS","EVENS"):return "1"
+        try:return str(Fraction(s))
+        except (ValueError,ZeroDivisionError):return s
+    return digest([norm(r["course"]),str(r["race_time"])[:5],sorted((norm(h["horse"]),outcome(h),price(h.get("sp"))) for h in r["runners"] if outcome(h)[0]!="nr")])
+
 def classify(tasks,docs,target):
     fields=[e for d in docs for e in d.get("fields",[]) if complete_field(e)]
     scope=[e for d in docs for e in d.get("scope",[])]
@@ -99,7 +115,7 @@ def classify(tasks,docs,target):
         elif matches:
             # If multiple independent documents report different outcomes for
             # this runner, explicitly hold rather than accept either.
-            signatures={digest(sorted((norm(h["horse"]),h.get("position"),norm(h.get("status")),h.get("sp")) for h in e["result"]["runners"])) for e in matches}
+            signatures={result_signature(e) for e in matches}
             if len(signatures)==1:status="REVIEWED_RESULT_PENDING_EXACT_IDENTITY_GATE";ev=matches
             else:status="CONFLICTING_REVIEWED_FIELDS"
         query=" ".join(str(x) for x in (t["horse"],t["date"],*[h.get("course") for h in t["historical_fields"][:1]],"pedigree debut career form" if t["kind"]=="DEBUT_REVIEW" else "full race result horse pedigree") if x)
@@ -117,6 +133,8 @@ def selftest():
     assert classify([{**t,"horse":"Different"}],[{"fields":[e]}],"2026-12-08")[0]["status"]=="EXTERNAL_VALIDATION_REQUIRED"
     bad={**e,"result":{**e["result"],"runners":[{"horse":"Other","position":1,"status":"FINISHED"},{"horse":"Example","position":2,"status":"FINISHED"}]}}
     assert classify([t],[{"fields":[e,bad]}],"2026-12-08")[0]["status"]=="CONFLICTING_REVIEWED_FIELDS"
+    same={**e,"result":{**e["result"],"runners":[{"horse":"Example","position":1,"status":"ran"},{"horse":"Other","position":None,"status":"pulled up"}]}}
+    assert classify([t],[{"fields":[e,same]}],"2026-12-08")[0]["status"]=="REVIEWED_RESULT_PENDING_EXACT_IDENTITY_GATE"
     print("READ_ONLY_VALIDATION_TEST_OK: missing evidence, incomplete fields, source independence, conflicting results and task isolation")
 
 def main():
