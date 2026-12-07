@@ -1,0 +1,64 @@
+name: Stage250 - Rich historical feature coverage audit
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage250-feature-coverage.yml']
+  workflow_dispatch:
+    inputs:
+      source_run:
+        description: Verified recovery checkpoint with monthly audit
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_RUN: ${{ inputs.source_run || '47867356423' }}
+    steps:
+      - name: Fetch verified small monthly audit only
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_RUN" =~ ^[0-9]+$ ]]
+          mkdir -p feature-input feature-output
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" > feature-output/source-run.json
+          jq -e --arg repo "$GITHUB_REPOSITORY" '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .head_repository.full_name==$repo and (.path|test("^.github/workflows/stage25[0-9]+-[a-z]+-batch.yml$"))' feature-output/source-run.json >/dev/null
+          name=$(jq -er '.path|split("/")[-1]|sub("\\.yml$";"")' feature-output/source-run.json)
+          artifact=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN/artifacts" | jq -er --arg name "$name" '[.artifacts[]|select(.expired==false and (.name|startswith($name+"-")) and .size_in_bytes<20000000)]|if length==1 then .[0].name else error("NO_UNIQUE_SMALL_AUDIT_REPORT") end')
+          gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name "$artifact" --dir feature-input
+          jq -e --argjson source "$SOURCE_RUN" '.source_run==$source and .status=="ENCRYPTED_ACTIONS_ARTIFACT_SAVED" and .artifact_id>0' feature-input/checkpoint-receipt.json >/dev/null
+      - name: Count distinct missing rich features, separately from absent starts
+        run: |
+          python - <<'PY'
+          import json,collections as C,os,pathlib as P
+          folder=P.Path("feature-input")
+          summary=json.loads((folder/"summary.json").read_text())
+          assert summary["monthly_source_audit"]=="ALL_RUNNERS_AUDITED_V135" and not summary["production_changed"]
+          reports={};work={}
+          for view in ("shared","g5-stage167"):
+              rows=json.loads((folder/(view+"-monthly-source-audit.json")).read_text())
+              assert len(rows)==summary["active_runners"] and len({str(r["horse_id"]) for r in rows})==len(rows)
+              affected=C.defaultdict(set);events=C.defaultdict(set)
+              for row in rows:
+                  for missing in row["richer_source_fields"]:
+                      for feature in missing["fields"]:
+                          affected[feature].add(str(row["horse_id"]))
+                          events[feature].add((str(row["horse_id"]),missing["date"],missing["course"],str(missing["source_race_id"])))
+                          key=(str(row["horse_id"]),missing["date"],missing["course"],str(missing["source_race_id"]),feature)
+                          e=work.setdefault(key,{"horse":row["horse"],"horse_id":key[0],"date":key[1],"course":key[2],"source_race_id":key[3],"feature":key[4],"views":[]})
+                          e["views"].append(view)
+              reports[view]={"runners_audited":len(rows),"horses_with_rich_feature_gaps":sum(bool(r["richer_source_fields"]) for r in rows),"horses_with_missing_starts":sum(bool(r["missing_starts"]) for r in rows),"feature_breakdown":{k:{"horses":len(v),"starts":len(events[k])} for k,v in sorted(affected.items())},"horses_with_unresolved_source_rows":sum(bool(r["unresolved_identity_or_scope_rows"]) for r in rows)}
+          result={"source_run":int(os.environ["SOURCE_RUN"]),"target":summary["target"],"scope":"SOURCE_PRESENT_DB_MISSING_FEATURES_ONLY","views":reports,"unique_feature_repair_tasks":len(work),"model_specific_readiness":"NOT_YET_CERTIFIED","limitations":"Absent-start features and fields missing from all sources are not measured here; model-criticality and historical baseline parity require separate audit.","database_writes":0,"production_changed":False}
+          print("RICH_FEATURE_COVERAGE",json.dumps(result),flush=True)
+          P.Path("feature-output/summary.json").write_text(json.dumps(result,indent=2))
+          P.Path("feature-output/feature-worklist.json").write_text(json.dumps(list(work.values()),indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage250-rich-feature-coverage
+          path: feature-output/
+          retention-days: 7
