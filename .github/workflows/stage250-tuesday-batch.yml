@@ -86,6 +86,12 @@ jobs:
           jq -e '.target=="2026-12-08" and .monthly_source_audit=="ALL_RUNNERS_AUDITED_V135" and .production_changed==false' "$w/prior/summary.json" >/dev/null
           cp "$w/prior/checkpoint-manifest.json" "$w/evidence/manifest.json"
           cp "$w/prior/checkpoint-receipt.json" "$w/checkpoint-input-receipt.json"
+      - name: Validate outstanding audit against reviewed external evidence before restoring history
+        run: |
+          set -euo pipefail
+          python -m scripts.recovery_validation_worklist --self-test
+          python -m scripts.recovery_validation_worklist --prior stage239-work/prior --out stage239-output/external-validation-intake.json
+          jq -e '.database_writes==0 and .score_ready==false and (.tasks|length)==.exact_tasks' stage239-output/external-validation-intake.json
       - name: Install pinned dependencies; reuse verified declaration census
         timeout-minutes: 6
         run: |
@@ -190,7 +196,15 @@ jobs:
           monthly=R.monthly_compare(active,index)
           assert all({str(r["horse_id"]) for r in rr}==set(cards) for rr in monthly.values()),"CURRENT_AUDIT_INCOMPLETE"
           impact=Q.impact_dates(before,monthly,R.PREV,R.gap)
-          from scripts import recovery_evidence_gate as G
+          from scripts import recovery_evidence_gate as G, recovery_validation_worklist as W
+          intake=T.read(R.OUT/"external-validation-intake.json")
+          assert intake["target"]==R.TARGET and intake["database_writes"]==0 and not intake["score_ready"],"INVALID_VALIDATION_INTAKE"
+          approved_intake=C.defaultdict(set)
+          for item in intake["tasks"]:
+              if item["status"]=="REVIEWED_RESULT_PENDING_EXACT_IDENTITY_GATE":
+                  approved_intake[(item["date"],item["horse_id"])].update(item["evidence_sha256"])
+          def approved_field(day,hid,e):
+              return W.digest(e) in approved_intake.get((day,hid),set())
           ledger=T.read(R.DB/"stage249-recovery-playbook.json",{})
           if ledger.get("target")!=R.TARGET:ledger={"target":R.TARGET}
           ledger.setdefault("external_verified_tasks",{})
@@ -233,7 +247,7 @@ jobs:
                       if any(T.V.st(x)[0]!="UNKNOWN" and T.V.st(x)!=exp[n] for n,vv in field.items() for x in vv):continue
                       matches.append(rid)
                   return len(matches)==1
-              return G.plan(work,cards,external_fields,parse_field=T.external_field,source_urls=T.source_urls,digest=T.digest,normal=T.V.n,identity_link=identity_link,task_key=X.task_key,attempted=ledger["external_verified_tasks"])
+              return G.plan(work,cards,external_fields,parse_field=T.external_field,source_urls=T.source_urls,digest=T.digest,normal=T.V.n,identity_link=identity_link,task_key=X.task_key,attempted=ledger["external_verified_tasks"],approved_field=approved_field)
           ready,receipts,waiting_tasks=validation_plan(impact)
           dates=sorted(ready,key=lambda d:(-len(ready[d]),-D.date.fromisoformat(d).toordinal()))[:4]
           selected_impact={d:ready[d] for d in dates}
