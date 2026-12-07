@@ -11,6 +11,10 @@ import urllib.request
 import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from scripts.recovery_declaration_policy import phase_guard, open_card_request
+phase_guard()
 
 USERNAME = os.environ["RACING_API_USERNAME"]
 PASSWORD = os.environ["RACING_API_PASSWORD"]
@@ -49,7 +53,7 @@ for day in ("today", "tomorrow"):
             BASE + "?" + query,
             headers={"Authorization": "Basic " + credentials, "Accept": "application/json"},
         )
-        with urllib.request.urlopen(request, timeout=40) as response:
+        with open_card_request(request, timeout=40) as response:
             data = json.load(response)
         racecards = data.get("racecards", [])
         for race in racecards:
