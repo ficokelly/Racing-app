@@ -122,6 +122,65 @@ def classify(tasks,docs,target):
         out.append({**t,"status":status,"evidence_sha256":[digest(e) for e in ev],"sources":sorted({u for e in ev for u in e.get("sources",[])}),"lookup_query":query})
     return out
 
+def repair_diagnostics(folder,tasks):
+    """Read the preceding sealed batch's exact failures; never authorize writes."""
+    path=Path(folder)/"batch-actions.json"
+    previous=read(path) if path.is_file() else {}
+    requests=previous.get("requests",[])
+    actions=previous.get("actions",[])
+    def related(t,r):
+        if r.get("date")!=t["date"]:return False
+        if r.get("horse_id") is not None:return str(r["horse_id"])==t["horse_id"]
+        names=[r.get("horse"),*(r.get("horses") or [])]
+        return any(norm(n)==norm(t["horse"]) for n in names if n)
+    result=[]
+    for t in tasks:
+        causes=set(); details=[]; queries=set()
+        for r in requests:
+            if not related(t,r):continue
+            details.append(r)
+            why=r.get("reason")
+            if why=="SOURCE_FIELD_VALIDATION_HELD":
+                for issue in r.get("issues",[]):
+                    missing=issue.get("missing",[])
+                    if "id" in missing:
+                        causes.add("FIELD_RUNNER_ID_MISSING")
+                        queries.add(" ".join(str(x) for x in (issue.get("horse"),t["date"],r.get("course"),"horse sire dam official race result") if x))
+                    if set(missing)-{"id"}:causes.add("FIELD_METADATA_MISSING")
+                    if issue.get("variant_conflicts"):causes.add("SOURCE_VARIANT_CONFLICT")
+                    if issue.get("outcome_conflict"):causes.add("PUBLISHED_OUTCOME_CONFLICT")
+            elif why=="NO_UNIQUE_VALID_COMPLETE_SOURCE_MATCH":
+                causes.add("SOURCE_FIELD_INVALID" if r.get("source_matches") else "SOURCE_FIELD_NOT_FOUND")
+            elif why=="EXISTING_RECORD_IDENTITY_SCOPE_READBACK":
+                if not r.get("identity_exact"):causes.add("EXISTING_IDENTITY_MISMATCH")
+                if not r.get("reference_eligible"):causes.add("RACE_REFERENCE_SCOPE_MISSING")
+            elif why=="INVALID_REVIEWED_FIELD":causes.add("INVALID_EXTERNAL_EVIDENCE")
+        repaired=[a for a in actions if related(t,a) and str(a.get("status","")).startswith("REPAIRED")]
+        if len(set(t.get("views",[])))==1 or (repaired and any(a.get("view") not in t.get("views",[]) for a in repaired)):
+            causes.add("CROSS_DATABASE_GAP")
+        if t.get("kind") in ("DEBUT_REVIEW","SCOPE_OR_OTHER_REVIEW"):causes.add("CAREER_SCOPE_REVIEW")
+        if t.get("status")=="CONFLICTING_REVIEWED_FIELDS":causes.add("PUBLISHED_OUTCOME_CONFLICT")
+        if t.get("status")=="EXTERNAL_VALIDATION_REQUIRED":causes.add("EXTERNAL_EVIDENCE_MISSING")
+        if not causes:causes.add("EXACT_REPAIR_DIAGNOSIS_REQUIRED")
+        routes={
+            "FIELD_RUNNER_ID_MISSING":"ARCHIVED_RESULT_OR_PREOFF_PEDIGREE_IDENTITY",
+            "FIELD_METADATA_MISSING":"VERIFY_MISSING_FIELD_COLUMNS",
+            "SOURCE_VARIANT_CONFLICT":"VERIFY_CONFLICTING_COLUMNS",
+            "PUBLISHED_OUTCOME_CONFLICT":"VERIFY_OFFICIAL_AMENDED_RESULT",
+            "SOURCE_FIELD_INVALID":"RESOLVE_EXACT_FIELD_VALIDATION_ERRORS",
+            "SOURCE_FIELD_NOT_FOUND":"LOCATE_COMPLETE_RACE_FIELD",
+            "EXISTING_IDENTITY_MISMATCH":"EXACT_IDENTITY_NORMALIZATION",
+            "RACE_REFERENCE_SCOPE_MISSING":"VERIFY_LICENSED_RULES_REFERENCE",
+            "INVALID_EXTERNAL_EVIDENCE":"REBUILD_COMPLETE_INDEPENDENT_EVIDENCE",
+            "CROSS_DATABASE_GAP":"COMPARE_BOTH_DATABASE_VIEWS",
+            "CAREER_SCOPE_REVIEW":"VERIFY_RULES_CAREER_AND_EXCLUSIONS",
+            "EXTERNAL_EVIDENCE_MISSING":"EXTERNAL_EXACT_LOOKUP",
+            "EXACT_REPAIR_DIAGNOSIS_REQUIRED":"INSPECT_EXACT_FAILED_REPAIR"}
+        result.append({**t,"root_causes":sorted(causes),"repair_routes":sorted(routes[x] for x in causes),
+                       "prior_failure_details":details,"additional_lookup_queries":sorted(queries),
+                       "repair_authorized":False})
+    return result
+
 def selftest():
     t={"horse_id":"x","horse":"Example","sire":"S","dam":"D","date":"2026-11-27","kind":"HISTORICAL_START","historical_fields":[]}
     e={"date":t["date"],"verified_by":"external_review","sources":["https://www.racingpost.com/results/1","https://racingbrief.com/results/1"],"result":{"date":t["date"],"status":"final","course":"Newbury","race_time":"12:00","race_name":"Hurdle","runners":[{"horse":"Example","position":1,"status":"FINISHED"},{"horse":"Other","position":None,"status":"PU"}]}}
@@ -135,6 +194,13 @@ def selftest():
     assert classify([t],[{"fields":[e,bad]}],"2026-12-08")[0]["status"]=="CONFLICTING_REVIEWED_FIELDS"
     same={**e,"result":{**e["result"],"runners":[{"horse":"Example","position":1,"status":"ran"},{"horse":"Other","position":None,"status":"pulled up"}]}}
     assert classify([t],[{"fields":[e,same]}],"2026-12-08")[0]["status"]=="REVIEWED_RESULT_PENDING_EXACT_IDENTITY_GATE"
+    from tempfile import TemporaryDirectory
+    with TemporaryDirectory() as tmp:
+        p=Path(tmp)/"batch-actions.json"
+        p.write_text(json.dumps({"requests":[{"date":t["date"],"horses":["Example"],"course":"Newbury","reason":"SOURCE_FIELD_VALIDATION_HELD","issues":[{"horse":"Other","missing":["id"],"variant_conflicts":"[13]"},{"horse":"Example","outcome_conflict":[["FINISHED",2]]}]},{"date":t["date"],"horses":["Unrelated"],"reason":"SOURCE_FIELD_VALIDATION_HELD","issues":[{"horse":"X","missing":["trainer"]}]}]}))
+        diagnosed=repair_diagnostics(tmp,[{**t,"views":["shared"],"status":"REVIEWED_RESULT_PENDING_EXACT_IDENTITY_GATE"}])[0]
+        assert set(diagnosed["root_causes"])=={"FIELD_RUNNER_ID_MISSING","SOURCE_VARIANT_CONFLICT","PUBLISHED_OUTCOME_CONFLICT","CROSS_DATABASE_GAP"}
+        assert diagnosed["additional_lookup_queries"] and not diagnosed["repair_authorized"]
     print("READ_ONLY_VALIDATION_TEST_OK: missing evidence, incomplete fields, source independence, conflicting results and task isolation")
 
 def main():
@@ -145,8 +211,8 @@ def main():
     for f in sorted(set(Path("data").glob("stage*-evidence-????-??-??.json"))|set(Path("data").glob("stage239-trial-evidence-????-??-??.json"))):
         d=read(f)
         if d.get("schema")=="stage239-evidence-v1":docs.append(d)
-    rows=classify(tasks,docs,summary["target"])
-    result={"target":summary["target"],"audit_horses":summary["active_runners"],"outstanding_horses":summary["unique_gap_horses"],"exact_tasks":len(rows),"counts":dict(Counter(x["status"] for x in rows)),"tasks":rows,"database_writes":0,"score_ready":False}
+    rows=repair_diagnostics(a.prior,classify(tasks,docs,summary["target"]))
+    result={"target":summary["target"],"audit_horses":summary["active_runners"],"outstanding_horses":summary["unique_gap_horses"],"exact_tasks":len(rows),"counts":dict(Counter(x["status"] for x in rows)),"root_cause_counts":dict(Counter(c for x in rows for c in x["root_causes"])),"tasks":rows,"database_writes":0,"score_ready":False}
     out=Path(a.out);out.parent.mkdir(parents=True,exist_ok=True);out.write_text(json.dumps(result,indent=2)+"\n")
     print("EXTERNAL_VALIDATION_WORKLIST",json.dumps({k:v for k,v in result.items() if k!="tasks"}),flush=True)
     for row in rows:print("EXACT_REVIEW_TASK",json.dumps(row),flush=True)
