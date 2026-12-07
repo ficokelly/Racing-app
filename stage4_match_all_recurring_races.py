@@ -57,6 +57,8 @@ def region(x):
  if re.search(r'\((AUS|FR|USA|CAN|HK|JPN|SAF|UAE|GER|NZ|ITY|BRZ|ARG|CHN|BHR|QAT|QA|CHI|PER|SWE|NOR|URU|TUR)\)',raw):return 'OTHER'
  if '(IRE)' in raw:return 'IRELAND'
  n=normal(re.sub(r'\((?:AW|IRE|GB|RH)\)',' ',raw))
+ # Official alternate venue name; foreign suffix exclusion above still applies.
+ if n==normal('Chelmsford City'):n=normal('Chelmsford')
  if n.endswith(' july') and n.startswith('newmarket'):return 'GB'
  if n in GB_TRACKS:return 'GB'
  if n in IE_TRACKS:return 'IRELAND'
