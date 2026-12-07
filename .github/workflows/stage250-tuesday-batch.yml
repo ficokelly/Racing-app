@@ -39,6 +39,7 @@ jobs:
       RACING_API_PASSWORD: ${{ secrets.RACING_API_PASSWORD }}
       PUNTERSEDGE_API_KEY: ${{ secrets.PUNTERSEDGE_API_KEY }}
       REQUESTED_TARGET: '2026-12-08'
+      STAGE250_DISCOVER_PINS: '1'
       CHAIN_SOURCE_RUN: ${{ github.event.workflow_run.id || inputs.source_run }}
       BATCH_NUMBER: ${{ inputs.batch_number || '1' }}
       EXTERNAL_REVIEW: ${{ inputs.external_review || false }}
@@ -256,7 +257,11 @@ jobs:
               T.dump(R.DB/"stage250-historical-provider-health.json",health)
           pe,official=T.fetch_external,T.fetch_racing_api
           def fetch_external(ds,cache):
-              if not allowed("PuntersEdge"):return C.defaultdict(list),[{"source":"PuntersEdge","error":"HELD_PROVIDER_HEALTH"}]
+              # Use cached complete historic days even when remote access is held.
+              if not allowed("PuntersEdge"):
+                  cached={d for d in ds if all(x<R.PREV and health["date_cache"].get(x) for x in (d,(D.date.fromisoformat(d)+D.timedelta(days=1)).isoformat()))}
+                  out,errs=pe(cached,health["date_cache"]) if cached else (C.defaultdict(list),[])
+                  return out,errs+[{"source":"PuntersEdge","error":"HELD_PROVIDER_HEALTH"}]
               out,errs=pe(ds,health["date_cache"]);record("PuntersEdge",errs);return out,errs
           def fetch_official(ds,aa,rr):
               if not allowed("The Racing API"):return C.defaultdict(list),[{"source":"The Racing API","error":"HELD_PROVIDER_HEALTH"}]
@@ -268,6 +273,12 @@ jobs:
               if dates:R.dec4_source_field_cache(impact,cards,index)
               actions,errors,requests=ER.run(R,active,{d:impact[d] for d in dates},ev,index,cards)
           else:
+              # The legacy helper treats 429 as permanent; the Stage250 health
+              # ledger instead owns cooldown and denial for this target.
+              if dates:
+                  q=T.read(R.DB/"stage248-provider-queue.json",{})
+                  if q.get("target")==R.TARGET:
+                      q.pop("official_denied",None);T.dump(R.DB/"stage248-provider-queue.json",q)
               actions,errors,requests=R.dec4_fast_repair(selected,overlaps,ev,scoped,dates,impact,cards,batch_before)
           T.dump(R.DB/"stage250-historical-provider-health.json",health)
           T.dump(R.OUT/"provider-health.json",{"target":R.TARGET,"providers":providers})
@@ -303,7 +314,8 @@ jobs:
           updated_queue=T.read(R.DB/"stage248-provider-queue.json",{})
           attempted=updated_queue.get("attempts",{}) if updated_queue.get("target")==R.TARGET else {}
           pending_tasks=X.tasks(pending_impact,cards)
-          pending_review={d:T.digest(applicable_review(d)) for d in pending_impact if d in impact and applicable_review(d)}
+          impact=pending_impact
+          pending_review={d:T.digest(applicable_review(d)) for d in pending_impact if applicable_review(d)}
           unattempted,fresh_evidence,retry_ready,waiting=X.eligible(pending_tasks,ledger["generic_tasks"],pending_review,ledger["reviewed_tasks"],ledger["temporary_tasks"],D.datetime.now(D.timezone.utc))
           unattempted |= retry_ready
           unattempted,fresh_evidence=sorted(unattempted),sorted(fresh_evidence)
