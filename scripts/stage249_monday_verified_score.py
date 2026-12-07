@@ -235,11 +235,9 @@ def chronological_cached():
         T.dump(OUT/"state.json",{"target":DAY,"status":"READY_FOR_SCORING","score_ready":True,"form_complete":True})
         T.dump(OUT/"jumps-scoring-scope.json",{"target":DAY,"source_run":int(os.environ["SOURCE_RUN"]),"eligible":ids})
         print("CACHED_FAMILY_START",json.dumps({"family":group,"races":ids}),flush=True)
-        # Bound each expensive preparation to the earliest race's remaining
-        # window when possible. A later race must not be fabricated after off.
-        remaining=lambda:max(1,int((clock(live[ids[-1]][0])-now()).total_seconds())-100)
-        def bounded(args,log,timeout=5400):return original_process(args,log,timeout=min(timeout,remaining(),720))
-        A.process=bounded
+        # Use the original Stage241/Stage242 scorer process budget. The
+        # publication pre-off and declaration gates, not a short model timeout,
+        # determine whether individual cached rankings can be released.
         try:
             if group.startswith("direct_"):
                 fam=group[7:];bases=[base(live[rid],plan[rid][0]) for rid in ids]
@@ -298,14 +296,14 @@ def chronological_cached():
                 freeze="S.run(['git','restore','--source',pin,'--worktree','--',*frozen],check=True)"
                 assert txt.count(freeze)==1,"FROZEN_CODE_ANCHOR_CHANGED"
                 txt=txt.replace(freeze,freeze+"\nS.run(['git','restore','--source',os.environ['GITHUB_SHA'],'--worktree','--','scripts/stage143_specialist_evidence_2026.py'],check=True)",1)
-                # Child timeouts are enforced inside the original adapter
-                # runner too, so no orphan process can hold up the next group.
-                txt=txt.replace("timeout=7200)","timeout=900)")
+                # Retain the original Stage196F adapter timeout (7200s).
+                # Stage241 D142/classifier required 24–29 minutes on Nov 29.
+                assert "timeout=7200)" in txt,"ORIGINAL_SPECIALIST_TIMEOUT_MISSING"
                 compile(txt,str(engine),"exec");engine.write_text(txt)
                 o=P.Path("stage196-output")
                 for n in ("interim-combined.csv","all-runners.csv"):(o/n).unlink(missing_ok=True)
                 try:
-                    S.run([sys.executable,"-u",str(engine)],check=True,timeout=min(remaining(),1200))
+                    S.run([sys.executable,"-u",str(engine)],check=True,timeout=9000)
                 finally:
                     S.run(["git","restore","--source",os.environ["GITHUB_SHA"],"--worktree","--","*.py","data/strategy-historical-model.json","data/strategy-model-b-historical.json","data/strategy-model-c-historical.json","data/roi-racetype-route-map.json","reports/stage30/stage30-summary.json"],check=True)
                     T.dump(DATA/"racecards.json",subset)
