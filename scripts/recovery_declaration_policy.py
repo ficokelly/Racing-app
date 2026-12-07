@@ -24,11 +24,19 @@ def phase_guard(phase=None,workflow=None,workflow_ref=None):
     workflow=workflow if workflow is not None else os.environ.get("GITHUB_WORKFLOW","")
     workflow_ref=workflow_ref if workflow_ref is not None else os.environ.get("GITHUB_WORKFLOW_REF","")
     historical=(re.search(r"historical repairs|bounded exact date recovery",workflow,re.I)
-                or re.search(r"/stage\d+-[^/@]+-batch\.yml@",workflow_ref,re.I))
+                or re.search(r"/stage\d+-(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|daily|recovery)-batch\.yml@",workflow_ref,re.I))
+    if not phase:
+        if re.search(r"form census and v135 audit|pinned v135 career audit",workflow,re.I):
+            phase="initial"
+        elif re.search(r"verified integration and applicable hpr",workflow,re.I):
+            phase="final"
+        elif re.search(r"verified model selections and publication",workflow,re.I):
+            phase="publication"
     if phase in HISTORICAL_PHASES or historical:
         raise RuntimeError("HISTORICAL_RECOVERY_MUST_REUSE_VERIFIED_CENSUS")
     if phase and phase not in LIVE_PHASES:
         raise RuntimeError("UNKNOWN_DECLARATION_CHECKPOINT")
+    return phase
 
 def retained_census(doc,target,prior_ids,is_active,now=None):
     now=now or D.datetime.now(UTC)
@@ -57,7 +65,7 @@ def retry_at(header,now):
         return minimum
 
 def open_card_request(request,timeout=40,opener=None,now=None,receipt_path=None):
-    phase_guard()
+    phase=phase_guard()
     opener=opener or urllib.request.urlopen
     try:
         return opener(request,timeout=timeout)
@@ -66,7 +74,7 @@ def open_card_request(request,timeout=40,opener=None,now=None,receipt_path=None)
         now=now or D.datetime.now(UTC)
         receipt={"status":"DECLARATION_REFRESH_DEFERRED_429","http":429,
                  "target":os.environ.get("TARGET_DAY"),
-                 "phase":os.environ.get("RECOVERY_DECLARATION_PHASE") or "unclassified",
+                 "phase":phase or "unclassified",
                  "run_id":os.environ.get("GITHUB_RUN_ID"),
                  "observed_at":now.isoformat(),
                  "retry_after":retry_at(error.headers.get("Retry-After") if error.headers else None,now).isoformat(),
@@ -74,11 +82,12 @@ def open_card_request(request,timeout=40,opener=None,now=None,receipt_path=None)
         path=Path(receipt_path or os.environ.get("RECOVERY_DECLARATION_RECEIPT","stage239-output/racecard-cooldown.json"))
         # Only recovery stages publish a cooldown receipt. Other collector
         # callers still stop on the first 429; they do not get fake fresh cards.
-        if receipt_path or os.environ.get("RECOVERY_DECLARATION_PHASE") in LIVE_PHASES:
+        if receipt_path or phase in LIVE_PHASES:
             path.parent.mkdir(parents=True,exist_ok=True)
             path.write_text(json.dumps(receipt,indent=2)+"\n")
         print(json.dumps(receipt),flush=True)
-        raise SystemExit(75) from error
+        if receipt_path or phase in LIVE_PHASES:raise SystemExit(75) from error
+        raise
 
 def cooldown_due(receipt,target,now,attempt,run_id):
     return (receipt.get("status")=="DECLARATION_REFRESH_DEFERRED_429"
@@ -94,7 +103,11 @@ def selftest():
         try:phase_guard("",workflow,ref)
         except RuntimeError:pass
         else:raise AssertionError("HISTORICAL_NETWORK_GUARD_FAILED")
-    for p in LIVE_PHASES:phase_guard(p,"initial/final","")
+    for p in LIVE_PHASES:assert phase_guard(p,"initial/final","")==p
+    assert phase_guard("","Stage251 Wednesday - Verified form census and V135 audit","")=="initial"
+    assert phase_guard("","Stage251 Wednesday - Verified integration and applicable HPR","")=="final"
+    assert phase_guard("","Stage251 Wednesday - Verified model selections and publication","")=="publication"
+    assert not phase_guard("","Unrelated odds refresh","")
     for target in ("2026-12-08","2026-12-09"):
         d=D.date.fromisoformat(target)-D.timedelta(days=1)
         stamp=D.datetime.combine(d,D.time(12),UTC)
