@@ -1,33 +1,33 @@
 # Hot Pots — daily verified recovery runbook
 
-**Version:** 1.0, 6 December 2026  
+**Version:** 1.1, 7 December 2026 (incorporates overnight and Monday morning verified incident corrections)  
 **Scope:** UK and Ireland Rules racing, both historical database views, applicable HPR, trainer/jockey form, approved combined model publication.  
-**Status:** Operational standard. The individual recovery techniques below have worked in recorded runs. Stage249's complete autonomous chain is not yet certified end-to-end. A workflow conclusion of success is not a coverage or publication certificate.
+**Status:** Operational standard. The individual recovery techniques below have worked in recorded runs. The finite queue and Monday zero-gap historical-form checkpoint are verified; Stage250 Tuesday kickoff is running, but its complete autonomous chain is not yet certified end-to-end. A workflow conclusion of success is not a coverage or publication certificate.
 
 ## 1. Daily acceptance criteria
 
-- Begin next-day recovery at 12:00 Europe/Dublin; aim to publish by 22:00, with pre-off and overnight checks as required. The date-specific Monday controller is not yet a recurring generic noon scheduler.
+- Begin next-day recovery at 12:00 Europe/Dublin; aim to publish by 22:00, with pre-off and overnight checks as required. Stage250 Tuesday kickoff has started; a recurring generic noon scheduler is not yet deployed.
 - Fresh declarations; every active runner audited against both shared and g5-stage167 history and the pinned monthly source. Count missing eligible career starts separately from missing last runs, debutants, scope exclusions and missing model-critical features.
 - Zero unresolved required form gaps, including new/changed declarations. Confirm genuine debutants using explicit career evidence; never infer debut from missing data. Exclude genuine point-to-point, French and other overseas form under the current policy; verify any earlier eligible Rules history. A licensed Rules race is not excluded merely because its title mentions point-to-point.
 - Complete previous-day field census with known withdrawals, abandonment evidence, final finishing states, identity and actual trainer/jockey. No target-day settlement leakage.
-- HPR only for approved models that consume it. Preserve the verified ledger and do not require HPR for non-HPR models. Verify 14-day trainer/jockey coverage, counts and arithmetic.
+- HPR only for approved models that consume the shared ledger (not models that calculate their own historical features). Preserve the verified ledger, scope unresolved link conflicts to affected fields, and do not block independently ready non-HPR fields. A held HPR-dependent field is not cleared without valid evidence or an explicit race/horse-specific user exception. Verify 14-day trainer/jockey coverage, counts and arithmetic.
 - New combined first; original combined comparison only after new publication. Confirm complete ranked fields, probability sum, approved model/route, current declarations, pre-off timestamps and actual app feed readback. Record held races, never invent picks or backfill post-off.
 
 ## 2. Daily execution sequence
 
 | Step | Action | Exit gate / evidence |
 |---|---|---|
-| 1 | Restore last verified encrypted checkpoint; collect fresh declarations for target day. | Source run, date cutoff, manifest, archive digest, both SQLite integrity and foreign-key checks. |
+| 1 | Restore last verified encrypted checkpoint once; integrate any already-certified missing historical day before target audit; collect fresh declarations. | Source run, date cutoff, manifest, archive digest, both SQLite integrity and foreign-key checks; do not restore an older baseline if a newer verified one exists. |
 | 2 | Run initial census across shared and g5-stage167. | Unique horse IDs, meeting/race counts, exact horse/date tasks, confirmed last eligible start. |
 | 3 | Audit all current runners against retained Kaggle V135 (or explicitly approved successor). | Pin version and digest; index complete eligible career events by horse ID/name and both parents. Download once per monthly update, reuse cache; capture missing older starts, feature gaps and unresolved source rows. |
 | 4 | Repair local archive and verified cross-view transfer first. | Exact race, full runner identity, outcomes, no collision. Verify each database view after merge. |
-| 5 | Run bounded historical-date recovery; use cached complete Kaggle candidate fields plus documented authorised provider results. | Match complete field, eligible region/type, unique IDs, pedigree, known outcomes, actual trainer/jockey, metadata. Seal a new checkpoint and regenerate outstanding worklist. |
+| 5 | Run bounded historical-date recovery from the shared finite queue; use cached complete Kaggle candidate fields plus documented authorised provider results. | Compute scope from raw reviews and actual missing dates before reporting labels mutate; require real date/horse work, unique full field, exact identities, outcomes and metadata. Seal and regenerate queue with before/after counts and evidence fingerprints. |
 | 6 | Switch unresolved cases to the appropriate external evidence method (section 3). | Work other eligible dates; revisit a held date only when new evidence or a genuinely different approved route is available. |
 | 7 | In parallel, reconcile previous day's results incrementally. | Complete census; full final results; exact nonfinishers, explicit non-runners, people and identity; no material conflicts or pending fields. |
 | 8 | Merge verified prior-day result fields into both restored histories and re-audit current declarations, career sources and overlap runners. | Zero required gaps and unresolved identity/scope conflicts; both database cutoffs strictly before target day. |
-| 9 | Determine applicable HPR scope from the approved race classifier and route map. | Ratings only for consumers, verify exact ledger identity/latest eligible start, idempotent replay, no future rows; report non-HPR fields separately. |
+| 9 | Determine applicable HPR scope using the approved route map and regression-tested classifier (including novice/novices titles). | Shared-ledger ratings only for actual consumers; exact ledger identity/latest eligible start, idempotent replay, no future rows; isolate affected fields and continue independently ready non-HPR fields after their own gates pass. |
 | 10 | Rebuild trainer/jockey 14-day form using verified result archive plus approved historical source. | Correct as-of day and full date window; actual identities, wins/runs and arithmetic; no invented zero. |
-| 11 | Run approved model families once per verified input snapshot, publish new combined in chronological order. | Fresh declarations/fingerprints, exact model, ranks 1..N, calibrated probabilities sum to one, pre-off validation; preserve prior verified publications. |
+| 11 | Run original approved model/adaptor revisions once per family per verified input snapshot, publish new combined chronologically through the established verified publication path. | Reuse immutable model artifacts by run ID and artifact name, restored history and verified people stats. Preflight classifier/model route and publication compatibility; fresh field fingerprints, ranks 1..N, calibrated probabilities sum to one, pre-off guard; independently hold changed/unready fields, preserve verified prior publications and never report zero publications as success. |
 | 12 | Run old combined comparison, approved commentary and NAP/NB processing; confirm actual app publication. | Feed race IDs match eligible declaration census, model provenance and odds timestamp correct, no missing/duplicate fields. Report final coverage and compare models; keep failed fields on worklist. |
 
 ## 3. Corrective decision playbook
@@ -39,13 +39,16 @@
 | Starting price disagreement | Compare the explicit published SP in independent results; convert equivalent fractional/decimal prices. Resolve substantive disagreement only with exact evidence. Preserve other verified fields. |
 | Unknown terminal outcome | Use published final result specifying PU/F/UR/BD/REF/etc; never treat unknown as a completed run or disqualification by default. |
 | Possible debutant | Inspect exact horse profile/racecard and sire/dam; explicit debut or zero Rules starts, no contradictory eligible career events. |
+| Missing historical source horse ID | Use immutable pre-off archived declarations or corroborated retained official results, exact date/venue/time and complete field/outcome agreement, then unique normalized name plus both parents. Strip only explicit trailing country suffixes (including parenthesized variants); never overwrite a conflicting nonblank ID. |
 | Point-to-point / French / overseas | Identify exact excluded race and career scope; validate previous eligible start if one exists. Don't discard entire career because latest start was overseas. |
 | Missing trainer/jockey | Use actual final-result people, exact race and full field; do not assume declarations stayed unchanged. Retain proven name aliases; flag substantive conflicts. |
 | HTTP 401/402/403/406 | Stop using rejected source for result day, retain provider health across runs; use approved alternative. Revalidate access only after a legitimate change/next day; never evade blocks. |
 | HTTP 429 or 5xx | 60-minute / 20-minute cooldown respectively; retain retry time, bound attempts. |
 | No progress in a batch | Do not restart entire day or impose arbitrary six-batch cap. Record held horse/date, cause, attempted route, evidence fingerprint; proceed with other unattempted cases. Escalate only exhausted cases. |
 | Infrastructure failure | Retry known transient setup failures once with identical inputs; diagnose other errors from logs. Never treat successful process exit as data completeness. |
-| Publication conflict | Preserve verified previous feed, re-read main, revalidate declaration fingerprint and pre-off status; retry only safe publication conflict. |
+| HPR link conflict | Distinguish shared-ledger consumers from internal-feature models; inspect actual conflicting identity/event link, replay only exact eligible history and quarantine unresolved affected field. Do not waive HPR without explicit race/horse-specific approval. |
+| Person identity/claim suffix | Resolve actual trainer and jockey using approved identity registry; distinguish changing claim suffix from a different person. Explicitly verify zero-run individuals, deduplicate known slots, retain complete 14-day date window. |
+| Publication conflict | Preserve verified previous feed, re-read main, revalidate declaration fingerprint and pre-off status; retry only safe publication conflict. A changed declaration or unsupported route holds its own field, not the entire set of independently ready races. |
 
 **Source priority:** verified private checkpoints and local archives → retained monthly source → documented authorised APIs → exact public-result corroboration (RacingBrief, Racing Post, Irish Racing, Sporting Life, At The Races and other vetted sources as available). No repeated denied access, no name-only matching, no blanket replacement of prices, outcomes, metadata or exclusions.
 
@@ -55,7 +58,7 @@ The master controller is a separate workflow. It should make orchestration decis
 
 At each handoff require: target date, trusted successful predecessor and artifact digest, manifest/DB integrity, source cutoff and no future rows, refreshed declaration census, counts by database view, exact outstanding worklist, blocker classification and source evidence, provider health, and a validated checkpoint receipt. Record genuine before/after differences; a workflow's green check alone is not enough. For each held case use finite, evidence-based method switching, not repeated identical attempts.
 
-**Controller currently:** date-specific Monday file, event-driven plus scheduled checkpoints (GitHub schedules can be delayed); bounded workers continue unattempted dates and newly evidenced dates. The controller does not yet independently obtain all external evidence for arbitrary conflicts. The final-inputs and scoring chain is configured but not proven in a completed end-to-end execution. Old-model comparison, NAP/NB and full app readback still need explicit automated acceptance tests. The recurring generic noon kickoff is a required future improvement, not a confirmed active feature.
+**Controller currently:** date-specific Monday file, event-driven plus scheduled checkpoints (GitHub schedules can be delayed); bounded workers continue unattempted dates and newly evidenced dates. The Stage250 Tuesday kickoff is isolated; its successor worker/controller must adopt these same gates before dispatch. The controller does not yet independently obtain all external evidence for arbitrary conflicts. The final-inputs and scoring chain is configured but not proven in a completed end-to-end execution. Old-model comparison, NAP/NB and full app readback still need explicit automated acceptance tests. The recurring generic noon kickoff is a required future improvement, not a confirmed active feature.
 
 ## 5. Verified examples and links
 
@@ -115,3 +118,21 @@ At 12:17 on 7 December the latest recovery controller was still Monday-specific;
 - Monday's complete results are not yet available at noon. Collect incrementally using the existing verified intake route, validate conflicts externally, and integrate only when complete. Do not mark the Tuesday form audit as final before this integration and fresh declaration recheck.
 - Monday's second final-input handoff (47804794031) failed on APPLICABLE_HPR_GAPS: only two races required the shared HPR ledger; 26/27 scoped runners verified, one existing-link conflict quarantined. For Tuesday, isolate and diagnose exact HPR link conflicts; never make unrelated non-HPR fields wait. A Monday-specific user-approved HPR exception is not inherited.
 - Before enabling a recurring scheduler or downstream Tuesday repair/scoring dispatch, verify Stage250's real audit results and sealed receipt, adapt the corrected finite worker and date-scoped controller, retain actual trainer/jockey and classifier tests, and validate publication readback. The goal remains 22:00 Dublin time, not a guarantee.
+
+## 11. Confirmed Monday morning lessons and mandatory carry-forward gates
+
+**Historical form verified:** [Batch 70](https://github.com/ficokelly/Racing-app/actions/runs/47799189266) readback at 10:31: 30 races, 306 active runners, zero gap horses and zero exact missing date tasks in both shared and g5-stage167. Each view recorded 275 verified Rules histories, 23 verified debutants, 5 point-to-point exclusions, 1 overseas and 2 French exclusions. The remaining four horses in batch 69 were resolved using the corrected exact identity path; this was a form checkpoint, not a complete HPR/scoring certificate.
+
+| Lesson | Required implementation / proof |
+|---|---|
+| Empty batch and false task prevention | Reuse the shared finite queue and its regression test, compare raw gap count and exact missing dates, and require new evidence for a held-date retry. Stage250 kickoff uses it before report mutation. |
+| Correct missing IDs and pedigree variations | Reuse the pinned declaration and corroborated archive identity methods. [Suffix regression](https://github.com/ficokelly/Racing-app/commit/5b275e8e4595bbde6ba42d267f9c6f8da4105c75) accepts both parenthesized and plain explicit country suffixes without equating different parents. |
+| Results and provider errors | Reuse the verified Sunday normalization/fallback implementation; equivalent SP representation and proven withdrawals are not substantive conflicts. Persist denied provider state; inspect each true conflict against independently corroborated final fields. |
+| HPR | [Failed handoff](https://github.com/ficokelly/Racing-app/actions/runs/47804794031) had 26/27 scoped runners verified, one quarantined existing-link conflict. Use per-field HPR gates, no automatic carryover of Monday's waiver. |
+| Classifier | [Novice/novices correction](https://github.com/ficokelly/Racing-app/commit/c542b0bc61d79e36f8fa44e1f616acd87113698d) includes Ffos Las, AW, graded and handicap regression cases. Run classifier tests before model routing. |
+| Trainer/jockey | Use approved person identity registry and verified prior-day intake; reconcile actual people, explicit zero-run evidence and duplicated historical slots. Reuse certified matching date-specific stats in scoring. |
+| Scoring/publishing latency | [Immutable artifact deduplication](https://github.com/ficokelly/Racing-app/commit/17f55faebbad3080dd1e45ffd84bf625d3080cb6) and [single-pass workflow](https://github.com/ficokelly/Racing-app/actions/runs/47808627394) preserve original model revisions and avoid repeated preparation. Require successful preflight, independent field gates and final feed readback; full execution still needs verification. |
+
+**Mandatory checkpoint decision:** record actual before/after missing horse and date counts, true eligible work, external evidence needs, provider health, and next permitted action. If no eligible work and gaps remain, stop identical retries and perform targeted evidence review; if evidence is new, resume from the latest verified sealed checkpoint. If gaps are zero, integrate complete previous-day results, verify refreshed declarations and advance to applicable HPR/people checks. Do not advance to scoring on an unverified global form census; once verified, a later race-specific declaration/HPR issue is held independently and does not invalidate unrelated ready fields. Never label an untested workflow or a green job alone as complete recovery.
+
+**Tuesday application status:** initial form/V135 audit dispatched and running. All subsequent changes must be mapped to the above gates and verified against its actual output; no unattended end-to-end certification yet.
