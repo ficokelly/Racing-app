@@ -1,0 +1,186 @@
+name: Stage250 Tuesday - Independent recovery controller
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage250-tuesday-controller.yml']
+  workflow_dispatch:
+  workflow_run:
+    workflows:
+      - 'Stage250 Tuesday - Verified form census and V135 audit'
+      - 'Stage250 Tuesday - Targeted verified historical repairs'
+      - 'Stage248 - Hourly all-discipline results reconciliation'
+    types: [completed]
+    branches: [main]
+  schedule:
+    - cron: '7,22,37,52 * 7,8 12 *'
+permissions:
+  actions: write
+  contents: read
+concurrency:
+  group: stage250-tuesday-independent-controller
+  cancel-in-progress: false
+jobs:
+  control:
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.head_repository.full_name == github.repository && (startsWith(github.event.workflow_run.created_at, '2026-12-07') || startsWith(github.event.workflow_run.created_at, '2026-12-08')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      GH_TOKEN: ${{ github.token }}
+      EVENT_NAME: ${{ github.event_name }}
+      AUDIT_RUN: '47819040897'
+      TARGET_DAY: '2026-12-08'
+    steps:
+      - name: Evaluate completed checkpoints and dispatch only missing eligible work
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import datetime as D, json, os, pathlib, re, subprocess, tempfile
+          from zoneinfo import ZoneInfo
+          repo=os.environ["GITHUB_REPOSITORY"]
+          target=os.environ["TARGET_DAY"]
+          now=D.datetime.now(D.timezone.utc)
+          local=now.astimezone(ZoneInfo("Europe/Dublin"))
+          def gh(*args):
+              return subprocess.check_output(["gh",*args],text=True,timeout=60)
+          def api(path):
+              return json.loads(gh("api",f"repos/{repo}/{path}"))
+          def run(id):
+              return api(f"actions/runs/{id}")
+          def runs(name):
+              return api(f"actions/workflows/{name}.yml/runs?branch=main&per_page=50")["workflow_runs"]
+          def download(r,name):
+              folder=pathlib.Path(tempfile.mkdtemp())
+              gh("run","download",str(r["id"]),"--repo",repo,"--name",name,"--dir",str(folder))
+              return folder
+          def load(p,n):
+              return json.loads((p/n).read_text())
+          def report(state,**kw):
+              result={"target":target,"controller_state":state,"checked_at":now.isoformat(),**kw}
+              print(json.dumps(result,indent=2),flush=True)
+              with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+                  f.write("### Stage250 controller\n\n"+json.dumps(result,indent=2)+"\n")
+              pathlib.Path("controller-report.json").write_text(json.dumps(result,indent=2))
+          def dispatch(name,**inputs):
+              args=["workflow","run",name+".yml","--repo",repo,"--ref","main"]
+              for k,v in inputs.items(): args+=["-f",f"{k}={v}"]
+              gh(*args)
+          def trusted(r,name):
+              return r["head_branch"]=="main" and r["path"]==f".github/workflows/{name}.yml" and r["head_repository"]["full_name"].lower()==repo.lower()
+          def age(r):
+              return (now-D.datetime.fromisoformat(r["updated_at"].replace("Z","+00:00"))).total_seconds()
+          def retry_transient(r,name):
+              # Never retry missing-form or provider authorization failures. Retry
+              # only a failed infrastructure step, once, against the same inputs.
+              if r.get("run_attempt")!=1 or r.get("conclusion")!="failure":return False
+              jobs=api(f"actions/runs/{r['id']}/jobs")["jobs"]
+              failed=[s["name"] for j in jobs for s in j.get("steps",[]) if s["conclusion"]=="failure"]
+              if not failed or not all(s in ("Set up job","Run actions/checkout@v4","Run actions/setup-python@v5") for s in failed):return False
+              gh("api","--method","POST",f"repos/{repo}/actions/runs/{r['id']}/rerun-failed-jobs")
+              return True
+          def checkpoint(r,name):
+              assert trusted(r,name) and r["status"]=="completed" and r["conclusion"]=="success"
+              p=download(r,name+"-"+target)
+              s=load(p,"summary.json");receipt=load(p,"checkpoint-receipt.json")
+              assert s["target"]==target and s["monthly_source_audit"]=="ALL_RUNNERS_AUDITED_V135"
+              assert s["production_changed"] is False and receipt["source_run"]==r["id"]
+              assert receipt["status"]=="ENCRYPTED_ACTIONS_ARTIFACT_SAVED"
+              a=api("actions/artifacts/"+str(receipt["artifact_id"]))
+              assert not a["expired"] and a["workflow_run"]["id"]==r["id"]
+              assert a["digest"].removeprefix("sha256:")==receipt["artifact_digest"].removeprefix("sha256:")
+              return p,s
+          def pairs(p):
+              return {(v,str(r["horse_id"]),str(r.get("expected"))) for v,rs in load(p,"exact-date-tasks.json").items() for r in rs}
+          # Allow the verified handoff throughout the actual race day; individual
+          # off-time guards in final-inputs and scoring still prohibit late picks.
+          if local.date().isoformat() not in ("2026-12-07","2026-12-08") or (local.date().isoformat()==target and local.hour>=21):
+              report("OUTSIDE_TUESDAY_RECOVERY_WINDOW");raise SystemExit(0)
+          audit=run(int(os.environ["AUDIT_RUN"]))
+          assert trusted(audit,"stage250-tuesday-form-audit")
+          if audit["status"]!="completed":
+              report("AUDIT_RUNNING",run_id=audit["id"]);raise SystemExit(0)
+          if audit["conclusion"]!="success":
+              state="TRANSIENT_RETRY_REQUESTED" if retry_transient(audit,"stage250-tuesday-form-audit") else "AUDIT_FAILED_REVIEW_REQUIRED"
+              report(state,run_id=audit["id"],conclusion=audit["conclusion"]);raise SystemExit(0)
+          ap,asum=checkpoint(audit,"stage250-tuesday-form-audit")
+          all_batches=[r for r in runs("stage250-tuesday-batch") if trusted(r,"stage250-tuesday-batch")]
+          if any(r["status"]!="completed" for r in all_batches):
+              report("BATCH_RUNNING",run_ids=[r["id"] for r in all_batches if r["status"]!="completed"]);raise SystemExit(0)
+          # Existing worker also dispatches its successor. A grace period plus a
+          # second live query prevents the controller issuing duplicate dispatches.
+          if not all_batches:
+              if age(audit)<300:
+                  report("WAITING_FOR_EXISTING_AUDIT_TRIGGER",run_id=audit["id"]);raise SystemExit(0)
+              if not runs("stage250-tuesday-batch"):
+                  dispatch("stage250-tuesday-batch",source_run=audit["id"],batch_number=1)
+                  report("FIRST_BATCH_DISPATCHED",source_run=audit["id"])
+              else:report("BATCH_ALREADY_DISPATCHED")
+              raise SystemExit(0)
+          latest=max(all_batches,key=lambda r:r["run_number"])
+          if latest["conclusion"]!="success":
+              state="TRANSIENT_RETRY_REQUESTED" if retry_transient(latest,"stage250-tuesday-batch") else "BATCH_FAILED_REVIEW_REQUIRED"
+              report(state,run_id=latest["id"],conclusion=latest["conclusion"]);raise SystemExit(0)
+          bp,bs=checkpoint(latest,"stage250-tuesday-batch")
+          remaining=bs["unique_gap_horses"]
+          actions=load(bp,"batch-actions.json")
+          # A fixed worker authenticates its direct predecessor and receipt,
+          # and persists the input batch number. Do not re-download every
+          # historical report on each periodic check of a long chain.
+          fixed=actions.get("queue_schema")=="stage249-finite-v2"
+          pre=run(bs["source_run"])
+          priorp,priors=checkpoint(pre,"stage250-tuesday-form-audit" if pre["id"]==audit["id"] else "stage250-tuesday-batch")
+          assert pre["id"]!=latest["id"],"CHECKPOINT_CHAIN_CYCLE"
+          if fixed:
+              n=actions["batch_number"]
+              assert isinstance(n,int) and n>=1
+              assert n==1 if pre["id"]==audit["id"] else n>1
+              if pre["id"]!=audit["id"]:
+                  prev_actions=load(priorp,"batch-actions.json")
+                  if prev_actions.get("queue_schema")=="stage249-finite-v2":
+                      assert n==prev_actions["batch_number"]+1,"NONSEQUENTIAL_BATCH"
+          else:
+              # Legacy runs used the worker's own batch sequence; the first
+              # fixed worker may migrate once, without restarting the census.
+              n=latest["run_number"]
+          if remaining:
+              eligible=actions.get("remaining_eligible_dates",[])
+              plan=load(bp,"recovery-playbook.json")
+              due=any(D.datetime.fromisoformat(t)<=now for t in plan.get("cooldown_waiting_tasks",{}).values())
+              # A changed reviewed evidence file can justify one new pass.
+              # Compare only the evidence paths against the actual worker SHA.
+              head=api("commits/main")["sha"]
+              changed=[]
+              if head!=latest["head_sha"]:
+                  comp=api("compare/"+latest["head_sha"]+"..."+head)
+                  changed=[f["filename"] for f in comp.get("files",[]) if re.fullmatch(r"data/stage.*-evidence-\d{4}-\d{2}-\d{2}\.json",f["filename"])]
+              if not (eligible or due or changed):
+                  report("EXTERNAL_EVIDENCE_OR_DEBUT_REVIEW_REQUIRED",run_id=latest["id"],remaining=remaining,batch=n,exact_tasks=len(pairs(bp)),potential_debutants=len(plan["potential_debutants"]),held_dates=plan["requires_external_review"],cooldown_waiting=plan.get("cooldown_waiting_tasks",{}),reason="NO_REAL_ELIGIBLE_WORK")
+                  raise SystemExit(0)
+              if any(r["status"]!="completed" or r["run_number"]>latest["run_number"] for r in runs("stage250-tuesday-batch")):
+                  report("SUCCESSOR_ALREADY_DISPATCHED");raise SystemExit(0)
+              dispatch("stage250-tuesday-batch",source_run=latest["id"],batch_number=n+1)
+              report("NEXT_BATCH_DISPATCHED",source_run=latest["id"],batch=n+1,remaining=remaining,cooldown_due=due,new_evidence_files=changed);raise SystemExit(0)
+          # Inspect recent trusted intake artifacts; only a complete Monday
+          # census can advance, not a partial later artifact or a green job.
+          candidates=api("actions/artifacts?name=stage248-intake-2026-12-07&per_page=100")["artifacts"]
+          valid=[]
+          for a in sorted(candidates,key=lambda x:x["created_at"],reverse=True)[:8]:
+              if a["expired"]:continue
+              rr=run(a["workflow_run"]["id"])
+              if not (trusted(rr,"stage248-incremental-results") and rr["status"]=="completed" and rr["conclusion"]=="success"):continue
+              ip=download(rr,"stage248-intake-2026-12-07");st=load(ip,"state.json")
+              if st["status"]=="VERIFIED_DAY_INTAKE" and st["result_day"]=="2026-12-07" and st["declared"]>0 and st["verified"]+len(st.get("abandoned",[]))==st["declared"] and not any(st.get(k) for k in ("pending","future","missing_metadata","source_errors")):
+                  valid.append(rr);break
+          if not valid:
+              report("WAITING_FOR_COMPLETE_VERIFIED_MONDAY_RESULTS",form_run=latest["id"]);raise SystemExit(0)
+          ir=valid[0]
+          report("FORM_AND_RESULTS_READY_FINAL_INPUTS_DEPLOYMENT_REQUIRED",form_run=latest["id"],intake_run=ir["id"])
+          PY
+      - name: Persist controller decision
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage250-tuesday-controller-decision
+          path: controller-report.json
+          if-no-files-found: warn
+          retention-days: 7
