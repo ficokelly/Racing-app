@@ -3,6 +3,7 @@ No provider retry, no invented ID or pedigree, no bypass of complete-field gates
 """
 import json
 from collections import defaultdict
+from scripts import horse_identity_policy as Identity
 
 # Reuse the pinned-declaration identity method from Stage248's successful
 # 3 December recovery. These commits predate the relevant race off-times.
@@ -89,15 +90,10 @@ def pinned_cards(R, evidence, groups, meta, known):
     return known
 
 def normalized_parent(T,value):
-    """Strip only an explicit trailing country suffix; keep the actual pedigree."""
-    import re
-    codes=r"GB|IRE|FR|USA|GER|JPN|CAN|AUS|NZ|POL|ITY|SPA|ARG|BRZ|SAF|CHI|UAE|DEN|SWE|NOR|CZE|HUN|AUT|BEL|SUI|NED|IND|HK|URU|PER|KOR|QA|TUR"
-    value=re.sub(r"(?:\s+\((?:"+codes+r")\)|\s+(?:"+codes+r"))\s*$","",str(value or "").strip(),flags=re.I)
-    return T.E.parent(value)
+    return Identity.key(value)
 
 def archived_identity_key(T,h):
-    key=(T.V.n(h.get("horse")),normalized_parent(T,h.get("sire")),normalized_parent(T,h.get("dam")))
-    return key if all(key) else None
+    return Identity.pedigree_key(h)
 
 def archive_identity_fields(R,evidence,groups,meta,known):
     """Use retained official result archives, independently checked against full published fields.
@@ -225,7 +221,7 @@ def reviewed_existing_identity(R,db,ref,e,r,ids,cards):
         for hid in sorted(ids):
             card=cards[hid]; name=T.V.n(card["horse"]); key=archived_identity_key(T,card)
             published=[h for h in r["runners"] if T.V.n(h["horse"])==name]
-            if len(published)!=1 or not key or archived_identity_key(T,published[0])!=key:
+            if len(published)!=1 or not key or archived_identity_key(T,published[0])!=key or not Identity.exact(card,published[0]):
                 continue
             hits=[]
             for rid,co in c.execute("select id,course from historical_races where race_date=?",(r["date"],)):
@@ -242,7 +238,7 @@ def reviewed_existing_identity(R,db,ref,e,r,ids,cards):
                 # A reviewed exact source race reference permits a single-run
                 # repair even if an unrelated runner prevents full-field equality.
                 if not (exact_field or exact_reference):continue
-                candidates=[x for x in starters if T.V.n(x[3])==name and archived_identity_key(T,T.V.aid(x))==key and T.V.st(x)==exp.get(name)]
+                candidates=[x for x in starters if T.V.n(x[3])==name and archived_identity_key(T,T.V.aid(x))==key and Identity.exact(card,T.V.aid(x)) and T.V.st(x)==exp.get(name)]
                 if len(candidates)!=1:continue
                 x=candidates[0]
                 if not T.blank(x[2]) and str(x[2])!=str(hid):continue
