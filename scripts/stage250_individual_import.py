@@ -9,6 +9,48 @@ import json
 import math
 import sqlite3
 
+
+def canonicalize_verified_runs(R,active):
+    """Align existing verified scoring-input rows to current declared identities.
+
+    Keep original values privately, leave outcomes/race metadata untouched, and
+    do not rewrite stored HPR ledger keys. Only exact, unique eligible starts
+    with complete non-conflicting pedigrees may be normalized.
+    """
+    from scripts import horse_identity_policy as Identity
+    T=R.T
+    cards={str(x["horse_id"]):x for x in active}
+    results=[]
+    for view in T.VIEWS:
+        db=R.DB/view/"candidate.sqlite";refs=T.refmap(R.DB/view/"candidate-reference.csv")
+        hits,_=T.E.scan(db,active,R.PREV)
+        with sqlite3.connect(db) as c:
+            c.execute("pragma foreign_keys=ON")
+            c.execute("create table if not exists verified_identity_normalization (race_id text not null, runner_key text not null, policy_version text not null, original_json text not null, canonical_json text not null, primary key(race_id,runner_key,policy_version))")
+            for hid,rows in hits.items():
+                card=cards[str(hid)]
+                if not Identity.pedigree_key(card):continue
+                eligible=[r for r in rows if T.eligible_ref(refs.get(r["race_id"]))]
+                counts=C.Counter((r["date"],T.venue(r["course"])) for r in eligible)
+                for r in eligible:
+                    if counts[(r["date"],T.venue(r["course"]))]!=1:continue
+                    if not Identity.exact(card,r) or Identity.pedigree_key(r)!=Identity.pedigree_key(card):continue
+                    if not all(r.get(k) and card.get(k) for k in ("horse","sire","dam")):continue
+                    old_id=str(r.get("horse_id") or "")
+                    # A different source namespace may match by full pedigree,
+                    # but its existing ID is not overwritten.
+                    new_id=old_id or str(hid)
+                    if c.execute("select 1 from historical_runs where race_id=? and runner_key<>? and (horse_source_id=? or horse_name_norm=?)",(r["race_id"],r["runner_key"],new_id,T.I.normname(card["horse"]))).fetchone():continue
+                    before={k:r.get(k) for k in ("horse","horse_id","sire","dam")}
+                    after={k:card.get(k) for k in ("horse","sire","dam")};after["horse_id"]=new_id
+                    if before==after:continue
+                    c.execute("insert or ignore into verified_identity_normalization values(?,?,?,?,?)",(r["race_id"],r["runner_key"],Identity.POLICY_VERSION,json.dumps(before,sort_keys=True),json.dumps(after,sort_keys=True)))
+                    c.execute("update historical_runs set horse_name=?,horse_name_norm=?,horse_source_id=?,sire=?,dam=? where race_id=? and runner_key=?",(after["horse"],T.I.normname(after["horse"]),new_id,after["sire"],after["dam"],r["race_id"],r["runner_key"]))
+                    results.append({"view":view,"horse_id":str(hid),"race_id":r["race_id"],"status":"NORMALIZED_VERIFIED_SCORING_INPUT"})
+            assert c.execute("pragma quick_check").fetchone()==("ok",) and not c.execute("pragma foreign_key_check").fetchone()
+    print("VERIFIED_IDENTITY_NORMALIZATION",json.dumps({"policy":Identity.POLICY_VERSION,"horses_in_scope":len(cards),"updates":dict(C.Counter(r["view"] for r in results)),"ledger_keys_changed":False}),flush=True)
+    return results
+
 def run(R,active,index):
     from scripts import horse_identity_policy as Identity
     T=R.T
