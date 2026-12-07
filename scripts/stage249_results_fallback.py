@@ -139,10 +139,59 @@ def apply_reviewed_people(I,day,groups,records,now):
     return corrected
 
 
+def apply_official_amendments(I,day,groups,candidates,now):
+    """Apply a two-source, full-field official amendment to a matched provider
+    candidate only. No generic rank overrides, no fabricated race."""
+    doc=I.read(I.DATA/("stage249-official-results-"+day+".json"),{})
+    if doc.get("result_day")!=day:return candidates
+    updated=list(candidates)
+    for spec in doc.get("amendments",[]):
+        rid=spec["race_id"]
+        if rid not in groups:continue
+        g=groups[rid]; off=I.moment(g[0]["race_time"])
+        if off>now or off.strftime("%H:%M")!=spec["time"] or I.course(g[0]["course"])!=I.course(spec["course"]):continue
+        urls=spec["sources"]
+        if len({urlparse(u).hostname for u in urls if urlparse(u).scheme=="https"})<2:continue
+        expected={I.horse(h["horse"]):h for h in spec["runners"]}
+        if len(expected)!=len(spec["runners"]) or set(expected)!={I.horse(h["horse"]) for h in g}:continue
+        old={I.horse(n):tuple(v) for n,v in spec["original_outcomes"].items()}
+        if set(old)!=set(expected):continue
+        for idx,r in enumerate(updated):
+            if r.get("date")!=day or I.course(r.get("course"))!=I.course(spec["course"]) or not r.get("external_verification",{}).get("source_race_id"):continue
+            t=I.moment(r.get("off_dt") or r.get("race_time"))
+            if not t or abs((t-off).total_seconds())>720:continue
+            q=copy.deepcopy(r);by={I.horse(h["horse"]):h for h in q["runners"]}
+            # Explicitly confirmed nonrunner may be absent from a provider result.
+            for n in set(expected)-set(by):
+                if I.outcome(expected[n])[0]=="NR":
+                    h={"horse":expected[n]["horse"],"position":None,"status":"NR"}
+                    q["runners"].append(h);by[n]=h
+            if len(by)!=len(q["runners"]) or set(by)!=set(expected):continue
+            if any(I.outcome(by[n]) not in (old[n],I.outcome(expected[n])) for n in expected):continue
+            if any(by[n].get("sp") not in (None,"") and I.outcome(expected[n])[0]!="NR" and not I.metadata_equal("sp",by[n]["sp"],expected[n]["sp"]) for n in expected):continue
+            for n,h in by.items():
+                p=expected[n]; st,pos=I.outcome(p)
+                if I.outcome(h)!=(st,pos):h.update(position=pos,status=st,terminal_evidence=urls)
+                if st!="NR":
+                    for k in ("trainer","jockey","sp"):
+                        # Full actual person and price independently reviewed.
+                        h[k]=p[k]
+                        h.setdefault("person_evidence",{})[k]=urls
+                    # Published finish-order distances remain physical margins,
+                    # not a new invented distance for the stewards' placement.
+                    if p.get("overall_beaten") is not None:h["overall_beaten"]=p["overall_beaten"]
+            if I.validate(q,g,now) is not None:continue
+            q["external_verification"]={**q["external_verification"],"official_amendment_sources":urls,"official_amendment":spec["reason"]}
+            updated[idx]=q
+            print("OFFICIAL_FULL_FIELD_AMENDMENT_VERIFIED",rid,flush=True)
+    return updated
+
+
 def reviewed_candidates(I,day,groups,candidates,now,errors,allow_remote=True):
     """Retained exact human-reviewed terminal outcomes; validate full field
     before admitting any changed candidate. Add absent race only on a second
     source exact match to the independently reviewed full field and SP list."""
+    candidates=apply_official_amendments(I,day,groups,candidates,now)
     doc=I.read(I.DATA/"stage249-sunday-results-review.json",{})
     if doc.get("result_day")!=day:return candidates
     actions=[]
