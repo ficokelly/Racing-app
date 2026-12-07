@@ -126,8 +126,8 @@ jobs:
           mkdir -p -m 700 "$GNUPGHOME"
           cat "$w"/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$w/restored"
           rm -rf "$w/sealed"
-      - name: Repair bounded exact historical dates with verified source field cache
-        timeout-minutes: 40
+      - name: Bulk merge retained Kaggle once; reconcile only remaining reviewed gaps
+        timeout-minutes: 55
         env:
           HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
         run: |
@@ -195,6 +195,32 @@ jobs:
           T.dump(R.DB/"stage248-monthly-source-index.json",index)
           monthly=R.monthly_compare(active,index)
           assert all({str(r["horse_id"]) for r in rr}==set(cards) for rr in monthly.values()),"CURRENT_AUDIT_INCOMPLETE"
+          # First merge all trustworthy fields already in the retained monthly
+          # source. This is not a generic provider retry or external web repair.
+          # Authenticate the V135 archive once per exact census/source key.
+          bulk_path=R.DB/"stage250-kaggle-bulk-receipt.json"
+          bulk_key=T.digest({"target":R.TARGET,"source_index":index["key"],"version":135,"identities":sorted((hid,*identity(h)) for hid,h in cards.items()),"schema":"v135-bulk-census-v1"})
+          bulk=T.read(bulk_path,{})
+          if bulk.get("key")!=bulk_key:
+              assert index["version"]==135
+              def features(reports):
+                  return {(v,str(h["horse_id"]),x["date"],str(x["source_race_id"]),k) for v,rows in reports.items() for h in rows for x in h["richer_source_fields"] for k in x["fields"]}
+              def starts(reports):
+                  return {(v,str(h["horse_id"]),x["date"],str(x["source_race_id"])) for v,rows in reports.items() for h in rows for x in h["missing_starts"]}
+              bfeat,bstart=features(monthly),starts(monthly)
+              bsummary={v:R.Monthly.summary(rr) for v,rr in monthly.items()}
+              print("KAGGLE_BULK_BEGIN",json.dumps({"version":135,"runners":len(active),"views":bsummary,"feature_tasks":len({x[1:] for x in bfeat}),"missing_start_tasks":len({x[1:] for x in bstart})}),flush=True)
+              src=R.retained_kaggle_source()
+              repairs=R.jumps_monthly_merge(active,monthly,src,135,bulk_index=index)
+              monthly=R.monthly_compare(active,index)
+              afeat,astart=features(monthly),starts(monthly)
+              bulk={"key":bulk_key,"status":"VERIFIED_CENSUS_BULK_MERGE_READBACK","target":R.TARGET,"version":135,"runners":len(active),"source_rows_scanned":index["source_rows_scanned"],"source_latest_eligible_date":index["source_latest_eligible_date"],"before":bsummary,"after":{v:R.Monthly.summary(rr) for v,rr in monthly.items()},"before_unique_features":len({x[1:] for x in bfeat}),"after_unique_features":len({x[1:] for x in afeat}),"cleared_view_feature_tasks":len(bfeat-afeat),"new_view_feature_tasks":len(afeat-bfeat),"cleared_view_start_tasks":len(bstart-astart),"new_view_start_tasks":len(astart-bstart),"actions":dict(C.Counter(r["view"]+":"+r["status"] for r in repairs)),"enriched_fields":dict(C.Counter(f for r in repairs if r["status"]=="ENRICHED" for f in r.get("fields",[]))),"scope":"ALL_DECLARED_RUNNERS_BOTH_VIEWS_NOT_ALL_HORSES_IN_ARCHIVE","production_changed":False,"score_ready":False}
+              assert not (astart-bstart),"KAGGLE_BULK_NEW_MISSING_START_REGRESSION"
+              T.dump(bulk_path,bulk)
+              before=R.reviews(active,ov,ev)
+          assert bulk.get("status")=="VERIFIED_CENSUS_BULK_MERGE_READBACK" and bulk["key"]==bulk_key
+          T.dump(R.OUT/"kaggle-bulk-receipt.json",bulk)
+          print("KAGGLE_BULK_READBACK",json.dumps(bulk),flush=True)
           impact=Q.impact_dates(before,monthly,R.PREV,R.gap)
           from scripts import recovery_evidence_gate as G, recovery_validation_worklist as W
           intake=T.read(R.OUT/"external-validation-intake.json")
@@ -329,6 +355,8 @@ jobs:
               T.dump(R.OUT/(v+"-form-review.json"),rows)
           summary={"target":R.TARGET,"source_run":int(__import__('os').environ['CHAIN_SOURCE_RUN']),"status":"EXACT_DATE_BATCH_READBACK","races":len({r["race_id"] for r in active}),"active_runners":len(active),"meetings":dict(C.Counter(r.get("course") for r in active)),"counts":counts,"unique_gap_horses":len({str(x["horse_id"]) for rows in work.values() for x in rows}),"unique_horse_date_pairs":len({(str(x["horse_id"]),x.get("expected")) for rows in work.values() for x in rows}),"overlap":ov,"monthly_source_audit":"ALL_RUNNERS_AUDITED_V135","sunday_results":"VERIFIED_INTEGRATED","monday_results":"PENDING_COMPLETE_DAY_INTAKE","hpr":"NOT_RUN","score_ready":False,"production_changed":False,"final_live_census_required":True}
           T.dump(R.OUT/"gap-worklist.json",work)
+          summary["kaggle_bulk_integration"]=bulk["status"]
+          summary["kaggle_bulk_feature_tasks_remaining"]=bulk["after_unique_features"]
           T.dump(R.OUT/"summary.json",summary)
           print("TUESDAY_CENSUS",json.dumps(summary,default=str),flush=True)
           PY
