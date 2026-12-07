@@ -45,6 +45,10 @@ SATURDAY_RULES_REVIEW={
     # Exact IDs only; genuine point-to-point races remain excluded.
     "893449": ("2025-04-21", "Cork", "IRELAND", "NH Flat"),
     "893450": ("2025-04-21", "Cork", "IRELAND", "NH Flat"),
+    # 6 April 2026 licensed Cork bumpers, exact Racing Post source IDs.
+    # Independently corroborated Irish Racing final fields in Batch 3 evidence.
+    "917073": ("2026-04-06", "Cork", "IRELAND", "NH Flat"),
+    "917074": ("2026-04-06", "Cork", "IRELAND", "NH Flat"),
     # Independently corroborated licensed Rules races; exact source IDs only.
     "942175": ("2026-10-07", "Sedgefield", "GB", "Chase"),
     "780909": ("2021-03-24", "Tipperary", "IRELAND", "NH Flat"),
@@ -95,7 +99,7 @@ def monday_reviewed_rules_field(data):
     if _prior_monday_valid(data):return True
     race,rows,title,raw=data
     source=str(raw).rsplit(":",1)[-1]
-    reviewed={"942175":("2026-10-07","Sedgefield","chase"),"780909":("2021-03-24","Tipperary","nhflat")}.get(source)
+    reviewed={"942175":("2026-10-07","Sedgefield","chase"),"780909":("2021-03-24","Tipperary","nhflat"),"917073":("2026-04-06","Cork","nhflat"),"917074":("2026-04-06","Cork","nhflat")}.get(source)
     if not reviewed:return False
     day,course,kind=reviewed
     kinds={"chase":{"chase","steeplechase"},"nhflat":{"nhflat","nationalhuntflat","nhf"}}
