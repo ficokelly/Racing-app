@@ -1,0 +1,73 @@
+name: Stage250 - Public racing website access probe
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage250-public-website-probe.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Probe public result and profile pages only
+        run: |
+          python - <<'PY'
+          import urllib.request,urllib.error,urllib.robotparser,urllib.parse,time,re,html,json
+          from concurrent.futures import ThreadPoolExecutor
+          cases=[
+            ("Racing Post","result","https://www.racingpost.com/results/36/newbury/2026-11-27/934352/",["Stick To The Board","Days Of Joy","Jetaway Holiday"],["Newbury"]),
+            ("Sporting Life","result","https://www.sportinglife.com/racing/results/2026-11-27/newbury/950484/play-coral-racing-super-series-for-free-national-hunt-maiden-hurdle-gbb-race-div-2",["Stick To The Board","Days Of Joy","Jetaway Holiday"],["Newbury"]),
+            ("At The Races","racecard","https://www.attheraces.com/racecard/Wolverhampton/08-December-2026/1730",["Aintnostoppinusnow","Gizzakiss","On The Queue Tee"],["Wolverhampton"]),
+            ("Irish Racing","racecard","https://www.irishracing.com/racecards/Tue-8th-December-2026/Punchestown",["Devonshire Bridge","Thats It Now","Dawn Cassidy"],["Punchestown"]),
+            ("Racing Brief","result","https://racingbrief.com/results/2026-11-23/kempton/12-25",["Temple","Kiss For An Angel","Aukus"],["Kempton"]),
+            ("P2P.ie","profile","https://p2p.ie/horses.php?horse_id=70922",["Tayant Blue"],[])
+          ]
+          agent="HotPotsPublicDataProbe/1.0"
+          def normalize(s):return re.sub(r"[^a-z0-9]","",html.unescape(s).lower())
+          def fetch(url,cap):
+              request=urllib.request.Request(url,headers={"User-Agent":agent,"Accept":"text/html,text/plain"})
+              with urllib.request.urlopen(request,timeout=12) as r:
+                  return r.status,r.read(cap).decode("utf-8","replace"),r.geturl()
+          def probe(case):
+              name,kind,url,expected,context=case
+              start=time.monotonic();out={"site":name,"kind":kind,"url":url}
+              try:
+                  parts=urllib.parse.urlsplit(url)
+                  robots=parts.scheme+"://"+parts.netloc+"/robots.txt"
+                  try:
+                      _,text,_=fetch(robots,256000)
+                      rp=urllib.robotparser.RobotFileParser();rp.parse(text.splitlines())
+                      if not rp.can_fetch(agent,url):
+                          return {**out,"status":"ROBOTS_DISALLOWED"}
+                  except urllib.error.HTTPError as e:
+                      if e.code!=404:return {**out,"status":"ROBOTS_UNAVAILABLE","http":e.code}
+                  status,body,final=fetch(url,3000000)
+                  visible=re.sub(r"<(script|style)\b[^>]*>.*?</\1>"," ",body,flags=re.I|re.S)
+                  visible=re.sub(r"<[^>]+>"," ",visible)
+                  plain=normalize(visible)
+                  hits=[x for x in expected if normalize(x) in plain]
+                  context_hits=[x for x in context if normalize(x) in plain]
+                  out.update(http=status,final_url=final,bytes_read=len(body.encode()),matched_names=hits,expected_names=len(expected),context_matches=context_hits,elapsed_seconds=round(time.monotonic()-start,2))
+                  out["status"]="EXPECTED_TEXT_RETRIEVED" if len(hits)==len(expected) and len(context_hits)==len(context) else "CONTENT_INCOMPLETE_OR_DYNAMIC"
+                  out["verified_full_result"]=False
+              except urllib.error.HTTPError as e:
+                  out.update(status="HTTP_HELD",http=e.code)
+              except Exception as e:
+                  out.update(status="ACCESS_HELD",error=type(e).__name__)
+              return out
+          with ThreadPoolExecutor(max_workers=3) as pool:
+              results=list(pool.map(probe,cases))
+          for row in results:print("PUBLIC_SOURCE_PROBE",json.dumps(row),flush=True)
+          print("PROBE_SUMMARY",json.dumps({"tested":len(results),"expected_text_retrieved":sum(r["status"]=="EXPECTED_TEXT_RETRIEVED" for r in results),"database_writes":0,"validation_authority":False}))
+          open("website-probe.json","w").write(json.dumps(results,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: public-website-probe
+          path: website-probe.json
+          retention-days: 7
