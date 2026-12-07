@@ -107,8 +107,10 @@ def chronological_cached():
     assert prior["target"]==DAY and prior["unique_gap_horses"]==0 and prior["sunday_results"]=="VERIFIED_AND_INTEGRATED" and not prior["final_live_census_required"]
     scope=T.read(W/"prior/hpr-applicable-race-plan.json")
     assert len(scope)==prior["races"] and len({str(x["race_id"]) for x in scope})==len(scope)
-    assert all(x["status"] in ("HPR_VERIFIED_FIELD","HPR_NOT_REQUIRED","OFF_OR_VOID") for x in scope)
-    approved={str(x["race_id"]):x for x in scope if x["status"] in ("HPR_VERIFIED_FIELD","HPR_NOT_REQUIRED")}
+    assert all(x["status"] in ("HPR_VERIFIED_FIELD","HPR_NOT_REQUIRED","HPR_GAP_USER_WAIVER","OFF_OR_VOID") for x in scope)
+    waiver={str(x["race_id"]):set(x.get("gap_horse_ids",[])) for x in scope if x["status"]=="HPR_GAP_USER_WAIVER"}
+    assert all(rid=="rac_32306831154" and ids=={"hrs_36454278"} for rid,ids in waiver.items()),"UNAPPROVED_HPR_WAIVER"
+    approved={str(x["race_id"]):x for x in scope if x["status"] in ("HPR_VERIFIED_FIELD","HPR_NOT_REQUIRED","HPR_GAP_USER_WAIVER")}
     assert prior["score_ready"] is True and m["target_exclusive"]==DAY
     audited=T.read(W/"prior/hpr-review.json")
     rated={str(x["horse_id"]) for x in audited if x["status"]=="VERIFIED"}
@@ -165,25 +167,24 @@ def chronological_cached():
         if model in ("D137_HPR_ABILITY_GRADE","D137_HPR_ABILITY_OR","D_FORM_DEBUT_EIGHT_PILLARS__SR","D_FORM_WEIGHT_OR_GRADE__ROI"):return "D_specialists"
         return model
     z=fresh(); initial=fields(z)
-    live_ids={str(h["horse_id"]) for h in z["runners"] if h.get("date")==DAY and T.active_runner(h)}
-    assert live_ids<=set(identities),"NEW_DECLARATION_NEEDS_FORM_AUDIT"
-    all_active=[h for h in z["runners"] if h.get("date")==DAY and T.active_runner(h)]
+    live_ids={str(h["horse_id"]) for h in z["runners"] if h.get("date")==DAY and str(h["race_id"]) in approved and T.active_runner(h) and clock(h)>now()+D.timedelta(minutes=2)}
+    print("CURRENT_DECLARATION_DELTA",json.dumps(sorted(live_ids-set(identities))),flush=True)
+    all_active=[h for h in z["runners"] if str(h["horse_id"]) in live_ids and h.get("date")==DAY and T.active_runner(h)]
     matched=[h for h in all_active if str(h["horse_id"]) in identities and identities[str(h["horse_id"])]==[str(h.get(k)) for k in ("horse","sire","dam")]]
     review=R.monthly_gate(R.reviews(matched,[],ev),R.monthly_compare(matched,index))
     form_ok=set.intersection(*({str(x["horse_id"]) for x in rows if not R.gap(x)} for rows in review.values()))
-    assert form_ok==live_ids,"FINAL_CURRENT_FORM_GATE_FAILED"
+    print("CURRENT_FORM_HELD_IDS",json.dumps(sorted(live_ids-form_ok)),flush=True)
     identity_now={str(h["horse_id"]):[str(h.get(k)) for k in ("horse","sire","dam","last_run")] for h in matched}
     def field_ok(rr):
-        return bool(rr) and all(str(h["horse_id"]) in form_ok and (approved[str(h["race_id"])]["status"]=="HPR_NOT_REQUIRED" or str(h["horse_id"]) in rated) and identity_now[str(h["horse_id"])]==[str(h.get(k)) for k in ("horse","sire","dam","last_run")] for h in rr)
+        return bool(rr) and all(str(h["horse_id"]) in form_ok and (approved[str(h["race_id"])]["status"]=="HPR_NOT_REQUIRED" or str(h["horse_id"]) in rated or str(h["horse_id"]) in waiver.get(str(h["race_id"]),set())) and identity_now[str(h["horse_id"])]==[str(h.get(k)) for k in ("horse","sire","dam","last_run")] for h in rr)
     print("MONDAY_SPECIALIST_SCOPE",json.dumps({"verified_form":len(form_ok),"verified_hpr_fields":len(approved)}),flush=True)
     existing={r["race_id"] for r in T.read(DATA/"strategy-combined-14d.json",{}).get("races",[]) if r.get("date")==DAY}
     queue=sorted((rid for rid,rr in initial.items() if rid not in existing and clock(rr[0])>now()+D.timedelta(minutes=2)),key=lambda rid:clock(initial[rid][0]))
-    # Global readiness: require actual verified identity and arithmetic for every planned role before any scoring.
-    for rid in queue:
-        assert all(p is not None for roles in stats(initial[rid]).values() for p in roles.values()),("UNVERIFIED_TRAINER_OR_JOCKEY_14D_RECORD",rid)
+    # Independent field-level gates; unrelated declarations cannot suppress all forecasts.
     plan={};report=[];results=[];cache={};errors={};batch_fps={};done=set()
     for rid in queue:
         try:
+            assert all(p is not None for roles in stats(initial[rid]).values() for p in roles.values()),"UNVERIFIED_TRAINER_OR_JOCKEY_14D_RECORD"
             typ=classify(initial[rid],routes);assert field_ok(initial[rid]) and approved[rid]["model"]==routes[typ]["model"] and approved[rid]["race_type"]==typ,"HPR_OR_FORM_SCOPE_CHANGED";plan[rid]=(typ,routes[typ]["model"],family(typ))
         except Exception as exc:report.append({"race_id":rid,"status":"HELD_CLASSIFICATION","reason":repr(exc)[:300]})
     queue=[rid for rid in queue if rid in plan]
@@ -293,14 +294,18 @@ def chronological_cached():
  else:dest.parent.mkdir(parents=True,exist_ok=True);dest.symlink_to(cached.resolve(),target_is_directory=True)"""
                 assert txt.count(old_download)==1,"DOWNLOAD_CACHE_ANCHOR_CHANGED"
                 txt=txt.replace(old_download,new_download,1)
+                # Restore the corrected race classifier after the original frozen model sources.
+                freeze="S.run(['git','restore','--source',pin,'--worktree','--',*frozen],check=True)"
+                assert txt.count(freeze)==1,"FROZEN_CODE_ANCHOR_CHANGED"
+                txt=txt.replace(freeze,freeze+"\nS.run(['git','restore','--source',os.environ['GITHUB_SHA'],'--worktree','--','scripts/stage143_specialist_evidence_2026.py'],check=True)",1)
                 # Child timeouts are enforced inside the original adapter
                 # runner too, so no orphan process can hold up the next group.
-                txt=txt.replace("timeout=7200)","timeout=600)")
+                txt=txt.replace("timeout=7200)","timeout=900)")
                 compile(txt,str(engine),"exec");engine.write_text(txt)
                 o=P.Path("stage196-output")
                 for n in ("interim-combined.csv","all-runners.csv"):(o/n).unlink(missing_ok=True)
                 try:
-                    S.run([sys.executable,"-u",str(engine)],check=True,timeout=min(remaining(),780))
+                    S.run([sys.executable,"-u",str(engine)],check=True,timeout=min(remaining(),1200))
                 finally:
                     S.run(["git","restore","--source",os.environ["GITHUB_SHA"],"--worktree","--","*.py","data/strategy-historical-model.json","data/strategy-model-b-historical.json","data/strategy-model-c-historical.json","data/roi-racetype-route-map.json","reports/stage30/stage30-summary.json"],check=True)
                     T.dump(DATA/"racecards.json",subset)
@@ -353,7 +358,7 @@ def chronological_cached():
             person=stats(rr)
             assert all(p is not None for roles in person.values() for p in roles.values()),"UNVERIFIED_TRAINER_OR_JOCKEY_14D_RECORD"
             hs=ledger_status if uses_ledger(model) else ("APPROVED_ADAPTER_HPR" if model.startswith(("D137_HPR","D142_")) or group=="classifier" else "NOT_REQUIRED")
-            race.update(input_coverage_status="PARTIAL_NOT_CERTIFIED",form_recovery_status="VERIFIED_COMPLETE_FOR_FIELD",form_gap_horses=[],hpr_recovery_status="NOT_REQUIRED" if approved[rid]["status"]=="HPR_NOT_REQUIRED" else "VERIFIED_APPLICABLE_FIELD",people_coverage_status="PARTIAL_NOT_CERTIFIED",source_checkpoint_run=int(os.environ["SOURCE_RUN"]),nap_nb=None)
+            race.update(input_coverage_status="PARTIAL_NOT_CERTIFIED",form_recovery_status="VERIFIED_COMPLETE_FOR_FIELD",form_gap_horses=[],hpr_recovery_status=("USER_APPROVED_MISSING_HPR" if rid in waiver else "NOT_REQUIRED" if approved[rid]["status"]=="HPR_NOT_REQUIRED" else "VERIFIED_APPLICABLE_FIELD"),hpr_gap_horse_ids=sorted(waiver.get(rid,set())),people_coverage_status="PARTIAL_NOT_CERTIFIED",source_checkpoint_run=int(os.environ["SOURCE_RUN"]),nap_nb=None)
             for h in race["runners"]:
                 h["trainer_14d"]=person[h["horse_id"]]["trainer"];h["jockey_14d"]=person[h["horse_id"]]["jockey"]
             # Rank output is published without the optional commentary scan;
@@ -374,6 +379,7 @@ def chronological_cached():
             print("MONDAY_RACE_END",json.dumps(row,default=str),flush=True)
     T.dump(OUT/"chronological-selections.json",results)
     print("MONDAY_CACHED_COMPLETE",json.dumps({"published":len(results),"families_attempted":sorted(done),"held":report,"cached_people":len(person_cache)},default=str),flush=True)
+    assert results or not queue,"NO_ACTUAL_SELECTIONS_PUBLISHED"
 
 if __name__=="__main__":
     chronological_cached()
