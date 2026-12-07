@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 from scripts import stage201_recent_history as S, stage203_identity_recovery as E, stage203c_consolidated_history as V, stage203d_archive_recovery as A
 from scripts import rhp_stage74_external_gap_recovery as PE
 from scripts.rhp_runner_eligibility import active_runner
+from scripts import rules_race_scope as Scope
 import stage4_match_all_recurring_races as R
 import import_historical_ukie as I
 
@@ -184,7 +185,7 @@ def external_field(e):
     assert rank_complete(states(rr))
     return {**r,'source':'verified PuntersEdge final results' if r.get('source')=='verified PuntersEdge final results' else 'Stage239 externally reviewed result','external_verification':{'source_urls':e['sources'],'field_sha256':digest(r),'full_field_confirmed':True}}
 def eligible_ref(r):
-    return bool(r and r.get('region_scope','').upper() in ('GB','IRELAND') and 'pointtopoint' not in V.n(r.get('race_name')).lower())
+    return bool(r and Scope.classify(r.get('race_type'),r.get('race_name'),r.get('region_scope'))==Scope.RULES)
 def audit(db,ref,active,overlaps,final,ev):
     hits,others=E.scan(db,active,TARGET);refs=refmap(ref)
     eligible=C.defaultdict(list);outside=C.defaultdict(list)
@@ -222,7 +223,7 @@ def get_full(c,rid):
 def valid_field(data):
     race,runs,title,raw=data
     st={V.n(x[3]):V.st(x) for x in runs if V.st(x)[0]!='NR'}
-    return bool(len(race)==9 and race[1]<TARGET and R.region(race[2]) in ('GB','IRELAND') and race[3] and race[4] and race[5] and race[6] and title and 'pointtopoint' not in V.n(title).lower() and len(st)==len(runs) and rank_complete(st) and all(all(x[i] for i in (2,9,10,17,18)) for x in runs) and len({x[2] for x in runs})==len(runs))
+    return bool(len(race)==9 and race[1]<TARGET and R.region(race[2]) in ('GB','IRELAND') and race[3] and race[4] and race[5] and race[6] and Scope.classify(race[3],title,R.region(race[2]))==Scope.RULES and len(st)==len(runs) and rank_complete(st) and all(all(x[i] for i in (2,9,10,17,18)) for x in runs) and len({x[2] for x in runs})==len(runs))
 def merge_field(db,ref,data,verified=True):
     # Insert a complete exact field, or fill a uniquely matched partial field.
     # No destructive merge, no nonblank identity/outcome changes without exact evidence.
