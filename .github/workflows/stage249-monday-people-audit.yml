@@ -1,0 +1,109 @@
+name: Stage249 Monday - Independent trainer jockey validation
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage249-monday-people-audit.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage249-monday-people-audit
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore independently verified Sunday results, local audit only
+        run: |
+          set -euo pipefail
+          [[ "$(TZ=Europe/Dublin date +%F)" == "2026-12-07" ]]
+          mkdir -p "$RUNNER_TEMP/people-report" stage249-people-intake
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/47750849346" | jq -e --arg repo "$GITHUB_REPOSITORY" '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .head_repository.full_name==$repo and .path==".github/workflows/stage248-incremental-results.yml"' >/dev/null
+          timeout 60s gh run download 47750849346 --repo "$GITHUB_REPOSITORY" --name stage248-intake-2026-12-06 --dir stage249-people-intake
+          python - <<'PY'
+          import json, pathlib as P
+          from scripts import stage248_incremental_results as I
+          def read(p):return json.loads(P.Path(p).read_text())
+          p=P.Path('stage249-people-intake')
+          s=read(p/'state.json');ck=read(p/'checkpoint.json');doc=read(p/'verified-results.json')
+          assert s['result_day']==ck['result_day']==doc['date']=='2026-12-06'
+          assert s['status']=='VERIFIED_DAY_INTAKE' and s['verified']==s['declared']==22
+          assert not any(s.get(k) for k in ('pending','future','missing_metadata','source_errors'))
+          assert ck['payload_sha256']==I.digest(ck['payload'])
+          assert len(doc['results'])==22
+          f=P.Path('data/racing-results/2026-12-06.json');old=read(f)
+          f.write_text(json.dumps({'date':'2026-12-06','results':doc['results']+[r for r in old['results'] if r.get('status') in ('abandoned','superseded')]}))
+          print('VERIFIED_SUNDAY_RESTORED',len(doc['results']),flush=True)
+          PY
+      - name: Recompute and audit actual 14-day coverage without publishing
+        run: |
+          set -euo pipefail
+          python scripts/stage32_form_rebuild.py --as-of 2026-12-06 --no-wrapper
+          python - <<'PY'
+          import collections as C, datetime as D, json, os, pathlib as P
+          from scripts import stage32_form_rebuild as F
+          from scripts.rhp_runner_eligibility import active_runner
+          from scripts.form_person_aliases import person_key
+          def read(p):return json.loads(P.Path(p).read_text())
+          assert person_key('Ben Smith(5)')==person_key('Ben Smith(6)')==person_key('Ben Smith')
+          assert person_key('Ben Smith')!=person_key('Megan Smith')
+          z=read('data/strike-rates.json');a=read('reports/stage32/form-rebuild-audit.json');cards=read('data/racecards.json')
+          q=z['periods']['14'];assert z['as_of']=='2026-12-06'
+          assert q['dates_available']==[(D.date(2026,12,7)-D.timedelta(days=i)).isoformat() for i in range(14,0,-1)]
+          active=[h for h in cards['runners'] if h.get('date')=='2026-12-07' and active_runner(h)]
+          report={'as_of':z['as_of'],'cards_collected_at':cards['collected_at'],'active_runners':len(active),'races':len({h['race_id'] for h in active}),'sunday':{k:z['periods']['1'][k] for k in ('runners','identity_gaps','coverage_guard')},'coverage':q['coverage_guard'],'effective_coverage':q['effective_form_coverage'],'people':{},'race_review':[]}
+          for role in ('trainer','jockey'):
+              mapping=q[role+'s'];by={}
+              for h in active:
+                  key=h.get(role+'_id') or 'name:'+person_key(h.get(role))
+                  by.setdefault(key,{'name':h.get(role),'id':h.get(role+'_id'),'races':[]})['races'].append({'time':h['race_time'],'course':h['course'],'horse':h['horse']})
+              missing=[];invalid=[];valid=0
+              for key,h in by.items():
+                  v=mapping.get(h['id']) or mapping.get('name:'+person_key(h['name']))
+                  if v is None:missing.append(h);continue
+                  n=v.get('runs' if role=='trainer' else 'rides');w=v.get('wins');sr=v.get('strike_rate')
+                  if person_key(v['name'])!=person_key(h['name']) or not isinstance(n,int) or not isinstance(w,int) or not 0<=w<=n or not isinstance(sr,(int,float)) or abs(sr-(100*w/n if n else 0))>.11:
+                      invalid.append({**h,'record':v});continue
+                  valid+=1
+              report['people'][role]={'required':len(by),'valid':valid,'missing':missing,'invalid':invalid}
+          for day,v in a['coverage_guard']['by_day'].items():
+              for k in v['missing_or_ambiguous_races']:report['race_review'].append({'date':day,'key':k})
+          cache=F.cache_index(F.load_json(F.CACHE_FILE));audit=C.Counter()
+          for f in (P.Path('data/racecards-archive.json'),P.Path('data/racecards.json')):
+              if f.exists():F.combine_person_cache(cache,F.load_json(f),f.name,audit)
+          rows,_=F.get_best_rows(D.date(2026,12,6),cache,audit)
+          gaps=[]
+          for g in rows:
+              if g.get('trainer') and g.get('jockey'):continue
+              for race in F.load_json(F.RESULTS_DIR/(g['date']+'.json')).get('results',[]):
+                  if F.course_key(race.get('course'))!=g['form_course']:continue
+                  for h in race.get('runners',[]):
+                      if F.horse_key(h.get('horse'))!=g['form_horse'] or not F.is_starter(h):continue
+                      key=F.runner_key(g['date'],race['course'],race.get('off_dt') or race.get('race_time') or race.get('off'),h['horse'])
+                      gaps.append({'key':key,'horse':h['horse'],'position':h.get('position'),'status':h.get('status'),'trainer':h.get('trainer'),'jockey':h.get('jockey'),'missing_trainer':not g.get('trainer'),'missing_jockey':not g.get('jockey')})
+          report['exact_person_gaps']=gaps
+          report['verified_complete']=False # independent 14-day fixture completeness not yet proven
+          out=P.Path(os.environ['RUNNER_TEMP'])/'people-report'
+          (out/'summary.json').write_text(json.dumps(report,indent=2))
+          print('MONDAY_PEOPLE_AUDIT',json.dumps(report),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage249-monday-people-audit
+          path: ${{ runner.temp }}/people-report/
+          if-no-files-found: warn
+          retention-days: 7
