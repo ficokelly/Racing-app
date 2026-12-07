@@ -83,7 +83,7 @@ def main():
         report["people"][role]={"required":len(declared),"verified":verified}
     report["verified_inactivity"]=inactive
     report["status"]="ALL_CURRENT_DECLARED_PEOPLE_VERIFIED" if complete and not report["missing"] and not report["invalid"] and all(x["required"]==x["verified"] for x in report["people"].values()) else "PEOPLE_REVIEW_REQUIRED"
-    report["source_run"]=int(os.environ["GITHUB_RUN_ID"]);report["cards_collected_at"]=cards["collected_at"]
+    report["source_run"]=int(os.environ["GITHUB_RUN_ID"]);report["final_source_run"]=int(os.environ["SOURCE_RUN"]);report["cards_collected_at"]=cards["collected_at"]
     report["scope"]="UK and Ireland verified fixture census; no fabricated zero activity"
     save(root/"summary.json",report)
     for x in report["missing"]+report["invalid"]:print("EXACT_PERSON_REVIEW_TASK",json.dumps(x),flush=True)
