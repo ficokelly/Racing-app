@@ -1,0 +1,116 @@
+name: Stage250 - PuntersEdge paid API coverage audit
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage250-puntersedge-probe.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      PUNTERSEDGE_API_KEY: ${{ secrets.PUNTERSEDGE_API_KEY }}
+    steps:
+      - name: Read-only targeted GB/IE historical results and race form audit
+        run: |
+          python - <<'PY'
+          import datetime as D,json,os,re,time,urllib.request,urllib.parse,urllib.error
+          from zoneinfo import ZoneInfo
+          key=os.environ.get("PUNTERSEDGE_API_KEY")
+          assert key,"MISSING_CONFIGURED_API_KEY"
+          cases=[
+            ("2026-04-06","Cork","Boundfornowhere"),
+            ("2026-10-14","Nottingham","Mr Tony"),
+            ("2026-11-16","Plumpton","Crock's Bottom"),
+            ("2026-11-26","Chelmsford","Masego"),
+            ("2026-11-26","Chelmsford","Cavalry Call"),
+            ("2026-11-26","Thurles","Dunleer Crystal"),
+            ("2026-12-03",None,"Opal Storm"),
+            ("2026-12-03",None,"Alondra"),
+            ("2026-11-27","Newbury","Days of Joy")
+          ]
+          base="https://api.puntersedge.online"
+          calls=[];hold=False;cache={}
+          def norm(s):
+              return re.sub(r"[^a-z0-9]","",re.sub(r"\s*\((GB|IRE|FR|AW)\)\s*$","",str(s or ""),flags=re.I).lower())
+          def get(path,params):
+              global hold
+              if hold or len(calls)>=22:return None,"REQUEST_BUDGET_OR_PROVIDER_HOLD",{}
+              url=base+path+"?"+urllib.parse.urlencode(params)
+              row={"endpoint":path,"params":params}
+              calls.append(row)
+              try:
+                  req=urllib.request.Request(url,headers={"X-API-Key":key,"Accept":"application/json","User-Agent":"RacingHotPots-CoverageAudit/1.0"})
+                  with urllib.request.urlopen(req,timeout=20) as r:
+                      data=json.load(r);headers={n:r.headers.get(n) for n in ("X-Limit-Applied","X-Archive-Window-Days","X-Credits-Used","X-Credits-Remaining","Retry-After") if r.headers.get(n)}
+                      row.update(http=r.status,headers=headers)
+                  time.sleep(0.35)
+                  return data,None,headers
+              except urllib.error.HTTPError as e:
+                  row["http"]=e.code
+                  if e.code in (401,402,403,406,429) or e.code>=500:hold=True
+                  return None,"HTTP_"+str(e.code),{}
+              except (OSError,ValueError,TypeError) as e:
+                  row["error"]=type(e).__name__
+                  return None,row["error"],{}
+          for day in sorted({d for d,_,_ in cases}):
+              for aet in (day,(D.date.fromisoformat(day)+D.timedelta(days=1)).isoformat()):
+                  if aet in cache:continue
+                  data,err,h=get("/v1/racing/results",{"date":aet,"country":"GB,IE","category":"horse","limit":200,"offset":0})
+                  if not isinstance(data,list):
+                      cache[aet]={"rows":[],"error":err or "INVALID_SHAPE","complete":False}
+                      continue
+                  rows=list(data);limit=int(h.get("X-Limit-Applied",200));complete=len(data)<limit
+                  if not complete:
+                      more,err,_=get("/v1/racing/results",{"date":aet,"country":"GB,IE","category":"horse","limit":200,"offset":limit})
+                      if isinstance(more,list):rows.extend(more);complete=len(more)<limit
+                  cache[aet]={"rows":rows,"error":err,"complete":complete}
+          def date(r):
+              try:return D.datetime.fromisoformat(r["start_time"].replace("Z","+00:00")).astimezone(ZoneInfo("Europe/Dublin")).date().isoformat()
+              except (KeyError,ValueError,TypeError):return None
+          def field(r):return r.get("runners") or []
+          def names(h):return norm(h.get("name") or h.get("horse"))
+          def present(h,k):return h.get(k) is not None and h.get(k)!=""
+          reports=[];matches_for_form={}
+          for day,course,horse in cases:
+              windows=[cache.get(a,{}) for a in (day,(D.date.fromisoformat(day)+D.timedelta(days=1)).isoformat())]
+              allrows={r.get("race_id"):r for w in windows for r in w.get("rows",[]) if r.get("race_id") and r.get("country") in ("GB","IE") and date(r)==day}
+              matches=[]
+              for rid,r in allrows.items():
+                  venue=r.get("venue_canonical") or r.get("venue") or ""
+                  if course and norm(course) not in norm(venue):continue
+                  runners=field(r);hits=[h for h in runners if names(h)==norm(horse)]
+                  if not hits:continue
+                  h=hits[0]
+                  full=(r.get("field_status")=="complete" or (r.get("availability") or {}).get("full_field")=="available") and bool(runners)
+                  metrics={k:sum(present(x,k) for x in runners) for k in ("position","status","sp","trainer","jockey","sire","dam","horse_ref","weight_kg","margin","comment","race_comment","rating","rpr")}
+                  matches.append({"race_id":rid,"venue":venue,"start_time":r.get("start_time"),"race_name":r.get("race_name"),"status":r.get("status"),"field_status":r.get("field_status"),"full_field":full,"runners":len(runners),"runner_metadata_counts":metrics,"race_metadata":{k:r.get(k) for k in ("distance_m","going","track_condition","race_class","field_source")},"target":{k:h.get(k) for k in ("name","position","status","sp","trainer","jockey","sire","dam","horse_ref","abnormal")}})
+                  if r.get("status")=="final" and full:matches_for_form[rid]=horse
+              report={"horse":horse,"date":day,"course":course,"races_returned_for_local_date":len(allrows),"date_pages_complete":all(w.get("complete") for w in windows),"errors":[w.get("error") for w in windows if w.get("error")],"matches":matches,"identity_verified":False,"reconciliation_authorized":False}
+              reports.append(report);print("PE_GAP_PROBE",json.dumps(report),flush=True)
+          forms=[]
+          # Recent form for a completed race is explicitly pre-off, and cannot
+          # contain that race itself. Also test a known upcoming meeting slot.
+          targets=[({"race_id":rid,"runs":20},horse) for rid,horse in list(matches_for_form.items())[:2]]
+          targets.append(({"venue":"Punchestown","meeting_date":"2026-12-08","race_number":"1","runs":20},None))
+          for params,horse in targets:
+              payload,err,_=get("/v1/racing/form",params)
+              if not isinstance(payload,dict):forms.append({"params":params,"error":err or "INVALID_SHAPE"});continue
+              source=payload.get("source") or {}
+              runners=payload.get("runners") or []
+              counts={k:sum(present(h,k) for h in runners) for k in ("name","trainer","jockey","sire","dam","horse_ref","last10","rating")}
+              runs=[r for h in runners for r in (h.get("runs") or [])]
+              row={"params":params,"source":{k:source.get(k) for k in ("region","coverage_from","coverage_to","feed")},"form_as_at":payload.get("form_as_at"),"venue":payload.get("venue"),"meeting_date":payload.get("meeting_date"),"runners":len(runners),"runners_with_history":sum(bool(h.get("runs")) for h in runners),"runner_metadata_counts":counts,"run_count":len(runs),"earliest_returned_run":min((str(r.get("date")) for r in runs if r.get("date")),default=None),"run_metadata_counts":{k:sum(present(r,k) for r in runs) for k in ("date","position","sp","trainer","jockey","distance_m","track_condition","race_class","margin","comment","rpr","sire","dam")},"target_runs":[{"name":h.get("name"),"runs_total":h.get("runs_total"),"dates":[r.get("date") for r in h.get("runs") or []]} for h in runners if horse and names(h)==norm(horse)]}
+              forms.append(row)
+          for row in forms:print("PE_FORM_PROBE",json.dumps(row),flush=True)
+          summary={"tested_horse_dates":len(reports),"unique_full_final_field_matches":sum(len(r["matches"])==1 and r["matches"][0]["full_field"] and r["matches"][0]["status"]=="final" for r in reports),"any_matches":sum(bool(r["matches"]) for r in reports),"calls":len(calls),"form_responses":sum("source" in r for r in forms),"provider_hold":hold,"database_writes":0,"production_changed":False}
+          print("PE_PROBE_SUMMARY",json.dumps(summary),flush=True)
+          open("puntersedge-probe.json","w").write(json.dumps({"summary":summary,"results":reports,"form":forms,"requests":calls},indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: puntersedge-coverage-audit
+          path: puntersedge-probe.json
+          retention-days: 7
