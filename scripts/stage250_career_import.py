@@ -10,6 +10,7 @@ def run(R,active,source,index):
     T=R.T
     assert index["version"]==135 and index["cutoff"]==R.PREV
     assert index["feature_schema"]=="typed-v2"
+    assert index["scope_policy"]==T.Scope.POLICY_VERSION
     cards={str(x["horse_id"]):x for x in active}
     assert len(cards)==len(active)
     keys=set()
@@ -43,7 +44,11 @@ def run(R,active,source,index):
         db=R.DB/v/"candidate.sqlite"
         with sqlite3.connect(db) as c:
             c.execute("create table if not exists kaggle_career_source (version integer not null, target text not null, horse_id text not null, race_date text not null, venue text not null, source_race_id text not null, variant_sha256 text not null, payload_json text not null, primary key(version,target,horse_id,race_date,venue,source_race_id,variant_sha256))")
-            c.executemany("insert or ignore into kaggle_career_source values(?,?,?,?,?,?,?,?)",stage)
+            # Rebuild only this private, non-scoring staging partition from the
+            # newly authenticated census and policy. Historical scoring rows
+            # and all other dates/versions remain untouched.
+            c.execute("delete from kaggle_career_source where version=? and target=?",(135,R.TARGET))
+            c.executemany("insert into kaggle_career_source values(?,?,?,?,?,?,?,?)",stage)
             assert c.execute("select count(*) from kaggle_career_source where version=? and target=?",(135,R.TARGET)).fetchone()[0]==len(stage)
     before=R.monthly_compare(active,index)
     # Use the established complete-field insertion and verified-existing-run
@@ -62,7 +67,7 @@ def run(R,active,source,index):
     def feature_tasks(reports):
         return {(v,str(h["horse_id"]),x["date"],str(x["source_race_id"]),k) for v,rows in reports.items() for h in rows for x in h["richer_source_fields"] for k in x["fields"]}
     b,a=feature_tasks(before),feature_tasks(after)
-    receipt={"status":"FULL_DECLARED_CAREER_SOURCE_IMPORTED_AND_REAUDITED","version":135,"target":R.TARGET,"source_index":index["key"],"declared_horses":len(active),"source_matched_horses":len({x[2] for x in stage}),"source_start_keys":len({x[2:6] for x in stage}),"source_variants_staged_per_db":len(stage),"source_rows_scanned":index["source_rows_scanned"],"source_earliest":index.get("source_earliest_eligible_date"),"source_latest":index["source_latest_eligible_date"],"non_numeric_nonblank_rating_rows":index.get("non_numeric_nonblank_rating_rows",{}),"before":{v:R.Monthly.summary(rr) for v,rr in before.items()},"after":{v:R.Monthly.summary(rr) for v,rr in after.items()},"before_unique_features":len({x[1:] for x in b}),"after_unique_features":len({x[1:] for x in a}),"new_feature_tasks":len(a-b),"actions":dict(C.Counter(r["view"]+":"+r["status"] for r in actions)),"source_staging_is_not_scoring_approval":True,"production_changed":False,"score_ready":False}
+    receipt={"status":"FULL_DECLARED_CAREER_SOURCE_IMPORTED_AND_REAUDITED","version":135,"target":R.TARGET,"source_index":index["key"],"scope_policy":index["scope_policy"],"declared_horses":len(active),"source_matched_horses":len({x[2] for x in stage}),"source_start_keys":len({x[2:6] for x in stage}),"source_variants_staged_per_db":len(stage),"source_rows_scanned":index["source_rows_scanned"],"source_earliest":index.get("source_earliest_eligible_date"),"source_latest":index["source_latest_eligible_date"],"non_numeric_nonblank_rating_rows":index.get("non_numeric_nonblank_rating_rows",{}),"before":{v:R.Monthly.summary(rr) for v,rr in before.items()},"after":{v:R.Monthly.summary(rr) for v,rr in after.items()},"before_unique_features":len({x[1:] for x in b}),"after_unique_features":len({x[1:] for x in a}),"new_feature_tasks":len(a-b),"actions":dict(C.Counter(r["view"]+":"+r["status"] for r in actions)),"source_staging_is_not_scoring_approval":True,"production_changed":False,"score_ready":False}
     T.dump(R.DB/"stage250-career-import-receipt.json",receipt)
     T.dump(R.OUT/"career-import-receipt.json",receipt)
     print("KAGGLE_FULL_CAREER_IMPORT_READBACK",json.dumps(receipt),flush=True)
