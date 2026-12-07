@@ -91,6 +91,7 @@ jobs:
           pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7' 'beautifulsoup4>=4.12,<5'
           python -m py_compile scripts/stage248_form_hpr.py scripts/stage249_recovery_queue.py
           python scripts/stage249_recovery_queue.py
+          python scripts/stage250_exact_queue.py
           timeout 150s python collect-racecards.py
       - name: Restore encrypted history checkpoint (HPR unchanged)
         timeout-minutes: 30
@@ -124,6 +125,7 @@ jobs:
           import datetime as D, collections as C, json, copy, re, os
           from scripts import stage248_form_hpr as R
           from scripts import stage249_recovery_queue as Q
+          from scripts import stage250_exact_queue as X
           T=R.T
           m=R.restore()
           ev=R.evidence()
@@ -191,8 +193,13 @@ jobs:
           ledger.setdefault("evidence_attempted",{});ledger.setdefault("held_dates",{})
           # The generic local/provider route and the exact reviewed-field route
           # are separate attempts. The latter is not consumed by a generic retry.
-          untouched={d for d in impact if not attempts.get(d,0)}
-          reviewed_ready={d for d in reviewed if ledger["evidence_attempted"].get(d)!=reviewed[d]}
+          taskwork=X.tasks(impact,cards)
+          ledger.setdefault("generic_tasks",{})
+          ledger.setdefault("reviewed_tasks",{})
+          ledger.setdefault("temporary_tasks",{})
+          now=D.datetime.now(D.timezone.utc)
+          untouched,reviewed_ready,retry_ready,waiting=X.eligible(taskwork,ledger["generic_tasks"],reviewed,ledger["reviewed_tasks"],ledger["temporary_tasks"],now)
+          untouched |= retry_ready
           external_mode=os.environ.get("EXTERNAL_REVIEW")=="true"
           # First take unattempted dates through the proven local/cross-view
           # method; then switch to exact external review for any held fields.
@@ -201,7 +208,8 @@ jobs:
               candidates=reviewed_ready
           else:
               candidates=untouched
-          dates=sorted(candidates,key=lambda d:(-len(impact[d]),-D.date.fromisoformat(d).toordinal()))[:2]
+          # Four dates per restore, rather than two; all impacted horses retained.
+          dates=sorted(candidates,key=lambda d:(-len(impact[d]),-D.date.fromisoformat(d).toordinal()))[:4]
           selected_ids={hid for d in dates for hid in impact[d]}
           selected=[h for h in active if str(h["horse_id"]) in selected_ids]
           overlaps=[r for r in ov if str(r["horse_id"]) in selected_ids]
@@ -263,8 +271,19 @@ jobs:
               actions,errors,requests=R.dec4_fast_repair(selected,overlaps,ev,scoped,dates,impact,cards,batch_before)
           T.dump(R.DB/"stage250-historical-provider-health.json",health)
           T.dump(R.OUT/"provider-health.json",{"target":R.TARGET,"providers":providers})
-          # Retain exact blocker and evidence fingerprint, not just a run status.
+          # Record attempts at exact horse/date/identity level. A new horse on
+          # an attempted date remains eligible. One cooldown retry per task.
+          cooling=[h["retry_after"] for h in providers.values() if not h.get("blocked") and h.get("retry_after") and D.datetime.fromisoformat(h["retry_after"])>now]
           for d in dates:
+              for k in taskwork[d]:
+                  if external_mode and d in reviewed:
+                      ledger["reviewed_tasks"][k]=reviewed[d]
+                  elif not external_mode:
+                      ledger["generic_tasks"][k]=True
+                      if d in retry_ready and k in ledger["temporary_tasks"]:
+                          ledger["temporary_tasks"][k]["retried"]=True
+                      elif cooling and k not in ledger["temporary_tasks"]:
+                          ledger["temporary_tasks"][k]={"retry_after":max(cooling),"retried":False}
               if external_mode and d in reviewed:ledger["evidence_attempted"][d]=reviewed[d]
               ledger["held_dates"][d]=[x for x in requests if x.get("date")==d]
           T.dump(R.DB/"stage249-recovery-playbook.json",ledger)
@@ -283,14 +302,16 @@ jobs:
           T.dump(R.OUT/"exact-date-tasks.json",exact_tasks)
           updated_queue=T.read(R.DB/"stage248-provider-queue.json",{})
           attempted=updated_queue.get("attempts",{}) if updated_queue.get("target")==R.TARGET else {}
-          unattempted={d for d in pending_impact if not attempted.get(d,0)}
-          fresh_evidence={d for d in pending_impact if d in reviewed and ledger["evidence_attempted"].get(d)!=reviewed[d]}
+          pending_tasks=X.tasks(pending_impact,cards)
+          pending_review={d:T.digest(applicable_review(d)) for d in pending_impact if d in impact and applicable_review(d)}
+          unattempted,fresh_evidence,retry_ready,waiting=X.eligible(pending_tasks,ledger["generic_tasks"],pending_review,ledger["reviewed_tasks"],ledger["temporary_tasks"],D.datetime.now(D.timezone.utc))
+          unattempted |= retry_ready
           unattempted,fresh_evidence=sorted(unattempted),sorted(fresh_evidence)
           assert not set(unattempted+fresh_evidence)-pending_dates,"PHANTOM_SUCCESSOR_DATE"
           if not dates:
               assert not (unattempted or fresh_evidence),"EMPTY_BATCH_CANNOT_CHAIN"
           debutants={str(x["horse_id"]):{"horse":cards[str(x["horse_id"])]["horse"],"horse_id":str(x["horse_id"]),"sire":cards[str(x["horse_id"])].get("sire"),"dam":cards[str(x["horse_id"])].get("dam"),"course":cards[str(x["horse_id"])].get("course"),"time":cards[str(x["horse_id"])].get("race_time")} for rr in reviews.values() for x in rr if x["status"]=="POSSIBLE_DEBUT"}
-          plan={"target":R.TARGET,"exact_historical_tasks":{d:[{"horse_id":hid,"horse":cards[hid]["horse"],"sire":cards[hid].get("sire"),"dam":cards[hid].get("dam")} for hid in sorted(ids)] for d,ids in sorted(pending_impact.items())},"nonhistorical_reviews":{v:[dict(x) for x in rr if R.gap(x) and (not x.get("expected") or x.get("expected")>=R.PREV)] for v,rr in reviews.items()},"unattempted_dates":unattempted,"new_evidence_dates":fresh_evidence,"held_dates":ledger["held_dates"],"potential_debutants":list(debutants.values()),"requires_external_review":sorted(pending_dates-set(unattempted)-set(fresh_evidence))}
+          plan={"target":R.TARGET,"cooldown_waiting_tasks":waiting,"attempt_tracking":"horse_date_pedigree_method","exact_historical_tasks":{d:[{"horse_id":hid,"horse":cards[hid]["horse"],"sire":cards[hid].get("sire"),"dam":cards[hid].get("dam")} for hid in sorted(ids)] for d,ids in sorted(pending_impact.items())},"nonhistorical_reviews":{v:[dict(x) for x in rr if R.gap(x) and (not x.get("expected") or x.get("expected")>=R.PREV)] for v,rr in reviews.items()},"unattempted_dates":unattempted,"new_evidence_dates":fresh_evidence,"held_dates":ledger["held_dates"],"potential_debutants":list(debutants.values()),"requires_external_review":sorted(pending_dates-set(unattempted)-set(fresh_evidence))}
           T.dump(R.OUT/"recovery-playbook.json",plan)
           print("STAGE249_RECOVERY_PLAYBOOK",json.dumps(plan,default=str),flush=True)
           T.dump(R.OUT/"batch-actions.json",{"queue_schema":"stage249-finite-v2","batch_number":int(__import__("os").environ["BATCH_NUMBER"]),"dates":dates,"actions":actions,"errors":errors,"requests":requests,"remaining_eligible_dates":sorted(set(unattempted)|set(fresh_evidence))})
@@ -408,9 +429,9 @@ jobs:
               f.write("### Stage250 bounded recovery decision\n\n"+json.dumps(report,indent=2)+"\n")
           pathlib.Path("stage239-work/continue.txt").write_text("yes" if reason=="CONTINUE_BOUNDED_REPAIR" else "no")
           PY
-          if [[ "$(cat stage239-work/continue.txt)" == yes ]]; then
-            gh workflow run stage250-tuesday-batch.yml --repo "$GITHUB_REPOSITORY" --ref main -f source_run="$GITHUB_RUN_ID" -f batch_number="$((BATCH_NUMBER+1))"
-          fi
+          # The independent controller dispatches the next worker only after
+          # this run has completed and the receipt has been checked.
+          cat stage239-work/continue.txt
       - name: Remove restored private datasets
         if: always()
         run: rm -rf stage239-work "$RUNNER_TEMP/stage248-gnupg"
