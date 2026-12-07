@@ -40,7 +40,7 @@ def complete_field(e):
     for h in rows:
         pos=h.get("position");st=norm(h.get("status"))
         if isinstance(pos,int) and not isinstance(pos,bool) and pos>0 and st not in {"nr","nonrunner","pu","ur","f","bd","ro","co","su","dq","rr","refused"}:ranks.append(pos)
-        elif pos is None and st in {"pu","ur","f","bd","ro","co","su","dq","rr","refused","nr","nonrunner","fell","pulled up","unseatedrider","broughtdown","ranout"}:pass
+        elif pos is None and st in {"pu","ur","f","bd","ro","co","su","dq","rr","refused","nr","nonrunner","fell","pulledup","unseatedrider","broughtdown","ranout"}:pass
         else:return False
     ranks.sort()
     return bool(ranks and all(x==ranks.index(x)+1 for x in ranks))
@@ -55,7 +55,7 @@ def exact_scope(task,e,target):
 
 def audit_tasks(folder):
     folder=Path(folder);summary=read(folder/"summary.json");target=summary["target"]
-    play=read(folder/"recovery-playbook.json")
+    play=read(folder/"recovery-playbook.json") if (folder/"recovery-playbook.json").is_file() else {}
     gaps=read(folder/"gap-worklist.json")
     exact=read(folder/"exact-date-tasks.json")
     profiles={str(h["horse_id"]):h for rows in play.get("exact_historical_tasks",{}).values() for h in rows}
