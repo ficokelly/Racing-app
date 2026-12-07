@@ -542,10 +542,19 @@ def jumps_reconcile_metadata(db,ref,data,key):
     status=T.merge_field(db,ref,(adjusted,runs,title,raw))
     return status,{"sources":sources,"preserved_existing_metadata":True}
 
-def jumps_monthly_merge(active,monthly,source,version,allowed_courses=None):
-    assert version==135 and (TARGET=="2026-12-03" or (TARGET=="2026-12-04" and set(allowed_courses or ())=={"Newcastle (AW)","Dundalk (AW)"}))
-    cards={str(x["horse_id"]):x for x in active if x.get("course") in (allowed_courses or JUMPS_PRIORITY)}
+def jumps_monthly_merge(active,monthly,source,version,allowed_courses=None,*,bulk_index=None):
+    """One retained-source merge across the complete audited census when bulk_index is supplied.
+    The original date/meeting-specific callers retain their existing restrictions.
+    """
+    bulk=bulk_index is not None
+    assert version==135 and (bulk or TARGET=="2026-12-03" or (TARGET=="2026-12-04" and set(allowed_courses or ())=={"Newcastle (AW)","Dundalk (AW)"}))
+    cards={str(x["horse_id"]):x for x in active if bulk or x.get("course") in (allowed_courses or JUMPS_PRIORITY)}
     assert cards,"EMPTY_JUMPS_CENSUS"
+    if bulk:
+        assert allowed_courses is None and len(cards)==len(active)
+        assert bulk_index["version"]==version and bulk_index["cutoff"]==PREV
+        assert (W/"retained-kaggle"/"verified").read_text().endswith("/135")
+        assert all({str(r["horse_id"]) for r in monthly[v]}==set(cards) for v in T.VIEWS),"INCOMPLETE_BULK_CENSUS"
     wanted={v:C.defaultdict(dict) for v in T.VIEWS}
     for v in T.VIEWS:
         for x in monthly[v]:
@@ -555,6 +564,17 @@ def jumps_monthly_merge(active,monthly,source,version,allowed_courses=None):
                 for r in x[kind]:
                     key=(r["date"],T.venue(r["course"]),str(r["source_race_id"]))
                     wanted[v][key].setdefault(hid,set()).add(kind)
+        if bulk:
+            # Include every uniquely identified source start, not only those
+            # with one of the four fields covered by the original audit.
+            for hid in cards:
+                events=bulk_index["events"].get(hid,{})
+                counts=C.Counter(tuple(next(iter(vv.values()))["slot"][:2]) for vv in events.values() if vv)
+                for vv in events.values():
+                    if len(vv)!=1:continue
+                    fact=next(iter(vv.values()));slot=tuple(fact["slot"])
+                    if counts[slot[:2]]!=1:continue
+                    wanted[v][slot].setdefault(hid,set()).add("bulk_enrich")
     keys=set().union(*(set(x) for x in wanted.values()))
     groups,meta=jumps_source_fields(source,keys)
     # Work on missing-start fields only, using the existing verified checkpoints.
@@ -643,15 +663,22 @@ def jumps_monthly_merge(active,monthly,source,version,allowed_courses=None):
                 ids=bykey.get(key,[])
                 if len(ids)!=1:continue
                 rid=ids[0];race,md=T.V.merge_values(meta[rid])
-                if md or not race[9] or "pointtopoint" in T.V.n(str(race[9])+" "+str(race[3])):continue
+                # For an existing verified run, unrelated source metadata
+                # variants do not invalidate every individual missing feature.
+                # Never relax date/course/title/scope or identity/outcome.
+                if (md and not bulk) or (bulk and set(md)&{0,1,2,3,9,10}) or not race[9] or "pointtopoint" in T.V.n(str(race[9])+" "+str(race[3])):continue
                 source_rows=T.A.source_field(groups,rid)
                 for hid,kinds in sorted(focus.items()):
-                    if "richer_source_fields" not in kinds:continue
+                    if not ({"richer_source_fields","bulk_enrich"} & kinds):continue
                     card=cards[hid]
                     variants=source_rows.get(T.V.n(card["horse"]),[])
                     if not variants:continue
                     row,diffs=T.V.merge_values(variants)
-                    if diffs or not T.E.exact(card,T.V.aid(row)) or T.V.st(row)[0] in ("UNKNOWN","NR"):continue
+                    if bulk:
+                        if any(not T.E.exact(card,T.V.aid(x)) for x in variants):continue
+                        if set(diffs)&{0,2,3,4,7,8,17,18} or len({T.V.st(x) for x in variants})!=1:continue
+                    elif diffs:continue
+                    if not T.E.exact(card,T.V.aid(row)) or T.V.st(row)[0] in ("UNKNOWN","NR"):continue
                     candidates=[]
                     for x in c.execute("select u.*,r.course from historical_runs u join historical_races r on r.id=u.race_id where r.race_date=? and u.horse_name_norm=?",(key[0],T.I.normname(card["horse"]))):
                         old=list(x[:23])
@@ -660,11 +687,19 @@ def jumps_monthly_merge(active,monthly,source,version,allowed_courses=None):
                     if len(candidates)!=1:
                         report.append({"view":v,"route":"PINNED_V135_FEATURES","date":key[0],"horse_id":hid,"status":"HELD_NONUNIQUE_EXISTING_RUN"});continue
                     old=candidates[0];changed=[]
-                    for idx,col in ((19,"rpr"),(20,"topspeed"),(21,"race_comment"),(22,"beaten")):
-                        if T.blank(old[idx]) and not T.blank(row[idx]):
+                    cols=((19,"rpr"),(20,"topspeed"),(21,"race_comment"),(22,"beaten"))
+                    if bulk:
+                        # Keep every populated value and only take individual
+                        # unambiguous fields. No name-only match, no rating
+                        # defaults, no replacing a verified result.
+                        names=[x[1] for x in c.execute("pragma table_info(historical_runs)")]
+                        assert len(names)==23 and names[19:23]==["rpr","topspeed","race_comment","beaten"],"HISTORY_SCHEMA_DRIFT"
+                        cols=tuple((i,names[i]) for i in (5,6,9,10,11,12,13,14,15,16,19,20,21,22))
+                    for idx,col in cols:
+                        if idx not in diffs and T.blank(old[idx]) and not T.blank(row[idx]):
                             c.execute("update historical_runs set "+col+"=? where race_id=? and runner_key=?",(row[idx],old[0],old[1]))
                             changed.append(col)
-                    if changed:report.append({"view":v,"route":"PINNED_V135_FEATURES","date":key[0],"horse_id":hid,"status":"ENRICHED","fields":changed})
+                    if changed:report.append({"view":v,"route":"PINNED_V135_FEATURES","date":key[0],"course":key[1],"source_race_id":key[2],"horse_id":hid,"status":"ENRICHED","fields":changed})
             assert c.execute("pragma quick_check").fetchone()==("ok",) and not c.execute("pragma foreign_key_check").fetchone()
             c.commit()
     T.dump(OUT/"jumps-kaggle-repairs.json",report)
