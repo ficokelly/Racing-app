@@ -69,6 +69,16 @@ def pinned_cards(R, evidence, groups, meta, known):
     T.dump(R.OUT/"pinned-declaration-identity-review.json",reports)
     return known
 
+def normalized_parent(T,value):
+    """Strip only an explicit trailing country suffix; keep the actual pedigree."""
+    import re
+    value=re.sub(r"\s+(?:GB|IRE|FR|USA|GER|JPN|CAN|AUS|NZ|POL|ITY|SPA|ARG|BRZ|SAF|CHI|UAE|DEN|SWE|NOR|CZE|HUN|AUT|BEL|SUI|NED|IND|HK|URU|PER|KOR|QA|TUR)$","",str(value or ""),flags=re.I)
+    return T.E.parent(value)
+
+def archived_identity_key(T,h):
+    key=(T.V.n(h.get("horse")),normalized_parent(T,h.get("sire")),normalized_parent(T,h.get("dam")))
+    return key if all(key) else None
+
 def archive_identity_fields(R,evidence,groups,meta,known):
     """Use retained official result archives, independently checked against full published fields.
     No name-only joins and no live provider calls."""
@@ -101,14 +111,27 @@ def archive_identity_fields(R,evidence,groups,meta,known):
             source=T.A.source_field(groups,rid)
             if set(source)!=set(exp):continue
             if any(T.V.st(x)[0]!="UNKNOWN" and T.V.st(x)!=exp[n] for n,vv in source.items() for x in vv):continue
-            if any(R.jumps_identity_key(T.V.aid(x))!=R.jumps_identity_key(by[n]) or (not T.blank(x[2]) and str(x[2])!=str(by[n]["horse_id"])) for n,vv in source.items() for x in vv):continue
+            # Select by unique complete starter field and independently corroborated
+            # outcomes; assess each runner's identity separately. One unrelated
+            # conflicting variant must not prevent learning other verified IDs.
             candidates.append(rid)
         if len(candidates)!=1:
             print("FINAL_ARCHIVE_SOURCE_MATCH_HELD",d,r["course"],len(candidates),flush=True)
             continue
-        for h in by.values():known[R.jumps_identity_key(h)].add(str(h["horse_id"]))
-        confirmed[(d,T.venue(r["course"]),T.off(r))]=by
-        print("FINAL_ARCHIVE_FULL_FIELD_IDENTITIES",d,r["course"],len(by),flush=True)
+        source=T.A.source_field(groups,candidates[0]);held=[];accepted=[]
+        for n,vv in source.items():
+            h=by[n];ak=archived_identity_key(T,h);hid=str(h["horse_id"])
+            # No name-only match; both parents must agree after country suffix
+            # normalization. Never overwrite an existing conflicting ID.
+            if not ak or any(archived_identity_key(T,T.V.aid(x))!=ak or (not T.blank(x[2]) and str(x[2])!=hid) for x in vv):
+                held.append({"horse":h["horse"],"archive_identity":ak,"source_identities":[archived_identity_key(T,T.V.aid(x)) for x in vv],"source_ids":[x[2] for x in vv]})
+                continue
+            for x in vv:
+                rawkey=R.jumps_identity_key(T.V.aid(x))
+                if rawkey:known[rawkey].add(hid)
+            accepted.append(h["horse"])
+        if not held:confirmed[(d,T.venue(r["course"]),T.off(r))]=by
+        print("FINAL_ARCHIVE_RUNNER_IDENTITY_REVIEW",json.dumps({"date":d,"course":r["course"],"accepted":accepted,"held":held},default=str),flush=True)
     return confirmed
 
 def repair_final_existing(R,db,ref,r,ids,cards,archive):
@@ -121,8 +144,7 @@ def repair_final_existing(R,db,ref,r,ids,cards,archive):
     wanted=[cards[h] for h in ids if T.V.n(cards[h]["horse"])==T.V.n(target)]
     if len(wanted)!=1:return "NOT_APPLICABLE"
     card=wanted[0];name=T.V.n(target);exp=T.states(r["runners"])
-    def parent(v):
-        return T.E.parent(re.sub(r"\\s+(?:GB|IRE|FR|USA|GER|JPN|CAN|AUS)$","",str(v or ""),flags=re.I))
+    def parent(v):return normalized_parent(T,v)
     refs=T.refmap(ref);fields,refids=T.V.refs(ref)
     with sqlite3.connect(db) as c:
         candidates=[]
