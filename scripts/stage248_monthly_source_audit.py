@@ -2,20 +2,24 @@
 No raw source comments are emitted. Candidate gaps are not automatic approvals.
 """
 import collections as C
-import csv, json, sqlite3
+import csv, json, sqlite3, math
 from pathlib import Path
+
+def present_numeric(T,value):
+    x=T.I.number(value)
+    return x is not None and math.isfinite(x)
 
 def source_index(T,source,active,cutoff,version,cache):
     # Index all declared horses, not just the previous gap list. Cache private
     # derived facts by source manifest, date cutoff and exact identity census.
     manifest=Path(source).parent/"sealed/source-manifest.json"
-    key=T.digest({"source_manifest":T.sha(manifest),"version":version,"cutoff":cutoff,
+    key=T.digest({"source_manifest":T.sha(manifest),"version":version,"cutoff":cutoff,"feature_schema":"typed-v2",
         "identities":sorted((str(r["horse_id"]),str(r.get("horse")),str(r.get("sire")),str(r.get("dam"))) for r in active)})
     prior=T.read(cache,{})
     if prior.get("key")==key:return prior
     wanted=C.defaultdict(list)
     for r in active:wanted[T.V.n(r["horse"])].append(r)
-    events=C.defaultdict(dict); uncertain=C.Counter();excluded=C.Counter();scanned=0;recognized=0;latest=None
+    events=C.defaultdict(dict); uncertain=C.Counter();excluded=C.Counter();scanned=0;recognized=0;latest=None;earliest=None;invalid_numeric=C.Counter()
     for filename,opener in T.I.source_iter(source):
         with opener() as f:
             rd=csv.DictReader(f);m=T.I.mapping(rd.fieldnames or [])
@@ -29,7 +33,7 @@ def source_index(T,source,active,cutoff,version,cache):
                 if not d or len(d)!=10 or d>=cutoff:continue
                 co=v("course")
                 if T.R.region(co) not in ("GB","IRELAND"):continue
-                latest=max(latest or d,d)
+                latest=max(latest or d,d);earliest=min(earliest or d,d)
                 h=v("horse");n=T.V.n(h)
                 if n not in wanted:continue
                 identity={"horse":h,"horse_id":v("horse_id"),"sire":v("sire"),"dam":v("dam")}
@@ -44,13 +48,16 @@ def source_index(T,source,active,cutoff,version,cache):
                     if outcome[0]=="UNKNOWN" or not v("race_id") or not title:
                         uncertain[hid]+=1;continue
                     slot=(d,T.venue(co),v("race_id"))
+                    numeric={k:present_numeric(T,v(k)) for k in ("rpr","ts")}
+                    for k,ok in numeric.items():
+                        if v(k) and not ok:invalid_numeric[k]+=1
                     fact={"date":d,"course":co,"slot":list(slot),"outcome":list(outcome),
-                          "features":{k:bool(v(k)) for k in ("comment","rpr","ts","beaten")}}
+                          "features":{"comment":bool(v("comment")),"beaten":bool(v("beaten")),**numeric}}
                     sig=T.digest(fact)
                     events[hid].setdefault("|".join(slot),{})[sig]=fact
     assert recognized and scanned and latest,"MONTHLY_SOURCE_SCHEMA_NOT_RECOGNIZED"
     result={"key":key,"version":version,"cutoff":cutoff,"source_latest_eligible_date":latest,"source_rows_scanned":scanned,
-            "recognized_files":recognized,"events":dict(events),"uncertain":dict(uncertain),"excluded":dict(excluded)}
+            "recognized_files":recognized,"source_earliest_eligible_date":earliest,"feature_schema":"typed-v2","non_numeric_nonblank_rating_rows":dict(invalid_numeric),"events":dict(events),"uncertain":dict(uncertain),"excluded":dict(excluded)}
     T.dump(cache,result)
     return result
 
