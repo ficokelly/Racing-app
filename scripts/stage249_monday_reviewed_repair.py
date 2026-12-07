@@ -264,6 +264,35 @@ def reviewed_existing_identity(R,db,ref,e,r,ids,cards):
         c.commit()
     return actions
 
+def reviewed_cross_view_transfer(R,r,ids,cards):
+    """Reuse a unique complete eligible field from either verified view only
+    when its starter list and outcomes match the independent reviewed result."""
+    import sqlite3
+    T=R.T
+    exp=T.states(r["runners"]); options=[]
+    for v in T.VIEWS:
+        db=R.DB/v/"candidate.sqlite"; ref=R.DB/v/"candidate-reference.csv"
+        refs=T.refmap(ref)
+        with sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True) as c:
+            for rid,course in c.execute("select id,course from historical_races where race_date=?",(r["date"],)):
+                if T.venue(course)!=T.venue(r["course"]) or not T.eligible_ref(refs.get(rid)):continue
+                race,rows=T.get_full(c,rid)
+                rows=[x for x in rows if T.V.st(x)[0]!="NR"]
+                if len({T.V.n(x[3]) for x in rows})!=len(rows):continue
+                if {T.V.n(x[3]):T.V.st(x) for x in rows}!=exp:continue
+                if not any(T.E.exact(cards[h],T.V.aid(x)) for h in ids for x in rows):continue
+                m=refs[rid]; data=(race,rows,m.get("race_name"),m.get("source_race_id"))
+                if T.valid_field(data):options.append((v,data))
+    out=[]
+    for v in T.VIEWS:
+        candidates={T.digest(data):data for origin,data in options if origin!=v}
+        if len(candidates)!=1:continue
+        data=next(iter(candidates.values()))
+        db=R.DB/v/"candidate.sqlite";ref=R.DB/v/"candidate-reference.csv"
+        out.append({"view":v,"date":r["date"],"course":r["course"],"race_id":data[0][0],
+                    "route":"EXTERNALLY_VERIFIED_CROSS_VIEW_TRANSFER","status":T.merge_field(db,ref,data)})
+    return out
+
 def run(R,active,impact,ev,index,cards):
     T=R.T
     wanted={(d,hid) for d,ids in impact.items() for hid in ids}
@@ -279,6 +308,21 @@ def run(R,active,impact,ev,index,cards):
             requests.append({"date":d,"horses":[cards[h]["horse"] for h in sorted(ids)],"reason":"INVALID_REVIEWED_FIELD","error":type(exc).__name__});continue
         evidence.append((e,r,ids))
     if not evidence:return actions,[],requests
+    # A provider-ID change is never inferred from names. Use only a dated
+    # explicit externally reviewed old-ID mapping, exact parents and an
+    # independently reviewed field for this approved task.
+    from scripts import recovery_validation_worklist as W
+    for e,r,ids in evidence:
+        aliases=[a for a in ev.get("aliases",[]) if a.get("date")==r["date"] and str(a.get("horse_id")) in ids
+                 and a.get("verified_by")=="external_review" and len(W.sources(a))>=2
+                 and any(T.V.n(h["horse"])==T.V.n(a.get("horse")) and
+                         all(h.get(k) and not Identity.conflict_value(h[k],a.get(k)) and Identity.key(h[k])==Identity.key(a.get(k)) for k in ("sire","dam"))
+                         for h in r["runners"])]
+        if aliases:
+            for v in T.VIEWS:
+                n=T.enrich_identity(R.DB/v/"candidate.sqlite",[cards[h] for h in ids],{"aliases":aliases})
+                actions.append({"view":v,"date":r["date"],"course":r["course"],"route":"REVIEWED_DATED_PROVIDER_ID_ALIAS","identity_repairs":n})
+
     groups,meta=R.dec4_source_field_cache(impact,cards,index)
     # This is the proven Sunday exact-field path, including unique name + both
     # parents lookup for missing IDs from verified private history.
@@ -363,6 +407,7 @@ def run(R,active,impact,ev,index,cards):
                     data=next(iter(unique.values()))
                     status=T.merge_field(db,ref,data)
                     actions.append({"view":v,"date":d,"course":r["course"],"route":"EXTERNAL_REVIEWED_CACHED_FIELD","race_id":data[0][0],"status":status})
+            actions.extend(reviewed_cross_view_transfer(R,r,ids,cards))
             if len(unique)!=1:
                 requests.append({"date":d,"course":r["course"],"horses":[cards[h]["horse"] for h in sorted(ids)],"reason":"NO_UNIQUE_VALID_COMPLETE_SOURCE_MATCH","source_matches":selected,"valid_matches":len(unique)})
         finally:T.valid_field=prior_valid
