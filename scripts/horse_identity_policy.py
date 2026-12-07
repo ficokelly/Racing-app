@@ -7,14 +7,16 @@ linked only using an exact name and both parents; never by name alone.
 import re
 import unicodedata
 
-POLICY_VERSION = "horse-identity-v1"
-_CODES = "IRE|GB|FR|USA|GER|AUS|NZ|IT|ITY|JPN|CAN|POL|SPA|ARG|BRZ|SAF|CHI|UAE|DEN|SWE|NOR|CZE|HUN|AUT|BEL|SUI|NED|IND|HK|URU|PER|KOR|QA|TUR"
+POLICY_VERSION = "horse-identity-v2"
+_CODES = "IRE|GB|FR|USA|GER|AUS|NZ|IT|ITY|JPN|CAN|POL|SPA|ARG|BRZ|SAF|CHI|UAE|DEN|SWE|NOR|CZE|HUN|AUT|BEL|SUI|SWI|NED|IND|HK|URU|PER|KOR|QA|TUR"
 _SUFFIX = re.compile(r"(?:\s*\((" + _CODES + r")\)|\s+(" + _CODES + r"))\s*$", re.I)
 
 def split(value):
     text = unicodedata.normalize("NFKD", str(value or "")).encode("ascii","ignore").decode().strip().upper()
     match = _SUFFIX.search(text)
     country = (match.group(1) or match.group(2)) if match else ""
+    if country == "SWI":
+        country = "SUI"
     if country == "IT":
         country = "ITY"
     if match:
@@ -65,10 +67,13 @@ def selftest():
     assert key("Fast Company (IRE)")==key("Fast Company IRE")
     assert key("The Singing Hills GB")==key("The Singing Hills (GB)")
     assert key("D’jo Dela Barriere")==key("D'jo Dela Barriere")
+    assert split("Gianetta (SWI)")==split("Gianetta SUI")
+    assert key("Gianetta (SWI)")==key("Gianetta")
+    assert conflict_value("Gianetta (SWI)","Gianetta (GB)")
     assert key("Moe's Legacy")==key("Moes Legacy")
     assert key("A New Beginning")=="ANEWBEGINNING"
     assert conflict_value("Father (IRE)","Father GB")
     assert not conflict_value("Father","Father GB")
-    print("HORSE_IDENTITY_POLICY_REGRESSION_OK",POLICY_VERSION,17,flush=True)
+    print("HORSE_IDENTITY_POLICY_REGRESSION_OK",POLICY_VERSION,20,flush=True)
 
 if __name__=="__main__":selftest()
