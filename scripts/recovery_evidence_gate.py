@@ -6,7 +6,7 @@ the reviewed repair route. Unverified tasks are exported for validation.
 """
 from collections import defaultdict
 
-def plan(impact,cards,fields,*,parse_field,source_urls,digest,normal,identity_link,task_key,attempted):
+def plan(impact,cards,fields,*,parse_field,source_urls,digest,normal,identity_link,task_key,attempted,approved_field=None):
     ready=defaultdict(set)
     receipts={}
     pending=[]
@@ -20,6 +20,9 @@ def plan(impact,cards,fields,*,parse_field,source_urls,digest,normal,identity_li
             for e in fields:
                 if e.get("date")!=day or e.get("verified_by")!="external_review" or not source_urls(e):continue
                 if not any(normal(h.get("horse"))==name for h in e.get("result",{}).get("runners",[])):continue
+                if approved_field is not None and not approved_field(day,hid,e):
+                    blockers.append("EXTERNAL_INTAKE_NOT_APPROVED")
+                    continue
                 try:r=parse_field(e)
                 except (AssertionError,KeyError,ValueError,TypeError):
                     blockers.append("INCOMPLETE_OR_INVALID_EXTERNAL_FIELD")
@@ -45,12 +48,14 @@ def selftest():
     digest=lambda x:sha256(json.dumps(x,sort_keys=True).encode()).hexdigest()
     d="2026-11-27";cards={"a":{"horse":"A","sire":"S","dam":"D"},"b":{"horse":"B","sire":"T","dam":"E"}}
     e={"date":d,"verified_by":"external_review","sources":["review"],"result":{"runners":[{"horse":"A"}]}}
-    def run(fields,attempted={},link=True):
-        return plan({d:{"a","b"}},cards,fields,parse_field=lambda e:e["result"],source_urls=lambda e:bool(e.get("sources")),digest=digest,normal=lambda x:str(x).lower(),identity_link=lambda day,c,r:link,task_key=task_key,attempted=attempted)
+    def run(fields,attempted={},link=True,approved=None):
+        return plan({d:{"a","b"}},cards,fields,parse_field=lambda e:e["result"],source_urls=lambda e:bool(e.get("sources")),digest=digest,normal=lambda x:str(x).lower(),identity_link=lambda day,c,r:link,task_key=task_key,attempted=attempted,approved_field=approved)
     assert not run([])[0]
     ready,receipt,pending=run([e])
     assert ready=={d:{"a"}} and pending[0]["horse_id"]=="b"
     assert not run([e],link=False)[0]
+    assert not run([e],approved=lambda d,h,e:False)[0]
+    assert run([e],approved=lambda d,h,e:h=="a")[0]=={d:{"a"}}
     assert not run([{**e,"verified_by":"provider_crosscheck"}])[0]
     assert not run([e],{k:v["evidence_sha256"] for k,v in receipt.items()})[0]
     assert run([{**e,"sources":["new review"]}],{k:v["evidence_sha256"] for k,v in receipt.items()})[0]=={d:{"a"}}
