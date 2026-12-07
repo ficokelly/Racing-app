@@ -325,7 +325,90 @@ def resolve_reviewed_price_variants(T,rid,groups,r):
         for x in vv:x[13]=price
     return scoped
 
-def reviewed_cross_view_transfer(R,r,ids,cards):
+def repair_reviewed_overlap(R,db,ref,e,r,data):
+    """Complete one uniquely identified partial historical field; never delete
+    a race, move a runner across races, or override conflicting pedigrees."""
+    import sqlite3
+    from scripts import recovery_validation_worklist as W
+    T=R.T
+    archive_id=e.get("reviewed_overlap_archive_id")
+    if not archive_id or not W.complete_field(e) or not T.valid_field(data):
+        return "NO_REVIEWED_OVERLAP_AUTHORIZATION"
+    race,runs,title,raw=data
+    d=r["date"]; exp=T.states(r["runners"])
+    archived=[a for a in T.read(R.DATA/"racing-results"/(d+".json"),{}).get("results",[])
+              if str(a.get("race_id"))==archive_id and a.get("date")==d and T.venue(a.get("course"))==T.venue(r["course"]) and T.off(a)==T.off(r)
+              and T.states(a.get("runners",[]))==exp]
+    if len(archived)!=1:return "HELD_ARCHIVE_NOT_UNIQUE"
+    ar={T.V.n(h["horse"]):h for h in archived[0]["runners"] if T.S.state(h)[0]!="NR"}
+    source={T.V.n(x[3]):x for x in runs}
+    if set(source)!=set(ar) or set(source)!=set(exp) or len(source)!=len(runs):return "HELD_ARCHIVE_FIELD_MISMATCH"
+    if not all(str(ar[n].get("horse_id"))==str(x[2]) and Identity.pedigree_key(ar[n]) and Identity.pedigree_key(ar[n])==Identity.pedigree_key(T.V.aid(x)) and Identity.exact(ar[n],T.V.aid(x)) and T.V.st(x)==exp[n] for n,x in source.items()):
+        return "HELD_ARCHIVE_SOURCE_IDENTITY_DISAGREEMENT"
+    ids={str(x[2]) for x in runs}; names=set(source)
+    refs=T.refmap(ref); columns,refids=T.V.refs(ref)
+    with sqlite3.connect(db) as c:
+        c.execute("pragma foreign_keys=ON")
+        collision=set()
+        for rid,h,hid in c.execute("select u.race_id,u.horse_name,u.horse_source_id from historical_runs u join historical_races r on r.id=u.race_id where r.race_date=?",(d,)):
+            if T.V.n(h) in names or str(hid) in ids:collision.add(rid)
+        details=[]
+        for rid in sorted(collision):
+            rr,rows=T.get_full(c,rid)
+            details.append({"race_id":rid,"course":rr[2],"reference":refs.get(rid),"rows":[{"horse":x[3],"id":x[2],"sire":x[17],"dam":x[18],"outcome":T.V.st(x)} for x in rows]})
+        print("EXACT_OVERLAP_FIELD_READBACK",json.dumps({"date":d,"course":r["course"],"fields":details},default=str),flush=True)
+        if len(collision)!=1:return "HELD_MULTIPLE_OR_ABSENT_OVERLAPPING_FIELDS"
+        rid=next(iter(collision)); oldrace,oldruns=T.get_full(c,rid)
+        if T.venue(oldrace[2])!=T.venue(race[2]) or oldrace[1]!=d:return "HELD_OVERLAP_WRONG_EVENT"
+        # Require a same-event reference or multiple exact existing finishers.
+        refrow=refs.get(rid)
+        if refrow and not T.eligible_ref(refrow):return "HELD_OVERLAP_REFERENCE_SCOPE"
+        old={T.V.n(x[3]):x for x in oldruns if T.V.st(x)[0]!="NR"}
+        if len(old)!=sum(T.V.st(x)[0]!="NR" for x in oldruns) or not old or not set(old)<=names:
+            return "HELD_UNRELATED_EXISTING_STARTERS"
+        if any(T.V.n(x[3]) in names for x in oldruns if T.V.st(x)[0]=="NR"):return "HELD_NONRUNNER_CONFLICT"
+        refid=str((refrow or {}).get("source_race_id") or "").rsplit(":",1)[-1]
+        anchors=0
+        for n,x in old.items():
+            y=source[n];a=T.V.aid(x);b=T.V.aid(y)
+            if T.V.st(x)!=exp[n] or any(Identity.conflict_value(a.get(k),b.get(k)) for k in ("horse","sire","dam")):return "HELD_OVERLAP_OUTCOME_OR_PEDIGREE"
+            same_id=str(x[2] or "")==str(y[2])
+            same_parents=Identity.pedigree_key(a) and Identity.pedigree_key(a)==Identity.pedigree_key(b)
+            if not (same_id or same_parents):return "HELD_OVERLAP_IDENTITY_NOT_PROVEN"
+            if same_parents:anchors+=1
+        if refid not in {str(e["source_race_id"]),archive_id} and anchors<2:return "HELD_OVERLAP_EVENT_NOT_PROVEN"
+        for i in (3,4):
+            if oldrace[i] and race[i] and T.V.n(oldrace[i])!=T.V.n(race[i]):return "HELD_OVERLAP_RACE_METADATA"
+        if oldrace[5] and race[5] and abs(float(oldrace[5])-float(race[5]))>.1:return "HELD_OVERLAP_DISTANCE"
+        # All overlapping records are now linked to the same independently
+        # reviewed complete event. Preserve original keys and nonblank features.
+        uc=[x[1] for x in c.execute("pragma table_info(historical_runs)")]
+        rc=[x[1] for x in c.execute("pragma table_info(historical_races)")]
+        for n,y0 in source.items():
+            y=list(y0);y[0]=rid
+            if n not in old:
+                if c.execute("select 1 from historical_runs where race_id=? and (runner_key=? or horse_source_id=?)",(rid,y[1],y[2])).fetchone():c.rollback();return "HELD_OVERLAP_DUPLICATE_ID"
+                c.execute("insert into historical_runs values("+",".join("?" for _ in uc)+")",y)
+                continue
+            x=old[n]
+            if c.execute("select 1 from historical_runs where race_id=? and runner_key<>? and horse_source_id=?",(rid,x[1],y[2])).fetchone():c.rollback();return "HELD_OVERLAP_DUPLICATE_ID"
+            if x[2]!=y[2]:
+                c.execute("update historical_runs set horse_source_id=? where race_id=? and runner_key=?",(y[2],rid,x[1]))
+                print("EXACT_OVERLAP_ID_RECONCILED",json.dumps({"race_id":rid,"horse":x[3],"old_id":x[2],"verified_id":y[2]}),flush=True)
+            for i in (9,10,11,12,13,14,15,16,17,18,19,20,21,22):
+                if T.blank(x[i]) and not T.blank(y[i]):c.execute('update historical_runs set "'+uc[i]+'"=? where race_id=? and runner_key=?',(y[i],rid,x[1]))
+        for i in (3,4,5,6,7):
+            if T.blank(oldrace[i]) and not T.blank(race[i]):c.execute('update historical_races set "'+rc[i]+'"=? where id=?',(race[i],rid))
+        rr,check=T.get_full(c,rid); final=[x for x in check if T.V.st(x)[0]!="NR"]
+        if len(final)!=len(exp) or {T.V.n(x[3]):T.V.st(x) for x in final}!=exp or any(not Identity.exact(T.V.aid(x),T.V.aid(source[T.V.n(x[3])])) for x in final):
+            c.rollback();return "HELD_OVERLAP_FINAL_READBACK"
+        assert c.execute("pragma quick_check").fetchone()==("ok",) and not c.execute("pragma foreign_key_check").fetchone()
+        c.commit()
+    if rid not in refids:
+        T.V.write_refs(ref,columns,[{"stage2_race_id":rid,"date":d,"course":race[2],"race_type":race[3],"race_name":title,"region_scope":T.R.region(race[2]),"source_race_id":raw}])
+    return "REPAIRED_EXACT_REVIEWED_OVERLAP"
+
+def reviewed_cross_view_transfer(R,r,ids,cards,e=None):
     """Reuse a unique complete eligible field from either verified view only
     when its starter list and outcomes match the independent reviewed result."""
     import sqlite3
@@ -350,8 +433,12 @@ def reviewed_cross_view_transfer(R,r,ids,cards):
         if len(candidates)!=1:continue
         data=next(iter(candidates.values()))
         db=R.DB/v/"candidate.sqlite";ref=R.DB/v/"candidate-reference.csv"
+        status=T.merge_field(db,ref,data)
         out.append({"view":v,"date":r["date"],"course":r["course"],"race_id":data[0][0],
-                    "route":"EXTERNALLY_VERIFIED_CROSS_VIEW_TRANSFER","status":T.merge_field(db,ref,data)})
+                    "route":"EXTERNALLY_VERIFIED_CROSS_VIEW_TRANSFER","status":status})
+        if status=="OVERLAP_REQUIRES_REVIEW" and e and e.get("reviewed_overlap_archive_id"):
+            out.append({"view":v,"date":r["date"],"course":r["course"],"race_id":data[0][0],
+                        "route":"EXACT_REVIEWED_OVERLAP_RECONCILIATION","status":repair_reviewed_overlap(R,db,ref,e,r,data)})
     return out
 
 def run(R,active,impact,ev,index,cards):
@@ -477,7 +564,7 @@ def run(R,active,impact,ev,index,cards):
                         db=R.DB/v/"candidate.sqlite";ref=R.DB/v/"candidate-reference.csv"
                         actions.append({"view":v,"date":d,"course":r["course"],"race_id":archived[0][0],
                                         "route":"EXTERNALLY_VERIFIED_COMPLETE_ARCHIVE","status":T.merge_field(db,ref,archived)})
-            actions.extend(reviewed_cross_view_transfer(R,r,ids,cards))
+            actions.extend(reviewed_cross_view_transfer(R,r,ids,cards,e))
             if len(unique)!=1:
                 requests.append({"date":d,"course":r["course"],"horses":[cards[h]["horse"] for h in sorted(ids)],"reason":"NO_UNIQUE_VALID_COMPLETE_SOURCE_MATCH","source_matches":selected,"valid_matches":len(unique)})
         finally:T.valid_field=prior_valid
