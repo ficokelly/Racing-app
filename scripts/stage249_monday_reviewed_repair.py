@@ -83,7 +83,11 @@ def pinned_cards(R, evidence, groups, meta, known):
             h=by[n];key=R.jumps_identity_key(h);hid=str(h.get("horse_id") or "")
             if not key or not hid or not all(R.jumps_identity_key(T.V.aid(x))==key and (T.blank(x[2]) or str(x[2])==hid) for x in vv):
                 held.append(n);continue
-            known[key].add(hid);updates+=1
+            if not all(Identity.exact(h,T.V.aid(x)) for x in vv):
+                held.append(n);continue
+            if hasattr(known,"add_profile"):known.add_profile(h)
+            else:known[key].add(hid)
+            updates+=1
         reports.append({"date":d,"course":r["course"],"off":r["race_time"],"commit":commit,"status":"VERIFIED_PREOFF_IDENTITIES","matched":updates,"starters":len(exp),"held":held})
     print("STAGE249_PINNED_DECLARATIONS",json.dumps(reports),flush=True)
     T.dump(R.OUT/"pinned-declaration-identity-review.json",reports)
@@ -149,7 +153,9 @@ def archive_identity_fields(R,evidence,groups,meta,known):
                 continue
             for x in vv:
                 rawkey=R.jumps_identity_key(T.V.aid(x))
-                if rawkey:known[rawkey].add(hid)
+                if rawkey and Identity.exact(h,T.V.aid(x)):
+                    if hasattr(known,"add_profile"):known.add_profile(h)
+                    else:known[rawkey].add(hid)
             accepted.append(h["horse"])
         if not held:confirmed[(d,T.venue(r["course"]),T.off(r))]=by
         print("FINAL_ARCHIVE_RUNNER_IDENTITY_REVIEW",json.dumps({"date":d,"course":r["course"],"accepted":accepted,"held":held},default=str),flush=True)
