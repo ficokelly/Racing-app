@@ -165,3 +165,18 @@ Tuesday batch 1 [47822048783](https://github.com/ficokelly/Racing-app/actions/ru
 15:28 diagnostic 47854501092 proved no successor after Batch 2 despite 24 eligible dates, 63 unresolved horses and a valid receipt. Restore explicit bounded successor dispatch only after artifact upload, with a controller fallback/grace period to avoid duplicate runs. GitHub workflow_run nesting limits make a controller-only completion chain insufficient; schedule delivery also was not observed. Controller 47857901183 resumed from Batch 2.
 
 Batch 3 (47857954439) failed in collect-racecards.py with HTTP 429 before history restore. This is separate from known historical API 401. Historical batches now reuse the exact preceding census and authenticate retained card IDs and pedigree against the previous checkpoint, persist the snapshot for later batches, and require a final live census before final integration/scoring. No fresh card API call per historical batch; no false publication readiness. If retained IDs or pedigree differ, hold rather than silently dropping a runner. The controller explicitly dispatches a replacement Batch 3 from 47824569367, never the failed checkpoint. The repair is deployed, live validation pending.
+
+## 16. Permanent declaration refresh rules (all target dates)
+
+These are mandatory shared code rules, not a Tuesday-only exception. Use `scripts/recovery_declaration_policy.py` and the shared `collect-racecards.py` guard for every new recovery workflow. The new preflight tests target rollover and rejects new Stage25x historical batch definitions which call the collector or omit the retained-census policy. Legacy weekday batch definitions which try to refresh are rejected at the collector boundary; migrate them before reuse.
+
+| Stage | Required declaration policy |
+|---|---|
+| Initial daily audit | Live refresh; verify target and full declaration census; retain timestamp, identities and checkpoint. |
+| Historical repairs and external review | No live racecard refresh. Reuse verified target snapshot; authenticate runner IDs and pedigree against predecessor census. Keep snapshot provenance and `final_live_census_required=true`. No silent runner omission or timestamp renewal. |
+| Final form verification | Refresh once before certifying final live census; audit new/changed declarations and withdrawals against the recovered checkpoint. If held, retain the successful historical checkpoint. |
+| Publication | Require current verified declarations and race-level pre-off checks; never use historical-only snapshot as a live certificate. |
+
+**HTTP 429 at a mandatory live checkpoint:** stop immediately, persist `racecard-cooldown.json` with target/run/phase/observed time/Retry-After and score_ready=false. Honor provider Retry-After (seconds or HTTP-date), with conservative minimum one hour. No repeated in-job request. Independent controller may request one retry when due, then report a hold requiring review. Continue eligible historical repairs independently. Do not retry denied historical endpoints or publish stale cards. Final-input controller is wired to this receipt; future initial and publication controllers must also consume it before claiming end-to-end automation. The generic daily noon workflow for Wednesday and later remains to be deployed and verified; do not copy Tuesday-specific dates or waivers.
+
+Regression: test two different target dates, missing or duplicate retained identity, historical collector denial, first-429 request count, Retry-After and one bounded retry, no publication readiness during cooldown, and future historical workflow definitions. Keep unrelated racecard/odds collection behavior outside recovery phases unchanged.
