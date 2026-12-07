@@ -14,6 +14,10 @@ on:
         description: 'Bounded continuation number'
         required: true
         type: string
+      external_review:
+        description: 'One exact externally reviewed field pass, no general provider retry'
+        type: boolean
+        default: false
 permissions:
   contents: write # read access to retained private draft release
   actions: write
@@ -37,6 +41,7 @@ jobs:
       REQUESTED_TARGET: '2026-12-07'
       CHAIN_SOURCE_RUN: ${{ github.event.workflow_run.id || inputs.source_run }}
       BATCH_NUMBER: ${{ inputs.batch_number || '1' }}
+      EXTERNAL_REVIEW: ${{ inputs.external_review || false }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -182,18 +187,27 @@ jobs:
           ledger.setdefault("evidence_attempted",{});ledger.setdefault("held_dates",{})
           untouched,new_evidence=Q.eligible_dates(impact,attempts,reviewed,ledger["evidence_attempted"])
           candidates=untouched|new_evidence
-          dates=sorted(candidates,key=lambda d:(d not in new_evidence,-len(impact[d]),-D.date.fromisoformat(d).toordinal()))[:2]
+          external_mode=__import__("os").environ.get("EXTERNAL_REVIEW")=="true"
+          if external_mode:
+              candidates=set(reviewed)
+              dates=sorted(candidates)
+          else:
+              dates=sorted(candidates,key=lambda d:(d not in new_evidence,-len(impact[d]),-D.date.fromisoformat(d).toordinal()))[:2]
           selected_ids=set()
           for d in dates:
               for hid in sorted(impact[d]):
-                  if len(selected_ids)<12:selected_ids.add(hid)
+                  if external_mode or len(selected_ids)<12:selected_ids.add(hid)
           selected=[h for h in active if str(h["horse_id"]) in selected_ids]
           overlaps=[r for r in ov if str(r["horse_id"]) in selected_ids]
           scoped={v:[{**r,"missing_starts":[x for x in r["missing_starts"] if x["date"] in dates],"richer_source_fields":[]} for r in monthly[v] if str(r["horse_id"]) in selected_ids] for v in T.VIEWS}
           print("MONDAY_BATCH_SCOPE",json.dumps({"dates":dates,"horses":[{"horse":h["horse"],"id":h["horse_id"],"course":h.get("course")} for h in selected]},default=str),flush=True)
           batch_before=R.reviews(selected,overlaps,ev)
           assert not candidates or (dates and selected),"NONEMPTY_QUEUE_WITHOUT_SCOPE"
-          actions,errors,requests=R.dec4_fast_repair(selected,overlaps,ev,scoped,dates,impact,cards,batch_before)
+          if external_mode:
+              from scripts import stage249_monday_reviewed_repair as ER
+              actions,errors,requests=ER.run(R,active,{d:impact[d] for d in dates},ev,index,cards)
+          else:
+              actions,errors,requests=R.dec4_fast_repair(selected,overlaps,ev,scoped,dates,impact,cards,batch_before)
           # Retain exact blocker and evidence fingerprint, not just a run status.
           for d in dates:
               if d in reviewed:ledger["evidence_attempted"][d]=reviewed[d]
