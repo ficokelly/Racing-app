@@ -59,6 +59,7 @@ SATURDAY_RULES_REVIEW={
 }
 original_eligible_ref=T.eligible_ref
 def rules_eligible_ref(r):
+    if r and T.Scope.classify(r.get("race_type"),r.get("race_name"),r.get("region_scope"))==T.Scope.P2P:return False
     if original_eligible_ref(r):return True
     if r:
         source=str(r.get("source_race_id") or r.get("stage2_race_id") or "").rsplit(":",1)[-1]
@@ -100,6 +101,8 @@ T.valid_field=exact_valid_field
 # Persist the same narrowly reviewed title exception across recovery and HPR.
 _prior_monday_valid=T.valid_field
 def monday_reviewed_rules_field(data):
+    race,rows,title,raw=data
+    if T.Scope.classify(race[3],title,T.R.region(race[2]))==T.Scope.P2P:return False
     if _prior_monday_valid(data):return True
     race,rows,title,raw=data
     source=str(raw).rsplit(":",1)[-1]
@@ -112,6 +115,17 @@ def monday_reviewed_rules_field(data):
     return _prior_monday_valid((race,rows,"Verified licensed Rules race",raw))
 T.valid_field=monday_reviewed_rules_field
 
+# Use the common scope decision at every import gate; existing reviewed
+# exceptions remain restricted to their verified IDs and dates.
+def rules_scope(date,course,kind,title,raw):
+    from scripts import rules_race_scope as S
+    scope=S.classify(kind,title,T.R.region(course))
+    if scope!=S.REVIEW:return scope
+    reviewed=SATURDAY_RULES_REVIEW.get(str(raw or "").rsplit(":",1)[-1])
+    if reviewed:
+        day,co,region,typ=reviewed
+        if date==day and T.venue(course)==T.venue(co) and T.R.region(course)==region and S.norm(kind) in {"NH Flat":{"nhflat","nationalhuntflat","nhf"},"Hurdle":{"hurdle"},"Chase":{"chase","steeplechase","hunterchase"}}[typ]:return S.RULES
+    return scope
 T.EVIDENCE=T.W/"stage248-evidence.json"
 W,DB,OUT,DATA=T.W,T.DB,T.REPORT,T.DATA
 CAND=DB/"candidate-hpr.sqlite"
@@ -492,7 +506,7 @@ def jumps_archive_exact(rid,groups,meta,archives):
         if any(row[13] is not None and T.V.M.sp_decimal(af[name].get("sp")) is not None and abs(row[13]-T.V.M.sp_decimal(af[name].get("sp")))>1e-7 for name,vv in by.items() for row in vv):
             reasons.append("ARCHIVE_PRICE_CONFLICT");continue
         data,why=T.V.build_source(rid,groups,meta,actual,af,{})
-        if data and T.valid_field(data) and "pointtopoint" not in T.V.n(str(data[2])+" "+str(data[0][3])):
+        if data and T.valid_field(data):
             options.append(data)
         else:reasons.append(str(why).split(":")[0])
     unique={T.digest(x):x for x in options}
@@ -631,7 +645,7 @@ def jumps_monthly_merge(active,monthly,source,version,allowed_courses=None,*,bul
                     "source_runners":len(groups[rid]),"assembled_runners":len(rows),
                     "complete_positions":T.rank_complete({T.V.n(row[3]):T.V.st(row) for row in rows}),
                     "region_eligible":T.R.region(race[2]) in ("GB","IRELAND")})
-                valid=not md and not conflicts and T.valid_field(data) and "pointtopoint" not in T.V.n(str(race[9])+" "+str(race[3]))
+                valid=not md and not conflicts and T.valid_field(data)
                 if not valid:
                     # Reuse the established exact full-field archive corroboration
                     # route, not guesses or a relaxed complete-field validator.
@@ -646,7 +660,7 @@ def jumps_monthly_merge(active,monthly,source,version,allowed_courses=None,*,bul
                     diagnostics["archive_reasons"]=[str(x).split(":")[0] for x in reasons]
                     if option:
                         candidate=option[1]
-                        if T.valid_field(candidate) and "pointtopoint" not in T.V.n(str(candidate[2])+" "+str(candidate[0][3])):
+                        if T.valid_field(candidate):
                             data=candidate;rows=data[1];valid=True;route="V135_ARCHIVE_CORROBORATED_FIELD"
                 if not valid:
                     if rid not in exact_archive_cache:
@@ -678,7 +692,7 @@ def jumps_monthly_merge(active,monthly,source,version,allowed_courses=None,*,bul
                 # For an existing verified run, unrelated source metadata
                 # variants do not invalidate every individual missing feature.
                 # Never relax date/course/title/scope or identity/outcome.
-                if (md and not bulk) or (bulk and set(md)&{0,1,2,3,9,10}) or not race[9] or "pointtopoint" in T.V.n(str(race[9])+" "+str(race[3])):continue
+                if (md and not bulk) or (bulk and set(md)&{0,1,2,3,9,10}) or rules_scope(race[1],race[2],race[3],race[9],race[10])!="RULES":continue
                 source_rows=T.A.source_field(groups,rid)
                 for hid,kinds in sorted(focus.items()):
                     if not ({"richer_source_fields","bulk_enrich"} & kinds):continue
