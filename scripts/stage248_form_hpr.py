@@ -606,6 +606,14 @@ def jumps_monthly_merge(active,monthly,source,version,allowed_courses=None,*,bul
                         conflicts["OUTCOME_VARIANTS"]+=1;continue
                     if next(iter(outcomes))[0]=="NR":continue
                     row,diffs=T.V.merge_values(variants)
+                    if bulk and diffs:
+                        # Optional feature disagreements cannot invalidate an
+                        # otherwise complete source outcome field. Retain the
+                        # original variants in the authenticated source; never
+                        # choose a disputed value or overwrite an existing one.
+                        optional={5,6,11,12,13,14,15,16,19,20,21,22}
+                        for idx in set(diffs)&optional:row[idx]=None
+                        diffs=[idx for idx in diffs if idx not in optional]
                     if diffs:
                         for idx in diffs:conflicts["RUNNER_COLUMN_"+str(idx)]+=1
                         continue
