@@ -24,28 +24,47 @@ def pinned_cards(R, evidence, groups, meta, known):
     snapshots={};reports=[]
     for e,r,ids in evidence:
         d=r["date"];commit=PINNED_CARDS.get(d)
-        if not commit:continue
-        if d not in snapshots:
+        commits=[commit] if commit else []
+        # Tuesday opt-in: discover immutable pre-off snapshots for unfamiliar
+        # dates using the repository's existing racecard history, never an
+        # arbitrary current card. Known successful pins take precedence.
+        if not commits and os.environ.get("STAGE250_DISCOVER_PINS")=="1":
             try:
-                raw=subprocess.check_output(["gh","api","-H","Accept: application/vnd.github.raw+json",
-                    "repos/"+os.environ["GITHUB_REPOSITORY"]+"/contents/data/racecards.json?ref="+commit],text=True,timeout=60)
-                snapshots[d]=json.loads(raw)
-            except (OSError,ValueError,subprocess.SubprocessError) as exc:
-                snapshots[d]={}
-                reports.append({"date":d,"commit":commit,"status":"SNAPSHOT_UNAVAILABLE","error":type(exc).__name__})
-        doc=snapshots[d]
-        if not doc:continue
-        stamp=D.datetime.fromisoformat(doc["collected_at"].replace("Z","+00:00"))
-        exp=T.states(r["runners"]);fields=defaultdict(list)
-        for h in doc["runners"]:
-            if h.get("date")!=d or T.venue(h.get("course"))!=T.venue(r["course"]) or not h.get("race_id"):continue
-            off=D.datetime.fromisoformat(h["race_time"].replace("Z","+00:00"))
-            clock=off.astimezone(ZoneInfo("Europe/London")).strftime("%H:%M")
-            if clock==str(r["race_time"])[:5] and stamp<off:fields[h["race_id"]].append(h)
-        matches=[]
-        for field in fields.values():
-            by={T.V.n(h["horse"]):h for h in field}
-            if len(by)==len(field) and set(exp)<=set(by):matches.append(by)
+                clock=D.datetime.fromisoformat(d+"T"+str(r["race_time"])[:5]).replace(tzinfo=ZoneInfo("Europe/London"))
+                end=clock.astimezone(D.timezone.utc).isoformat()
+                start=(clock-D.timedelta(days=2)).astimezone(D.timezone.utc).isoformat()
+                raw=subprocess.check_output(["gh","api","--method","GET","repos/"+os.environ["GITHUB_REPOSITORY"]+"/commits",
+                    "-f","path=data/racecards.json","-f","sha=main","-f","since="+start,"-f","until="+end,"-f","per_page=5"],text=True,timeout=45)
+                commits=[x["sha"] for x in json.loads(raw) if x.get("sha")]
+            except (OSError,ValueError,KeyError,subprocess.SubprocessError) as exc:
+                reports.append({"date":d,"status":"SNAPSHOT_DISCOVERY_HELD","error":type(exc).__name__})
+        exp=T.states(r["runners"]);matches=[]
+        for commit in commits:
+            if commit not in snapshots:
+                try:
+                    raw=subprocess.check_output(["gh","api","-H","Accept: application/vnd.github.raw+json",
+                        "repos/"+os.environ["GITHUB_REPOSITORY"]+"/contents/data/racecards.json?ref="+commit],text=True,timeout=60)
+                    snapshots[commit]=json.loads(raw)
+                except (OSError,ValueError,subprocess.SubprocessError) as exc:
+                    snapshots[commit]={}
+                    reports.append({"date":d,"commit":commit,"status":"SNAPSHOT_UNAVAILABLE","error":type(exc).__name__})
+            doc=snapshots[commit]
+            if not doc:continue
+            stamp=D.datetime.fromisoformat(doc["collected_at"].replace("Z","+00:00"))
+            fields=defaultdict(list)
+            for h in doc["runners"]:
+                if h.get("date")!=d or T.venue(h.get("course"))!=T.venue(r["course"]) or not h.get("race_id"):continue
+                off=D.datetime.fromisoformat(h["race_time"].replace("Z","+00:00"))
+                clock=off.astimezone(ZoneInfo("Europe/London")).strftime("%H:%M")
+                if clock==str(r["race_time"])[:5] and stamp<off:fields[h["race_id"]].append(h)
+            matches=[]
+            for field in fields.values():
+                by={T.V.n(h["horse"]):h for h in field}
+                if len(by)==len(field) and set(exp)<=set(by):matches.append(by)
+            if len(matches)==1:break
+        if not commits:
+            reports.append({"date":d,"course":r["course"],"status":"NO_PREOFF_SNAPSHOT_FOUND"})
+            continue
         # Exact source race: full starters and all already known outcomes
         # must agree with the independent published result.
         candidates=[]
