@@ -266,7 +266,7 @@ def classified(r,overlays,config):
  flags={
   'handicap':bool(re.search(r'\bhandicap\b|\bnursery\b',lower)) or str(r.get('subtype','')).endswith('HANDICAP'),
   'maiden':bool(re.search(r'\bmaiden\b',lower)),
-  'novice':bool(re.search(r'\bnovice\b',lower)),
+  'novice':bool(re.search(r'\bnovices?\b',lower)),
   'beginner':bool(re.search(r'\bbeginners?\b',lower)),
   'juvenile':bool(re.search(r'\bjuvenile\b',lower)),
   'graded':tier.startswith(('NH_GRADE_','FLAT_GROUP_')),
@@ -648,6 +648,16 @@ def self_test(config):
           'kind':disc,'broad':broad,'official_tier':tier,'subtype':subtype}
  for row,expected in [
   (r('Novice Handicap Chase','CHASE','NH'),'CHASE_NOVICE_HANDICAP'),
+  (r('Novices Handicap Chase','CHASE','NH'),'CHASE_NOVICE_HANDICAP'),
+  (r("Novices' Chase",'CHASE','NH'),'CHASE_NOVICE'),
+  (r('Novice Hurdle','HURDLE','NH'),'HURDLE_NOVICE'),
+  (r("Diplomat Hotel Llanelli Novices' Hurdle Race (Div II) (GBB Race)",'HURDLE','NH',course='Ffos Las'),'HURDLE_NOVICE'),
+  (r('Novice Limited Handicap Hurdle','HURDLE','NH'),'HURDLE_NOVICE_HANDICAP'),
+  (r("3As Leisure Novices' Limited Handicap Hurdle Race",'HURDLE','NH',course='Ffos Las'),'HURDLE_NOVICE_HANDICAP'),
+  (r("Novices’ Hurdle",'HURDLE','NH'),'HURDLE_NOVICE'),
+  (r("Grade 1 Novices' Chase",'CHASE','NH','NH_GRADE_1'),'CHASE_GRADE_1'),
+  (r("Novices' Stakes",'AW','AW',course='Lingfield'),'AW_NOVICE'),
+  (r('Open Handicap Hurdle','HURDLE','NH'),'HURDLE_HANDICAP'),
   (r('Grade 1 Novice Chase','CHASE','NH','NH_GRADE_1'),'CHASE_GRADE_1'),
   (r('Class 6 Nursery','FLAT','FLAT'),'TURF_NURSERY'),
   (r('INH Flat Race winners of one','NH_FLAT','NH'),'NH_FLAT_WINNERS_ONE'),
