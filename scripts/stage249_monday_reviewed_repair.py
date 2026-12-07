@@ -391,7 +391,7 @@ def repair_reviewed_overlap(R,db,ref,e,r,data):
                              and len(W.sources(p))>=2]
                     if (len(matched)!=1 or not str(x[2]).startswith("hrs_") or not str(y[2]).startswith("hrs_")
                         or not Identity.pedigree_key(a) or not Identity.pedigree_key(b)
-                        or not Identity.conflict_value(a["horse"],b["horse"])
+                        or not Identity.conflict_value(matched[0]["existing"]["horse"],matched[0]["incoming"]["horse"])
                         or not all(Identity.conflict_value(a[k],b[k]) for k in ("sire","dam"))):
                         distinct=False;break
                     verified.append({"existing_race_id":oldrid,"existing":a,"incoming":b})
