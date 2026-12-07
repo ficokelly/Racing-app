@@ -72,7 +72,8 @@ def pinned_cards(R, evidence, groups, meta, known):
 def normalized_parent(T,value):
     """Strip only an explicit trailing country suffix; keep the actual pedigree."""
     import re
-    value=re.sub(r"\s+(?:GB|IRE|FR|USA|GER|JPN|CAN|AUS|NZ|POL|ITY|SPA|ARG|BRZ|SAF|CHI|UAE|DEN|SWE|NOR|CZE|HUN|AUT|BEL|SUI|NED|IND|HK|URU|PER|KOR|QA|TUR)$","",str(value or ""),flags=re.I)
+    codes=r"GB|IRE|FR|USA|GER|JPN|CAN|AUS|NZ|POL|ITY|SPA|ARG|BRZ|SAF|CHI|UAE|DEN|SWE|NOR|CZE|HUN|AUT|BEL|SUI|NED|IND|HK|URU|PER|KOR|QA|TUR"
+    value=re.sub(r"(?:\s+\((?:"+codes+r")\)|\s+(?:"+codes+r"))\s*$","",str(value or "").strip(),flags=re.I)
     return T.E.parent(value)
 
 def archived_identity_key(T,h):
@@ -83,6 +84,11 @@ def archive_identity_fields(R,evidence,groups,meta,known):
     """Use retained official result archives, independently checked against full published fields.
     No name-only joins and no live provider calls."""
     T=R.T
+    # Regression: preserve pedigree identity while accepting both country suffix formats.
+    assert normalized_parent(T,"Sergei Prokofiev (CAN)")==normalized_parent(T,"Sergei Prokofiev CAN")==normalized_parent(T,"Sergei Prokofiev")
+    assert normalized_parent(T,"Tunis (POL)")==normalized_parent(T,"Tunis")
+    assert normalized_parent(T,"Sergei Prokofiev (CAN)")!=normalized_parent(T,"Tunis (POL)")
+    assert normalized_parent(T,"Fortune Told")!=normalized_parent(T,"Estournel")
     confirmed={}
     for e,r,ids in evidence:
         d=r["date"]
