@@ -81,7 +81,7 @@ class Controller:
         assert s["target"]==TARGET and s["production_changed"] is False
         assert receipt["source_run"]==r["id"] and receipt["status"]=="ENCRYPTED_ACTIONS_ARTIFACT_SAVED" and receipt["artifact_id"]>0
         meta=self.api(f"actions/artifacts/{receipt['artifact_id']}")
-        assert meta["workflow_run"]["id"]==r["id"] and not meta["expired"] and meta["digest"]==receipt["artifact_digest"]
+        assert meta["workflow_run"]["id"]==r["id"] and not meta["expired"] and meta["digest"].removeprefix("sha256:")==receipt["artifact_digest"].removeprefix("sha256:")
         m=self.read(p,"checkpoint-manifest.json")
         assert m["production_changed"] is False and m["target_exclusive"]==(TARGET if name==FINAL else RESULT_DAY)
         return p,s
@@ -119,6 +119,22 @@ class Controller:
             p=self.download(r,"stage248-intake-"+RESULT_DAY);s=self.read(p,"state.json")
             if complete_intake(s,RESULT_DAY):return r
         return None
+    def reviewed_retry(self,name,r,**inputs):
+        # A reviewed correction is a new bounded dispatch, never a blind
+        # retry. The authorization must identify this exact failure, the
+        # checkpoint inputs, the diagnosis, and a real changed repair file.
+        f=P.Path("data/stage251-retry-"+TARGET+".json")
+        if not f.is_file():return False
+        doc=json.loads(f.read_text())
+        if doc.get("target")!=TARGET:return False
+        rows=[x for x in doc.get("retries",[]) if x.get("workflow")==name and x.get("failed_run")==r["id"]]
+        if len(rows)!=1:return False
+        x=rows[0]
+        if x.get("inputs")!=inputs or not x.get("diagnosis") or not x.get("correction"):return False
+        changed=set(self.changed(r["head_sha"]))
+        approved={v for v in x.get("changed_paths",[]) if isinstance(v,str) and (v.startswith(CODE_PREFIXES) or EVIDENCE_PATTERN.fullmatch(v))}
+        if not approved or not approved<=changed:return False
+        self.dispatch(name,**inputs);return True
     def retry_transient(self,stage,r):
         # A known infrastructure failure can be retried once; a data or
         # authorization failure requires a different, reviewed repair route.
@@ -154,9 +170,11 @@ class Controller:
         if not aa:self.dispatch(AUDIT);return
         a=aa[0]
         if self.active(a):self.report("FORM_CENSUS_RUNNING",run_id=a["id"]);return
-        if a["conclusion"]!="success":self.review("FORM_CENSUS",a);return
+        if a["conclusion"]!="success":
+            if not self.reviewed_retry(AUDIT,a):self.review("FORM_CENSUS",a)
+            return
         ap,astate=self.checkpoint(a,AUDIT)
-        rr=self.runs(SESSION)
+        rr=self.runs(SESSION,since=stamp(a["created_at"]))
         if any(self.active(r) for r in rr):
             self.report("ROLLING_RECOVERY_RUNNING",run_id=next(r["id"] for r in rr if self.active(r)));return
         session=None
@@ -164,7 +182,13 @@ class Controller:
             if r["conclusion"]!="success":
                 # A failed newer worker might contain unsaved changes; do not
                 # dispatch from a stale predecessor without diagnosis.
-                self.review("ROLLING_RECOVERY",r);return
+                previous=a
+                for older in rr:
+                    if older["created_at"]>=r["created_at"] or older["conclusion"]!="success":continue
+                    if SESSION+"-"+TARGET in {x["name"] for x in self.artifacts(older) if not x["expired"]}:
+                        self.checkpoint(older,SESSION);previous=older;break
+                if not self.reviewed_retry(SESSION,r,target_day=TARGET,source_run=previous["id"]):self.review("ROLLING_RECOVERY",r)
+                return
             names={x["name"] for x in self.artifacts(r) if not x["expired"]}
             if SESSION+"-"+TARGET in names:session=r;break
         if not session and form_clear(astate):
@@ -181,15 +205,17 @@ class Controller:
             self.review("EXACT_EXTERNAL_EVIDENCE",session,remaining=ss["unique_gap_horses"],feature_gaps=ss.get("kaggle_bulk_feature_tasks_remaining"),diagnostics_artifact=SESSION+"-"+TARGET);return
         ir=self.intake()
         if not ir:self.report("WAITING_FOR_COMPLETE_TUESDAY_RESULTS",form_run=session["id"]);return
-        ff=self.runs(FINAL)
+        ff=self.runs(FINAL,since=stamp(session["created_at"]))
         if not ff:self.dispatch(FINAL,source_run=session["id"],intake_run=ir["id"]);return
         fr=ff[0]
         if self.active(fr):self.report("FINAL_INTEGRATION_HPR_RUNNING",run_id=fr["id"]);return
-        if fr["conclusion"]!="success":self.review("FINAL_INPUTS",fr);return
+        if fr["conclusion"]!="success":
+            if not self.reviewed_retry(FINAL,fr,source_run=session["id"],intake_run=ir["id"]):self.review("FINAL_INPUTS",fr)
+            return
         fp,fs=self.checkpoint(fr,FINAL)
         assert fs["source_run"]==session["id"] and isinstance(fs["intake_run"],int)
         if not final_ready(fs):self.review("FINAL_HPR_OR_DECLARATIONS",fr,held=self.read(fp,"held-race-inputs.json"));return
-        pp=self.runs(PEOPLE)
+        pp=self.runs(PEOPLE,since=stamp(fr["created_at"]))
         if any(self.active(r) for r in pp):
             self.report("TRAINER_JOCKEY_RUNNING",run_id=next(r["id"] for r in pp if self.active(r)));return
         pr=None
@@ -198,7 +224,9 @@ class Controller:
                 pr=r;break
             if r["conclusion"]!="success":self.review("TRAINER_JOCKEY",r);return
         if pr is None:self.dispatch(PEOPLE,target_day=TARGET,source_run=fr["id"]);return
-        if pr["conclusion"]!="success":self.review("TRAINER_JOCKEY",pr);return
+        if pr["conclusion"]!="success":
+            if not self.reviewed_retry(PEOPLE,pr,target_day=TARGET,source_run=fr["id"]):self.review("TRAINER_JOCKEY",pr)
+            return
         p=self.download(pr,PEOPLE+"-"+TARGET)
         if not (p/"closeout.json").is_file():
             ps=self.read(p,"summary.json")
@@ -214,12 +242,14 @@ class Controller:
         current=S.check_output(["git","show","origin/main:data/strike-rates.json"])
         if committed!=ps or hashlib.sha256(current).hexdigest()!=ps["strike_rates_sha256"]:
             self.report("PERSON_PUBLICATION_MISMATCH_REVIEW_REQUIRED",run_id=pr["id"]);return
-        score=self.runs(SCORE)
+        score=self.runs(SCORE,since=stamp(fr["created_at"]))
         if not score:self.dispatch(SCORE,source_run=fr["id"]);return
         sr=score[0]
         if self.active(sr):self.report("STAGE241_242_SCORING_PUBLICATION_RUNNING",run_id=sr["id"]);return
         name=SCORE+"-"+str(sr["id"])
-        if sr["conclusion"]!="success":self.review("SCORING_PUBLICATION",sr,rank_artifact=name);return
+        if sr["conclusion"]!="success":
+            if not self.reviewed_retry(SCORE,sr,source_run=fr["id"]):self.review("SCORING_PUBLICATION",sr,rank_artifact=name)
+            return
         rp=self.download(sr,name);s=self.read(rp,"wednesday-publication-verification.json")
         if not publication_complete(s):self.review("PUBLICATION_READBACK",sr,report=s);return
         self.report("ALL_APPROVED_FIELDS_PUBLISHED",run_id=sr["id"],report=s)
