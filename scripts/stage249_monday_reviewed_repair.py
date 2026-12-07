@@ -93,6 +93,19 @@ def run(R,active,impact,ev,index,cards):
     print("STAGE249_REVIEWED_IDENTITY_IDS_FILLED",filled,flush=True)
     for e,r,ids in evidence:
         d=r["date"];exp=T.states(r["runners"])
+        # Exact identity evidence from the verified key index can fill a blank
+        # ID in the existing complete field, including older career records.
+        r={**r,"runners":[dict(h) for h in r["runners"]]}
+        for h in r["runners"]:
+            candidates=[cards[hid] for hid in ids if T.V.n(cards[hid]["horse"])==T.V.n(h["horse"])]
+            if len(candidates)==1:
+                card=candidates[0]
+                key=R.jumps_identity_key(card)
+                # Independent published field and exact source identity must
+                # corroborate the current declaration, never use name alone.
+                exact=any(meta[rid][0][1]==d and T.venue(meta[rid][0][2])==T.venue(r["course"]) and set(T.A.source_field(groups,rid))==set(exp) and any(T.E.exact(card,T.V.aid(x)) for x in T.A.source_field(groups,rid).get(T.V.n(h["horse"]),[])) for rid in groups)
+                if exact and key:
+                    h.update({k:card[k] for k in ("horse_id","sire","dam") if card.get(k)})
         selected=[]
         for rid in groups:
             if meta[rid][0][1]!=d or T.venue(meta[rid][0][2])!=T.venue(r["course"]):continue
@@ -134,6 +147,17 @@ def run(R,active,impact,ev,index,cards):
             for v in T.VIEWS:
                 db=R.DB/v/"candidate.sqlite";ref=R.DB/v/"candidate-reference.csv"
                 status=T.repair_existing_verified_field(db,ref,r)
+                if status in ("ALREADY_PRESENT","NO_EXISTING_EXACT_FIELD"):
+                    # Explain why a seemingly present race still fails the
+                    # target history audit; this is read-only diagnostic data.
+                    import sqlite3
+                    refs=T.refmap(ref)
+                    with sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True) as c:
+                        for hid in sorted(ids):
+                            card=cards[hid]
+                            for rid,co,hn,hi,si,da,po,oc in c.execute("select r.id,r.course,u.horse_name,u.horse_source_id,u.sire,u.dam,u.finish_pos,u.outcome from historical_runs u join historical_races r on r.id=u.race_id where r.race_date=? and (u.horse_source_id=? or u.horse_name_norm=?)",(d,hid,T.I.normname(card["horse"]))):
+                                old={"horse":hn,"horse_id":hi,"sire":si,"dam":da}
+                                requests.append({"date":d,"view":v,"race_id":rid,"horse":card["horse"],"reason":"EXISTING_RECORD_IDENTITY_SCOPE_READBACK","course":co,"identity_exact":T.E.exact(card,old),"reference_eligible":T.eligible_ref(refs.get(rid)),"record":old,"outcome":[po,oc],"reference":refs.get(rid)})
                 actions.append({"view":v,"date":d,"course":r["course"],"route":"EXTERNAL_REVIEWED_EXISTING_FIELD","status":status})
                 if len(unique)==1:
                     data=next(iter(unique.values()))
