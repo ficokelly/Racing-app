@@ -42,12 +42,42 @@ def latest(c,target):
         assert (x.get('horse_key'),x.get('race_key'),x.get('model_version'),x.get('date'))==(h,r,v,d),'Ledger payload/key mismatch'
         yield x,rev,sha
 
+def reviewed_unrun_fields(target):
+    """Only dated, explicitly reviewed non-result source records are eligible.
+    A valid finish or an existing HPR slot must never be silently discarded."""
+    from urllib.parse import urlparse
+    p=DATA/"stage251-hpr-unrun-fields.json"
+    doc=read(p,{})
+    out={}
+    for e in doc.get("fields",[]):
+        hosts={urlparse(u).hostname for u in e.get("sources",[]) if urlparse(u).scheme=="https" and urlparse(u).hostname}
+        if len(hosts)<2 or not e.get("date","")<target or e.get("kind") not in ("ABANDONED","SUPERSEDED_PRELIMINARY_CARD"):continue
+        assert e["race_id"] not in out
+        out[e["race_id"]]=e
+    return out
+
+def verified_unrun_field(proof,rid,field,refrow,hit,old_slots):
+    if not proof or not refrow or not field:return False
+    if proof["race_id"]!=rid or str(refrow.get("source_race_id"))!=proof["source_race_id"]:return False
+    if field[0]["date"]!=proof["date"] or refrow.get("date")!=proof["date"] or course(field[0]["course"])!=course(proof["course"]) or course(refrow.get("course"))!=course(proof["course"]):return False
+    if any(result(z)[0] not in ("UNKNOWN","NR") for z in field):return False
+    # In a superseded declaration the independently verified final starters
+    # must all be represented in the original card; the affected entry must
+    # be absent from the actual completed field and not already rated.
+    if proof["kind"]=="SUPERSEDED_PRELIMINARY_CARD":
+        actual={G.norm(n) for n in proof["official_starters"]}
+        if not actual or not actual<={G.norm(z["horse"]) for z in field}:return False
+        if any(G.norm(row["horse"]) in actual for row,_,_,_,_ in hit):return False
+    if any(sk in old_slots for _,_,sk,_,_ in hit):return False
+    return True
+
 def link_candidates(db,ref,target,affected,old_slots):
     # Reuse the validated HPR formula and exact event-linking logic; collect only
     # relevant careers. Duplicate full fields require identical outcome signatures.
     refs=refmap(ref);old_links=C.defaultdict(list);careers=C.defaultdict(list);bad=C.defaultdict(list);count=C.Counter()
     ev=evidence();reviewed={(e['date'],venue(e['result']['course']),digest(sorted(states(e['result']['runners']).items()))) for e in ev.get('fields',[])}
     abandoned={(e['date'],venue(e['course']),str(e['time'])) for e in ev.get('abandoned',[])}
+    unrun=reviewed_unrun_fields(target)
     known_abandoned={'kaggle-deltaromeo-ukie:2026-05-23:haydock:918561'}
     # Prior validated exact ties from today's Stage238B diagnostic. New tie fields
     # require a reviewed complete field or a matching independently verified archive.
@@ -67,6 +97,10 @@ def link_candidates(db,ref,target,affected,old_slots):
                 if st=='NR':continue
                 hit.append((row,k,slot(k,d,co),st,pos))
             if not hit:continue
+            if verified_unrun_field(unrun.get(rid),rid,field,refrow,hit,old_slots):
+                count["externally_verified_unrun_fields"]+=1
+                print("HPR_VERIFIED_UNRUN_FIELD",rid,flush=True)
+                continue
             if refrow and not eligible_ref(refrow):
                 count['verified_out_of_scope_fields']+=1;continue
             if rid in known_abandoned and all(result(z)[0]=='UNKNOWN' for z in field):
