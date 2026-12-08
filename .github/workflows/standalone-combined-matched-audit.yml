@@ -1,0 +1,146 @@
+name: Standalone versus New Combined - matched pre-off audit
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Racing date YYYY-MM-DD (blank = Dublin today)
+        required: false
+        type: string
+  workflow_run:
+    workflows:
+      - 'Stage147 — All Models Morning Controller (before 10 Dublin)'
+      - 'Stage151 — D142 Full History Core Form OR Weight Rank 1 (paper)'
+      - 'Stage250 Tuesday - Verified Stage241 Stage242 selection and publication'
+      - 'Stage251 Wednesday - Verified Stage241 Stage242 selection and publication'
+    types: [completed]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  compare:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.head_branch == 'main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Choose target and collect independent D142 artifacts
+        id: collect
+        env:
+          REQUESTED: ${{ inputs.target }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TARGET="${REQUESTED:-$(TZ=Europe/Dublin date +%F)}"
+          if [[ ! "$TARGET" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then exit 1; fi
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch && "$TARGET" != 2026-12-08 && "$TARGET" != 2026-12-09 ]]; then
+            echo "active=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "active=true" >> "$GITHUB_OUTPUT"
+          echo "target=$TARGET" >> "$GITHUB_OUTPUT"
+          mkdir -p audit-d142 audit-output
+          gh run list --workflow stage151-d142-core-form-or-weight-today.yml --created "$TARGET" --status success --limit 10 --json databaseId,url > audit-output/d142-runs.json || echo '[]' > audit-output/d142-runs.json
+          while read -r ID; do
+            mkdir -p "audit-d142/$ID"
+            gh run download "$ID" --dir "audit-d142/$ID" || echo "Artifact unavailable: $ID"
+          done < <(jq -r '.[].databaseId' audit-output/d142-runs.json)
+      - name: Compare exact model and race; never change selections
+        if: steps.collect.outputs.active == 'true'
+        env:
+          TARGET: ${{ steps.collect.outputs.target }}
+        run: |
+          python - <<'PY'
+          import collections as C, csv, datetime as D, json, os, pathlib as P, re, unicodedata
+          target=os.environ['TARGET']
+          D.date.fromisoformat(target)
+          out=P.Path('audit-output')
+          def norm(s):
+              return re.sub('[^a-z0-9]','',unicodedata.normalize('NFKD',str(s or '')).encode('ascii','ignore').decode().lower())
+          def horse(s):
+              return norm(re.sub(r'\s*\([A-Za-z]{2,3}\)\s*$','',str(s or '')))
+          def course(s):
+              return norm(re.sub(r'\s*\(AW\)\s*$','',str(s or ''),flags=re.I))
+          def stamp(s):
+              try:
+                  v=D.datetime.fromisoformat(str(s).replace('Z','+00:00'))
+                  return v.astimezone(D.timezone.utc) if v.tzinfo else None
+              except (ValueError,TypeError):return None
+          def key(meeting,time,model):return (course(meeting),str(time)[:5],str(model))
+          def valid_preoff(ts,t):
+              off=stamp(target+'T'+str(t)[:5]+':00+00:00')
+              v=stamp(ts)
+              return v is not None and off is not None and v<off
+          originals=C.defaultdict(list)
+          p=P.Path('data/daily-models')/target/'selections.csv'
+          if p.exists():
+              with p.open(encoding='utf-8-sig',newline='') as f:
+                  for r in csv.DictReader(f):
+                      if r.get('date')!=target or r.get('rank') not in ('1','2'):continue
+                      if r.get('source') not in ('IMMUTABLE_PAPER_ARTIFACT','COMMITTED_PREOFF_RANKINGS') or not r.get('run_url'):continue
+                      if not valid_preoff(r.get('prediction_asof'),r.get('time_utc')):continue
+                      originals[key(r.get('meeting'),r.get('time_utc'),r.get('model'))].append(r)
+          for p in P.Path('audit-d142').rglob('stage151-d142-core-form-weight-all-runners.csv'):
+              run=p.relative_to('audit-d142').parts[0]
+              with p.open(encoding='utf-8-sig',newline='') as f:
+                  for r in csv.DictReader(f):
+                      if r.get('date')!=target or r.get('rank') not in ('1','2'):continue
+                      if r.get('model')!='D142_LONG_CORE_FORM_OR_WEIGHT' or not valid_preoff(r.get('prediction_asof'),r.get('time_utc')):continue
+                      r['run_url']='https://github.com/'+os.environ['GITHUB_REPOSITORY']+'/actions/runs/'+run
+                      r['source']='INDEPENDENT_D142_ARTIFACT'
+                      originals[key(r.get('meeting'),r.get('time_utc'),r.get('model'))].append(r)
+          combined=json.loads(P.Path('data/strategy-combined-14d.json').read_text())
+          rows=[]
+          for r in combined.get('races',[]):
+              if r.get('date')!=target:continue
+              model=r.get('source_model')
+              sel=r.get('selection') or {}
+              runners={str(h.get('rank')):h for h in r.get('runners',[])}
+              pub=sel.get('published_at') or r.get('published_at')
+              if not sel.get('pre_off_valid') or not valid_preoff(pub,r.get('time')):continue
+              row={'date':target,'course':r.get('course'),'time':r.get('time'),'race_type':r.get('race_type'),'model':model,'requested_model':r.get('requested_model'),'combined_rank1':sel.get('horse'),'combined_rank2':runners.get('2',{}).get('horse'),'combined_at':pub,'combined_input_coverage':r.get('input_coverage_status'),'combined_route_status':r.get('alternate_status'),'standalone_rank1':'','standalone_rank2':'','standalone_at':'','standalone_source':'','status':'NO_EXACT_STANDALONE_PAIR'}
+              candidates=originals.get(key(r.get('course'),r.get('time'),model),[])
+              groups=C.defaultdict(dict)
+              conflicts=set()
+              for h in candidates:
+                  g=(h['run_url'],h.get('source'))
+                  rank=h['rank']
+                  if rank in groups[g] and horse(groups[g][rank]['horse'])!=horse(h['horse']):conflicts.add(g)
+                  groups[g][rank]=h
+              pairs=[(g,v) for g,v in groups.items() if g not in conflicts and set(v)=={'1','2'} and horse(v['1']['horse'])!=horse(v['2']['horse'])]
+              if pairs:
+                  # Choose earliest independently recorded complete pair, not best result.
+                  g,v=min(pairs,key=lambda x:(max(stamp(h['prediction_asof']) for h in x[1].values()),x[0][0]))
+                  a,b=v['1'],v['2']
+                  row.update(standalone_rank1=a['horse'],standalone_rank2=b['horse'],standalone_at=max(a['prediction_asof'],b['prediction_asof']),standalone_source=g[0])
+                  same1=horse(a['horse'])==horse(row['combined_rank1'])
+                  same2=horse(b['horse'])==horse(row['combined_rank2'])
+                  row['status']='BOTH_MATCH' if same1 and same2 else 'RANK2_DIFFERS' if same1 else 'RANK1_DIFFERS'
+                  if len({(horse(v['1']['horse']),horse(v['2']['horse'])) for _,v in pairs})>1:
+                      row['status']='MULTIPLE_STANDALONE_SNAPSHOTS_DISAGREE'
+              rows.append(row)
+          rows.sort(key=lambda r:r['time'])
+          counts=C.Counter(r['status'] for r in rows)
+          summary={'date':target,'combined_preoff_races':len(rows),'statuses':dict(counts),'standalone_archive_present':(P.Path('data/daily-models')/target/'selections.csv').exists(),'limits':['Observed ranking comparison only; input data, declaration snapshots and raw feature parity not certified.','No retrospective scoring, no inferred selections, no production changes.','Missing models are not counted as matches.','Different Kaggle versions are not certified equivalent.']}
+          (out/'summary.json').write_text(json.dumps(summary,indent=2)+'\n')
+          with (out/'comparison.csv').open('w',newline='') as f:
+              fields=list(rows[0]) if rows else ['date','course','time','model','status']
+              w=csv.DictWriter(f,fieldnames=fields);w.writeheader();w.writerows(rows)
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+              f.write('# Standalone vs New Combined — '+target+'\n\n')
+              f.write('Recorded pre-off races: '+str(len(rows))+'\n\n')
+              for k,v in sorted(counts.items()):f.write('- '+k+': '+str(v)+'\n')
+              f.write('\nObserved comparison only, not a four-way input-parity certification. See artifact for source run URLs and every missing comparison.\n')
+          print(json.dumps(summary))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: steps.collect.outputs.active == 'true'
+        with:
+          name: standalone-comparison-${{ steps.collect.outputs.target }}-${{ github.run_id }}
+          path: audit-output/
+          retention-days: 30
