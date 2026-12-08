@@ -99,6 +99,46 @@ def normalized_parent(T,value):
 def archived_identity_key(T,h):
     return Identity.pedigree_key(h)
 
+def reviewed_runner_profiles(R,evidence,groups,meta,known):
+    """Fill blank source IDs only from independently reviewed exact pedigrees."""
+    import re
+    from urllib.parse import urlparse, parse_qs
+    from scripts import recovery_validation_worklist as W
+    T=R.T
+    def profile_links(h):
+        hid=str(h.get("horse_id",""))
+        if not re.fullmatch(r"hrs_[0-9]+",hid):return False
+        p=urlparse(h.get("profile_source",""))
+        q=urlparse(h.get("canonical_id_source",""))
+        if p.scheme!="https" or p.hostname!="paddocksense.com" or not p.path.rstrip("/").endswith("-"+hid[4:]):return False
+        if q.scheme!="https":return False
+        host=(q.hostname or "").removeprefix("www.")
+        return ((host=="punterspartner.co.uk" and parse_qs(q.query).get("horse_id")==[hid])
+                or (host=="portfoliosports.com" and q.path.rstrip("/")=="/horse-racing/horses/"+hid)
+                or (host=="redlinestatistics.com" and q.path.rstrip("/")=="/horse/"+hid))
+    for e,r,ids in evidence:
+        profiles=e.get("reviewed_runner_identities",[])
+        if not profiles:continue
+        if not W.complete_field(e) or not any(urlparse(u).hostname in ("irishracing.com","www.irishracing.com") and "/raceresults/" in urlparse(u).path for u in e.get("sources",[])):continue
+        exp=T.states(r["runners"]);raw=str(e.get("source_race_id",""))
+        matches=[]
+        for rid in groups:
+            if meta[rid][0][1]!=r["date"] or T.venue(meta[rid][0][2])!=T.venue(r["course"]) or str(meta[rid][0][10])!=raw:continue
+            by=T.A.source_field(groups,rid)
+            if set(by)!=set(exp) or any(T.V.st(x)[0]!="UNKNOWN" and T.V.st(x)!=exp[n] for n,vv in by.items() for x in vv):continue
+            matches.append(by)
+        if len(matches)!=1:
+            print("REVIEWED_RUNNER_PROFILE_FIELD_HELD",raw,len(matches),flush=True);continue
+        by=matches[0];accepted=[];held=[]
+        for h in profiles:
+            hid=str(h.get("horse_id",""));key=Identity.pedigree_key(h)
+            vv=by.get(T.V.n(h.get("horse")),[])
+            if not profile_links(h) or not key or not vv or any(Identity.pedigree_key(T.V.aid(x))!=key or not Identity.exact(h,T.V.aid(x)) or (not T.blank(x[2]) and str(x[2])!=hid) for x in vv) or set(known.get(key,set()))-{hid} or any(not Identity.exact(h,p) for p in getattr(known,"profiles",{}).get(hid,[])):
+                held.append(h.get("horse"));continue
+            known.add_profile(h)
+            accepted.append(h.get("horse"))
+        print("REVIEWED_RUNNER_PROFILE_IDENTITIES",json.dumps({"source_race_id":raw,"accepted":accepted,"held":held}),flush=True)
+
 def archive_identity_fields(R,evidence,groups,meta,known):
     """Use retained official result archives, independently checked against full published fields.
     No name-only joins and no live provider calls."""
@@ -597,6 +637,7 @@ def run(R,active,impact,ev,index,cards):
     known=R.jumps_identity_index(active,groups)
     known=pinned_cards(R,evidence,groups,meta,known)
     confirmed=archive_identity_fields(R,evidence,groups,meta,known)
+    reviewed_runner_profiles(R,evidence,groups,meta,known)
     groups,filled=R.jumps_fill_source_ids(groups,known)
     print("STAGE249_REVIEWED_IDENTITY_IDS_FILLED",filled,flush=True)
     for e,r,ids in evidence:
