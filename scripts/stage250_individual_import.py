@@ -107,7 +107,20 @@ def run(R,active,index):
                         # it must agree. Non-Kaggle archive IDs are not assumed
                         # to share the source numbering scheme.
                         refraw=rawid(rr.get("source_race_id"))
-                        if refraw.isdigit() and refraw!=raw:continue
+                        if refraw.isdigit() and refraw!=raw:
+                            # Exact independently reviewed cross-provider reference:
+                            # SL 947680 and RP 930550, Carlisle 15:02, 9 Nov.
+                            # Only the existing Disco Annie row may receive blank
+                            # staged optional features; verify the entire field.
+                            expected={"KIENTZHEIM":1,"HARMONYHEIGHTS":2,"OHCLARE":3,"JUSTANARTIST":4,"OHJANEY":5,"REDEEMINGLOVE":6,"DISCOANNIE":7}
+                            if (hid,day,raw,refraw)!=("hrs_29409814","2026-11-09","947680","930550") or T.venue(x[23])!=T.venue("Carlisle"):continue
+                            field=c.execute("select horse_name,finish_position from historical_runs where race_id=?",(old[0],)).fetchall() if "finish_position" in cols else c.execute("select horse_name,"+cols[7]+" from historical_runs where race_id=?",(old[0],)).fetchall()
+                            # Column 7 is the historical finishing position; use
+                            # the schema already used by the source row parser.
+                            try:actual={T.V.n(name):int(pos) for name,pos in field}
+                            except (ValueError,TypeError):continue
+                            if len(field)!=7 or actual!={T.V.n(n):p for n,p in expected.items()}:continue
+                            action["reviewed_reference_alias"]={"sporting_life":"947680","racing_post":"930550","sources":["https://www.sportinglife.com/racing/results/2026-11-09/carlisle/947680/great-gable-mares-handicap-chase-gbb-race","https://www.racingpost.com/results/8/carlisle/2026-11-09/930550/"]}
                         if anchors and old[0] not in anchors:continue
                         candidates.append(old)
                     if len(candidates)!=1 or len(anchors)>1:
@@ -116,14 +129,14 @@ def run(R,active,index):
                     old=candidates[0];changed=[]
                     # Existing verified result remains unchanged. Individual
                     # optional feature conflicts do not block other columns.
-                    for i in (5,6,9,10,11,12,13,14,15,16,19,20,21,22):
+                    for i in ((21,22) if action.get("reviewed_reference_alias") else (5,6,9,10,11,12,13,14,15,16,19,20,21,22)):
                         value=clean(source[i])
                         if i not in diffs and T.blank(old[i]) and not T.blank(value):
                             c.execute("update historical_runs set "+cols[i]+"=? where race_id=? and runner_key=?",(value,old[0],old[1]));changed.append(cols[i])
                     # Normalize explicit country suffix variants only when
                     # both parents corroborate the declaration. Preserve
                     # nonblank IDs and never rewrite contradictory parents.
-                    if all(parents(card)) and parents(card)==parents(T.V.aid(old))==parents(T.V.aid(source)):
+                    if not action.get("reviewed_reference_alias") and all(parents(card)) and parents(card)==parents(T.V.aid(old))==parents(T.V.aid(source)):
                         for i,k in ((17,"sire"),(18,"dam")):
                             if str(old[i] or "")!=str(card[k] or "") and not Identity.conflict_value(old[i],card[k]):
                                 c.execute("update historical_runs set "+cols[i]+"=? where race_id=? and runner_key=?",(card[k],old[0],old[1]));changed.append(cols[i])
