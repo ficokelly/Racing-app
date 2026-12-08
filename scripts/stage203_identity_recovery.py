@@ -66,7 +66,9 @@ def full_race(r,known):
   seen.add(hid)
   if pos is not None:positions.append(pos)
   records.append(dict(**ident,position=pos,outcome=st,trainer=h['trainer'],jockey=h['jockey'],ofr=I.number(val(h,'or','ofr')),weight=I.weight_lbs(val(h,'weight_lbs','lbs','weight')),sp=M.sp_decimal(h.get('sp')),draw=I.number(h.get('draw')),age=I.number(h.get('age')),sex=h.get('sex'),rpr=I.number(h.get('rpr')),ts=I.number(h.get('ts')),comment=h.get('comment') or h.get('race_comment'),beaten=I.number(h.get('overall_beaten'))))
- if not positions or sorted(positions)!=list(range(1,len(positions)+1)) or len({S.norm(x['horse']) for x in records})!=len(records):return None,'FINISH_ORDER'
+ # Official dead heats use competition ranks (1, 2, 2, 4), not fabricated unique places.
+ ranks=sorted(positions)
+ if not ranks or any(n!=ranks.index(n)+1 for n in ranks) or len({S.norm(x['horse']) for x in records})!=len(records):return None,'FINISH_ORDER'
  declared=I.number(r.get('field_size'))
  if declared is not None and declared not in (len(rr),len(records)):return None,'FIELD_SIZE_MISMATCH'
  return dict(date=date,race_id=rid,course=co,type=typ,surface=surf,distance=dist,going=going,race_class=val(r,'class','race_class'),race_name=title,runners=records,source='https://api.theracingapi.com/v1/results/'+rid),'VALID'
