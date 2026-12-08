@@ -111,6 +111,60 @@ def verified_amended_match(T,db,refs,a,fact,row,amendments):
     if len({(tuple(p["original_outcome"]),tuple(p["official_outcome"]),p["race_id"]) for p in proofs})!=1:return None
     return proofs[0]
 
+def verified_declaration_shadow(T,db,refs,a,fact,rows,evidence):
+    """Distinguish a retained pre-race declaration from a real career start.
+
+    The raw rows remain intact for provenance. Only the exact reviewed
+    duplicate reference, whose runner has no result, can be excluded from
+    the career comparison after proving the independent complete final field.
+    No completed outcome, unknown field, or distinct race is suppressed.
+    """
+    if len(rows)!=2:return None
+    key=(fact["date"],T.venue(fact["course"]),str(fact["slot"][2]))
+    n=T.V.n(a["horse"])
+    for e,r,shadow in evidence:
+        if (e["date"],T.venue(r["course"]),str(e.get("source_race_id")))!=key:continue
+        if str(shadow.get("horse_id"))!=str(a["horse_id"]) or not Identity.pedigree_key(shadow) or not Identity.exact(a,shadow):continue
+        exp=T.states(r["runners"])
+        if tuple(fact["outcome"])!=exp.get(n):continue
+        final=[x for x in rows if str(refs.get(x[0],{}).get("source_race_id"))==key[2] and tuple(x[1])==exp[n]]
+        stale=[x for x in rows if str(refs.get(x[0],{}).get("source_race_id"))==str(shadow["declaration_source_race_id"]) and tuple(x[1])==("UNKNOWN",None)]
+        if len(final)!=1 or len(stale)!=1 or final[0][0]==stale[0][0]:continue
+        fref,sref=refs[final[0][0]],refs[stale[0][0]]
+        if not T.eligible_ref(fref) or not T.eligible_ref(sref):continue
+        if T.V.n(fref.get("race_name"))!=T.V.n(sref.get("race_name")):continue
+        with sqlite3.connect(Path(db).resolve().as_uri()+"?mode=ro",uri=True) as c:
+            fr=T.get_full(c,final[0][0]);sr=T.get_full(c,stale[0][0])
+        if not fr or not sr:continue
+        race,rr=fr;oldrace,old=sr
+        if any(x[1]!=key[0] or T.venue(x[2])!=key[1] for x in (race,oldrace)):continue
+        starters=[x for x in rr if T.V.st(x)[0]!="NR"]
+        if len(starters)!=len(exp) or {T.V.n(x[3]):T.V.st(x) for x in starters}!=exp:continue
+        if not T.valid_field((race,starters,fref["race_name"],key[2])):continue
+        if sum(Identity.exact(a,T.V.aid(x)) for x in starters)!=1:continue
+        placeholder=[x for x in old if Identity.exact(a,T.V.aid(x))]
+        if len(placeholder)!=1 or T.V.st(placeholder[0])!=("UNKNOWN",None) or placeholder[0][7] is not None or not T.blank(placeholder[0][2]):continue
+        if str(placeholder[0][8] or "").strip() not in ("","-"):continue
+        proof={"date":key[0],"course":fact["course"],"horse":a["horse"],"horse_id":str(a["horse_id"]),"final_race_id":final[0][0],"retained_declaration_race_id":stale[0][0],"evidence_sha256":T.digest(e),"status":"VERIFIED_NON_RESULT_DECLARATION_SHADOW"}
+        print("MONTHLY_DECLARATION_SHADOW_VERIFIED",json.dumps(proof),flush=True)
+        return final[0],proof
+    return None
+
+def reviewed_declaration_shadows(T,cutoff):
+    from scripts import recovery_validation_worklist as W
+    out=[]
+    for p in sorted(T.DATA.glob("stage*-evidence-????-??-??.json")):
+        doc=T.read(p,{})
+        if doc.get("schema")!="stage239-evidence-v1":continue
+        for e in doc.get("fields",[]):
+            shadow=e.get("reviewed_declaration_shadow")
+            if not isinstance(shadow,dict) or not shadow.get("declaration_source_race_id") or not e.get("source_race_id") or e.get("date","")>=cutoff or not W.complete_field(e):continue
+            if str(shadow["declaration_source_race_id"])==str(e["source_race_id"]):continue
+            try:r=T.external_field(e)
+            except (AssertionError,ValueError,TypeError,KeyError):continue
+            out.append((e,r,shadow))
+    return out
+
 def compare(T,index,active,db,ref,cutoff):
     wanted=C.defaultdict(list)
     for a in active:wanted[Identity.key(a["horse"])].append(a)
@@ -128,9 +182,9 @@ def compare(T,index,active,db,ref,cutoff):
                     matches[str(a["horse_id"])][(d,T.venue(co))].append(
                         (rid,list(T.S.state({"position":p,"status":st})),
                         {"comment":bool(comment),"rpr":rpr is not None,"ts":ts is not None,"beaten":bool(beaten)}))
-    report=[];amendments=None
+    report=[];amendments=None;shadow_evidence=None
     for a in active:
-        hid=str(a["horse_id"]);missing=[];conflicts=[];rich=[];matched=0;official_amendments=[]
+        hid=str(a["horse_id"]);missing=[];conflicts=[];rich=[];matched=0;official_amendments=[];verified_shadows=[]
         source=index["events"].get(hid,{})
         counts=C.Counter(tuple(next(iter(v.values()))["slot"][:2]) for v in source.values())
         for variants in source.values():
@@ -142,7 +196,12 @@ def compare(T,index,active,db,ref,cutoff):
             if not rows:
                 missing.append(info);continue
             if len(rows)!=1:
-                conflicts.append({**info,"reason":"EXISTING_FIELD_OR_OUTCOME_CONFLICT"});continue
+                if shadow_evidence is None:shadow_evidence=reviewed_declaration_shadows(T,cutoff)
+                resolved=verified_declaration_shadow(T,db,refs,a,fact,rows,shadow_evidence)
+                if resolved:
+                    chosen,proof=resolved;rows=[chosen];verified_shadows.append(proof)
+                else:
+                    conflicts.append({**info,"reason":"EXISTING_FIELD_OR_OUTCOME_CONFLICT"});continue
             if rows[0][1]!=fact["outcome"]:
                 if amendments is None:amendments=verified_amendments(T,cutoff)
                 proof=verified_amended_match(T,db,refs,a,fact,rows[0],amendments)
@@ -155,7 +214,7 @@ def compare(T,index,active,db,ref,cutoff):
             if fields:rich.append({**info,"fields":fields})
         report.append({"horse":a["horse"],"horse_id":hid,"race_id":a["race_id"],
             "source_starts":len(source),"matched_starts":matched,"missing_starts":missing,"conflicts":conflicts,
-            "richer_source_fields":rich,"verified_official_amendments":official_amendments,"unresolved_identity_or_scope_rows":index["uncertain"].get(hid,0),
+            "richer_source_fields":rich,"verified_official_amendments":official_amendments,"verified_declaration_shadows":verified_shadows,"unresolved_identity_or_scope_rows":index["uncertain"].get(hid,0),
             "excluded_source_rows":index["excluded"].get(hid,0)})
     assert len(report)==len(active)
     return report
