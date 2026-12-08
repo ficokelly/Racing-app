@@ -1,0 +1,81 @@
+name: Tuesday independent A-B2 after verified A
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/tuesday-independent-ab2-after-a.yml'
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: tuesday-independent-ab2-after-a
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TARGET_DAY: '2026-12-08'
+      A_RUN: '47955177273'
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Validate source model and wait only for the fresh independent A artifact
+        run: |
+          set -euo pipefail
+          [[ "$(TZ=Europe/Dublin date +%F)" == "$TARGET_DAY" ]]
+          python -m py_compile scripts/stage148_daily_ab.py
+          python scripts/stage148_daily_ab.py self-test
+          meta=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$A_RUN")
+          jq -e --arg repo "$GITHUB_REPOSITORY" '.head_branch=="main" and .head_repository.full_name==$repo and .path==".github/workflows/tuesday-independent-v135-scoring.yml"' <<<"$meta" >/dev/null
+          mkdir -p independent-input/A independent-output/AB2
+          deadline=$((SECONDS+7200))
+          while :; do
+            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$A_RUN/artifacts" | jq -e --arg name "standalone-v135-A-$A_RUN" '.artifacts[] | select(.name==$name and .expired==false and .size_in_bytes>0)' >/dev/null; then
+              gh run download "$A_RUN" --name "standalone-v135-A-$A_RUN" --dir independent-input/A
+              break
+            fi
+            status=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$A_RUN" --jq .status)
+            [[ "$status" != completed && "$SECONDS" -lt "$deadline" ]] || { echo "::error::No fresh A artifact produced by the independent scorer"; exit 1; }
+            sleep 45
+          done
+          python - <<'PY'
+          import json,os,pathlib,shutil
+          p=pathlib.Path('independent-input/A')
+          matches=list(p.rglob('probabilities.json'))
+          assert len(matches)==1,'MISSING_OR_AMBIGUOUS_A_PROBABILITIES'
+          j=json.loads(matches[0].read_text())
+          assert j['state']=='VALIDATED' and j['day']==os.environ['TARGET_DAY'] and j['races']
+          shutil.copyfile(matches[0], 'independent-input/a-probabilities.json')
+          prov=list(p.rglob('provenance.json'))
+          assert len(prov)==1
+          v=json.loads(prov[0].read_text())
+          assert v['source']=='ALL_RUNNERS_AUDITED_V135' and v['target']==os.environ['TARGET_DAY']
+          shutil.copyfile(prov[0], 'independent-output/AB2/a-provenance.json')
+          PY
+      - name: Score A and B2 with verified current fields, no app publication
+        env:
+          RACING_API_USERNAME: ${{ secrets.RACING_API_USERNAME }}
+          RACING_API_PASSWORD: ${{ secrets.RACING_API_PASSWORD }}
+        run: |
+          set -euo pipefail
+          python collect-racecards.py
+          python -u scripts/stage148_daily_ab.py today --date "$TARGET_DAY" --cards data/racecards.json --a independent-input/a-probabilities.json --out independent-output/AB2
+          test -s independent-output/AB2/stage148-ab-rank1-rank2.csv
+          test -s independent-output/AB2/stage148-ab-audit.json
+      - name: Save independent A and B2 comparison outputs only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: standalone-v135-AB2-${{ github.run_id }}
+          path: independent-output/AB2/
+          if-no-files-found: warn
