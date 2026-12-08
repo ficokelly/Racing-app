@@ -1,0 +1,240 @@
+name: Tuesday historical input and replay readiness audit
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/tuesday-historical-input-audit.yml'
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: tuesday-historical-input-audit
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TARGET_DAY: '2026-12-08'
+      SOURCE_RUN: '47946692942'
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Check target and pin the latest confirmed recovered checkpoint
+        run: |
+          set -euo pipefail
+          trap 'echo "::error::Checkpoint setup failed at line $LINENO"' ERR
+          today=$(TZ=Europe/Dublin date +%F)
+          [[ "$today" == "$TARGET_DAY" ]]
+          [[ "$SOURCE_RUN" =~ ^[0-9]+$ ]]
+          mkdir -p stage239-work/{prior,evidence,restored,sealed} stage239-output
+          meta=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN")
+          jq -e --arg repo "$GITHUB_REPOSITORY" '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .head_repository.full_name==$repo' <<<"$meta" >/dev/null
+          case "$(jq -er .path <<<"$meta")" in
+            .github/workflows/stage250-tuesday-final-inputs.yml) stem=stage250-tuesday-final-inputs;;
+            .github/workflows/stage250-tuesday-hpr-repair.yml) stem=stage250-tuesday-hpr-repair;;
+            *) echo "::error::Untrusted final checkpoint workflow"; exit 1;;
+          esac
+          timeout 60s gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name "$stem-$TARGET_DAY" --dir stage239-work/prior
+          if [[ "$stem" == stage250-tuesday-hpr-repair ]]; then
+            jq -e '.hpr_repair_source_run==47940790048 and .hpr.targeted_repair.verified==3 and .hpr.targeted_repair.gaps==0 and .hpr.verified==15' stage239-work/prior/summary.json >/dev/null
+          fi
+          jq -e --arg d "$TARGET_DAY" '.target_exclusive==$d and .production_changed==false' stage239-work/prior/checkpoint-manifest.json >/dev/null
+          jq -e --argjson r "$SOURCE_RUN" '.source_run==$r and .status=="ENCRYPTED_ACTIONS_ARTIFACT_SAVED" and .artifact_id>0' stage239-work/prior/checkpoint-receipt.json >/dev/null
+          jq -e --arg d "$TARGET_DAY" '.target==$d and .score_ready==true and .unique_gap_horses==0 and .monday_results=="VERIFIED_AND_INTEGRATED" and .final_live_census_required==false and .monthly_source_audit=="ALL_RUNNERS_AUDITED_V135" and (.hpr.status=="HPR_VERIFIED_SCOPE" or .hpr.status=="NO_APPLICABLE_RACES") and .hpr.gaps==0' stage239-work/prior/summary.json >/dev/null
+          # The verified final-input checkpoint already contains the complete Monday intake.
+          intake=$(jq -er '.intake_run' stage239-work/prior/summary.json)
+          [[ "$intake" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$intake" | jq -e '.status=="completed" and .conclusion=="success" and .path==".github/workflows/stage248-incremental-results.yml"' >/dev/null
+          echo "PINNED_CHECKPOINT_RECEIPT_VERIFIED $SOURCE_RUN"
+          cp stage239-work/prior/checkpoint-manifest.json stage239-work/evidence/manifest.json
+          cp stage239-work/prior/checkpoint-receipt.json stage239-work/checkpoint-input-receipt.json
+          pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7' 'beautifulsoup4>=4.12,<5'
+          git cat-file -e a5987838b0e3f28b53686bac60d52cd164738718^{commit}
+          git cat-file -e 278c2d1a3065f6b32ae705c68be221f47b201724^{commit}
+          python scripts/stage24_history_integrity.py self-test
+      - name: Restore encrypted verified history and HPR
+        timeout-minutes: 18
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          w=stage239-work
+          aid=$(jq -er '.artifact_id' "$w/checkpoint-input-receipt.json")
+          expected=$(jq -er '.artifact_digest' "$w/checkpoint-input-receipt.json" | sed 's/^sha256://')
+          source=$(jq -er '.source_run' "$w/checkpoint-input-receipt.json")
+          timeout 30s gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" > "$w/artifact-meta.json"
+          jq -e --arg sha "sha256:$expected" --argjson source "$source" '.expired==false and .digest==$sha and .workflow_run.id==$source' "$w/artifact-meta.json" >/dev/null
+          timeout --kill-after=5s 900s curl --fail --location --show-error --progress-bar --connect-timeout 15 --max-time 420 --speed-time 45 --speed-limit 32768 --retry 1 --retry-all-errors --retry-delay 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$w/sealed.zip.part" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          mv "$w/sealed.zip.part" "$w/sealed.zip"
+          echo "$expected  $w/sealed.zip" | sha256sum --check
+          unzip -q "$w/sealed.zip" -d "$w/sealed";rm "$w/sealed.zip"
+          (cd "$w/sealed" && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage248-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          cat "$w"/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$w/restored"
+          rm -rf "$w/sealed"
+      - name: Verify recovered views, immutable source pins, and pre-off racecards
+        run: |
+          set -euo pipefail
+          mkdir -p independent-output
+          python - <<'PY'
+          import hashlib,json,pathlib,sqlite3,datetime as D,os
+          p=pathlib.Path('stage239-work/restored')
+          m=json.loads((p/'manifest.json').read_text())
+          expected=json.loads(pathlib.Path('stage239-work/prior/checkpoint-manifest.json').read_text())
+          assert m==expected and m['target_exclusive']==os.environ['TARGET_DAY']
+          for view in ('shared','g5-stage167'):
+              for file,k in [('candidate.sqlite','database_sha256'),('candidate-reference.csv','reference_sha256')]:
+                  f=p/view/file
+                  with f.open('rb') as src:assert hashlib.file_digest(src,'sha256').hexdigest()==m['views'][view][k],(view,file)
+              with sqlite3.connect((p/view/'candidate.sqlite').resolve().as_uri()+'?mode=ro',uri=True) as db:
+                  assert db.execute('pragma quick_check').fetchone()==('ok',)
+                  assert db.execute('select max(race_date) from historical_races').fetchone()[0]<os.environ['TARGET_DAY']
+          h=p/'candidate-hpr.sqlite'
+          with h.open('rb') as src:assert hashlib.file_digest(src,'sha256').hexdigest()==m['candidate_hpr_sha256']
+          with sqlite3.connect(h.resolve().as_uri()+'?mode=ro',uri=True) as db:
+              assert db.execute('select max(race_date) from hpr_ratings').fetchone()[0]<os.environ['TARGET_DAY']
+          model=json.loads(pathlib.Path('data/strategy-historical-model.json').read_text())
+          assert model['state']=='VALIDATED' and model['history_integrity_version']=='stage25-2026-11-starter-identity-v2'
+          cards=json.loads(pathlib.Path('data/racecards.json').read_text())
+          from scripts.rhp_runner_eligibility import active_runner
+          now=D.datetime.now(D.timezone.utc)
+          target=os.environ['TARGET_DAY']
+          stamp=D.datetime.fromisoformat(cards['collected_at'].replace('Z','+00:00'))
+          assert D.timedelta(0)<=now-stamp<=D.timedelta(hours=2),'STALE_CARDS'
+          active=[h for h in cards['runners'] if h.get('date')==target and active_runner(h) and D.datetime.fromisoformat(h['race_time'].replace('Z','+00:00'))>now]
+          assert len({h['race_id'] for h in active})>=3,'MISSING_CURRENT_FIELDS'
+          cards['runners']=active
+          pathlib.Path('independent-output/cards.json').write_text(json.dumps(cards))
+          pathlib.Path('independent-output/provenance.json').write_text(json.dumps({'target':target,'checkpoint_run':int(os.environ['SOURCE_RUN']),'source':'ALL_RUNNERS_AUDITED_V135','engine':'original standalone scoring scripts; original model weights unchanged','views':{v:m['views'][v] for v in ('shared','g5-stage167')},'card_collected_at':stamp.isoformat(),'fields':len({h['race_id'] for h in active}),'research_only':True},indent=2))
+          print('VERIFIED_V135_STANDALONE_INPUTS',len(active))
+          PY
+      - name: Restore exact cache from successful legacy D(c) run
+        id: legacy
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            reports/stage68/base/original.sqlite
+            reports/stage68/base/c_classifier_2024_stage81_v1.joblib
+            ~/.cache/kagglehub
+          key: rhp-dc-stage81-v1-b5a2431dc8a42b7ce247bd2908ffb51d6cc2ac23b22f1f6f442d3569c28a7ad2
+          fail-on-cache-miss: true
+      - name: Reconstruct original D(c) historical preparation at verified legacy commit
+        run: |
+          set -euo pipefail
+          test "${{ steps.legacy.outputs.cache-hit }}" = true
+          root="$PWD"
+          legacy="$RUNNER_TEMP/legacy-dc"
+          git worktree add --detach "$legacy" a8442b71921a78e60304fb0e8bc22ea7fd8d5d36
+          source="$HOME/.cache/kagglehub/datasets/deltaromeo/horse-racing-results-ukireland-2015-2025/versions/129"
+          test -s "$root/reports/stage68/base/original.sqlite"
+          test -d "$source"
+          test -n "$(find "$source" -name '*.csv' -print -quit)"
+          cd "$legacy"
+          python -u scripts/stage65m_backfill.py --baseline "$root/reports/stage68/base/original.sqlite" --out "$root/legacy-history" --max-date 2026-12-07 --keep-candidate --skip-replay
+          python -u scripts/stage65p_enrich_race_details.py --db "$root/legacy-history/backfilled_research_only.sqlite" --source "$source" --out "$root/legacy-history/enrichment"
+          python - <<'PY'
+          import json,os,pathlib
+          from scripts.rhp_stage83_dc_integrated import integrate
+          root=pathlib.Path(os.environ['GITHUB_WORKSPACE'])
+          audit=integrate(root/'legacy-history/backfilled_research_only.sqlite',pathlib.Path('data/rhp-stage81-ukie-2021plus-hashes.csv.gz'),root/'legacy-history/stage81')
+          (root/'legacy-history/stage81-audit.json').write_text(json.dumps(audit,indent=2,default=str))
+          PY
+      - name: Compare verified careers and matched race features for D(c) fields
+        run: |
+          python - <<'PY'
+          import collections as C,csv,json,pathlib as P,re,sqlite3,unicodedata,hashlib
+          out=P.Path('historical-audit');out.mkdir(exist_ok=True)
+          target='2026-12-08'
+          feed=json.loads(P.Path('data/strategy-combined-14d.json').read_text())
+          cards=json.loads(P.Path('independent-output/cards.json').read_text())
+          ids={r['race_id'] for r in feed['races'] if r['date']==target and r['source_model']=='D(c)'}
+          assert len(ids)==5
+          active=[h for h in cards['runners'] if h['race_id'] in ids]
+          assert {h['race_id'] for h in active}==ids
+          def norm(s):return re.sub('[^A-Z0-9]','',unicodedata.normalize('NFKD',re.sub(r'\s*\([A-Za-z]{2,3}\)\s*$','',str(s or ''))).encode('ascii','ignore').decode().upper())
+          def connect(p):
+              c=sqlite3.connect(p.resolve().as_uri()+'?mode=ro',uri=True);c.row_factory=sqlite3.Row;return c
+          a=connect(P.Path('legacy-history/backfilled_research_only.sqlite'))
+          b=connect(P.Path('stage239-work/restored/shared/candidate.sqlite'))
+          fields=['finish_pos','outcome','trainer','jockey','official_rating','weight_lbs','rpr','topspeed','race_comment','beaten','sp_decimal','race_type','surface','distance_f','going','race_class']
+          def missing(v):return v is None or str(v).strip() in ('','-')
+          def get(c,h):
+              q=c.execute('''select u.*,r.race_date,r.course,r.race_type,r.surface,r.distance_f,r.going,r.race_class from historical_runs u join historical_races r on r.id=u.race_id where (u.horse_name_norm in (?,?) or u.horse_source_id=?) and r.race_date<?''',(norm(h['horse']),norm(h['horse']).lower(),h['horse_id'],target))
+              allrows=[dict(r) for r in q];verified=[];held=[]
+              for r in allrows:
+                  exact_id=str(r.get('horse_source_id') or '')==str(h['horse_id'])
+                  pedigree=all(norm(r.get(k)) and norm(r.get(k))==norm(h.get(k)) for k in ('sire','dam'))
+                  if norm(r['horse_name'])==norm(h['horse']) and (exact_id or pedigree):verified.append(r)
+                  else:held.append(r)
+              return verified,held
+          def group(rows):
+              d=C.defaultdict(list)
+              for r in rows:d[r['race_date'],norm(r['course'])].append(r)
+              return d
+          detail=[];summary=[];total=C.Counter()
+          for h in active:
+              aa,ah=get(a,h);bb,bh=get(b,h);x,y=group(aa),group(bb)
+              common=set(x)&set(y);compared=0;ambiguous=0;diff=C.Counter()
+              for k in sorted(common):
+                  if len(x[k])!=1 or len(y[k])!=1:ambiguous+=1;continue
+                  u,v=x[k][0],y[k][0];compared+=1
+                  for f in fields:
+                      old,new=u.get(f),v.get(f)
+                      if missing(old) and missing(new):continue
+                      if str(old)==str(new):continue
+                      if isinstance(old,(int,float)) and isinstance(new,(int,float)) and abs(old-new)<1e-8:continue
+                      status='RECOVERED_VALUE' if missing(old) else 'LOST_VALUE' if missing(new) else 'VALUE_DIFFERS'
+                      diff[f+':'+status]+=1;total[f+':'+status]+=1
+                      detail.append(dict(horse=h['horse'],race_date=k[0],course=v['course'],field=f,status=status,legacy_present=not missing(old),v135_present=not missing(new)))
+              summary.append(dict(horse=h['horse'],horse_id=h['horse_id'],target_race_id=h['race_id'],legacy_verified_starts=len(aa),v135_verified_starts=len(bb),legacy_unverified_candidates=len(ah),v135_unverified_candidates=len(bh),matched_unique_date_course=compared,ambiguous_matches=ambiguous,legacy_only_date_course=len(set(x)-set(y)),v135_only_date_course=len(set(y)-set(x)),field_differences=dict(diff)))
+          report={'target':target,'legacy_run':47954547818,'legacy_commit':'a8442b71921a78e60304fb0e8bc22ea7fd8d5d36','legacy_source':'restored v129 cache and original preprocessing; reconstructed, not a byte-for-byte original candidate certification','v135_checkpoint':47946692942,'horses':len(active),'races':len(ids),'totals':dict(total),'by_horse':summary,'limitations':['Name-only matches excluded. Date/course matches must be unique; no ambiguous starts counted as confirmed.','Changes include reconciliation, source version, identity and metadata; not proof of isolated dataset-version effect.','No raw database or commentary exported.']}
+          (out/'dc-career-feature-differences.json').write_text(json.dumps(report,indent=2))
+          with (out/'field-differences.csv').open('w',newline='') as f:
+              w=csv.DictWriter(f,fieldnames=['horse','race_date','course','field','status','legacy_present','v135_present']);w.writeheader();w.writerows(detail)
+          print('DC_FEATURE_AUDIT',json.dumps({k:v for k,v in report.items() if k!='by_horse'}))
+          PY
+      - name: Audit historical replay source readiness for original 14-day period
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p historical-audit replay-source
+          gh run download 46307954679 --name stage240-standalone-performance-46307954679 --dir replay-source
+          python - <<'PY'
+          import csv,json,pathlib as P,datetime as D,collections as C,subprocess
+          p=P.Path('historical-audit')
+          files=list(P.Path('replay-source').rglob('settlements.csv'));assert len(files)==1
+          rows=list(csv.DictReader(files[0].open()))
+          dates=[(D.date(2026,11,16)+D.timedelta(days=i)).isoformat() for i in range(14)]
+          raw=subprocess.check_output(['git','log','--since=2026-11-15T00:00:00Z','--until=2026-11-30T00:00:00Z','--format=%cI %H','--','data/racecards.json'],text=True)
+          # An inventory is not an as-of snapshot certification: per-race validation follows.
+          commits=C.Counter(s[:10] for s in raw.splitlines() if s)
+          by=C.Counter((r.get('date'),r.get('model')) for r in rows if r.get('scope')=='standalone')
+          report={'source_run':46307954679,'window':['2026-11-16','2026-11-29'],'days':[{'date':d,'racecard_commit_candidates':commits[d],'original_model_rows':{m:n for (day,m),n in by.items() if day==d}} for d in dates],'status':'SOURCE_INVENTORY_ONLY','next_gate':'Recover genuine timestamped pre-off full fields, truncate V135 results and HPR strictly before each target date, restore frozen weights and calibration at that date, and compare only common races. Never reuse post-target people statistics or model learning.'}
+          (p/'replay-readiness.json').write_text(json.dumps(report,indent=2))
+          print('REPLAY_READINESS',json.dumps(report))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: historical-input-and-replay-readiness-${{ github.run_id }}
+          path: |
+            historical-audit/
+            legacy-history/backfill_summary.json
+            legacy-history/stage81-audit.json
+          if-no-files-found: warn
+          retention-days: 30
