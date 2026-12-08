@@ -264,6 +264,71 @@ def reviewed_existing_identity(R,db,ref,e,r,ids,cards):
         c.commit()
     return actions
 
+# This immutable declaration snapshot was collected at 07:03 UTC, before
+# every race on 2 December. The archived results are from an independent
+# final-result provider; neither the declared jockey nor a guessed identity
+# is allowed to stand in for the actual published result.
+POST_KAGGLE_PINS={"2026-12-02":"5ea5aac5eec8f8c5073ef26c3734b7b36565a12f"}
+_POST_KAGGLE_CARDS={}
+
+def reviewed_preoff_archive_candidate(R,e,r,ids,cards):
+    import datetime as D, os, subprocess
+    from zoneinfo import ZoneInfo
+    from scripts import recovery_validation_worklist as W
+    T=R.T
+    d=r["date"];commit=POST_KAGGLE_PINS.get(d)
+    if not commit or not W.complete_field(e) or not T.source_urls(e):return None
+    if commit not in _POST_KAGGLE_CARDS:
+        try:
+            raw=subprocess.check_output(["gh","api","-H","Accept: application/vnd.github.raw+json",
+                "repos/"+os.environ["GITHUB_REPOSITORY"]+"/contents/data/racecards.json?ref="+commit],text=True,timeout=60)
+            _POST_KAGGLE_CARDS[commit]=json.loads(raw)
+        except (OSError,ValueError,KeyError,subprocess.SubprocessError):return None
+    doc=_POST_KAGGLE_CARDS[commit]
+    stamp=D.datetime.fromisoformat(doc["collected_at"].replace("Z","+00:00"))
+    exp=T.states(r["runners"])
+    published={T.V.n(h["horse"]):h for h in r["runners"] if T.S.state(h)[0]!="NR"}
+    matches=[]
+    for a in T.read(R.DATA/"racing-results"/(d+".json"),{}).get("results",[]):
+        if not T.S.trusted(a) or a.get("date")!=d or T.venue(a.get("course"))!=T.venue(r["course"]) or T.off(a)!=T.off(r):continue
+        if not a.get("external_verification",{}).get("full_field_confirmed"):continue
+        ar=a.get("runners",[]);all_names={T.V.n(h["horse"]) for h in ar}
+        if len(all_names)!=len(ar) or T.states(ar)!=exp:continue
+        ar_by={T.V.n(h["horse"]):h for h in ar if T.S.state(h)[0]!="NR"}
+        if any(T.V.M.sp_decimal(ar_by[n].get("sp")) is None or T.V.M.sp_decimal(published[n].get("sp")) is None or abs(T.V.M.sp_decimal(ar_by[n]["sp"])-T.V.M.sp_decimal(published[n]["sp"]))>1e-7 for n in exp):continue
+        fields=defaultdict(list)
+        for h in doc.get("runners",[]):
+            if h.get("date")!=d or T.venue(h.get("course"))!=T.venue(r["course"]) or not str(h.get("race_id","")).startswith("rac_"):continue
+            off=D.datetime.fromisoformat(h["race_time"].replace("Z","+00:00"))
+            if stamp>=off or off.astimezone(ZoneInfo("Europe/London")).strftime("%H:%M")!=str(r["race_time"])[:5]:continue
+            fields[h["race_id"]].append(h)
+        for rid,field in fields.items():
+            by={T.V.n(h["horse"]):h for h in field}
+            if len(by)!=len(field) or set(by)!=all_names:continue
+            if len({str(h.get("horse_id") or "") for h in field})!=len(field):continue
+            if not all(h.get("horse_id") and h.get("sire") and h.get("dam") for h in field):continue
+            if not all(T.E.exact(cards[hid],by.get(T.V.n(cards[hid]["horse"]),{})) for hid in ids):continue
+            if any(T.V.conflict(by[n],published[n]) or T.V.conflict(by[n],ar_by[n]) for n in exp):continue
+            first=field[0]
+            if any(h.get("type")!=r.get("type") or h.get("surface")!=r.get("surface") for h in field):continue
+            if abs(float(first["distance_f"])-float(r["distance_f"]))>0.5:continue
+            if not all(published[n].get("trainer") and published[n].get("jockey") for n in exp):continue
+            fixed=[]
+            for n,p in published.items():
+                h=by[n]
+                fixed.append({**p,"horse":h["horse"],"horse_id":h["horse_id"],"sire":h["sire"],"dam":h["dam"],
+                    "age":h.get("age"),"sex":h.get("sex"),"ofr":h.get("ofr"),"draw":h.get("draw")})
+            candidate={**r,"race_id":rid,"field_size":len(fixed),"runners":fixed}
+            data,why=T.V.build_archive(candidate,{T.V.n(h["horse"]):h for h in fixed},{})
+            if data and T.valid_field(data):
+                matches.append(data)
+                print("STAGE249_POST_KAGGLE_ARCHIVE_VERIFIED",json.dumps({"date":d,"race_id":rid,"pin":commit,"starters":len(fixed),"sources":e["sources"]}),flush=True)
+            else:
+                print("STAGE249_POST_KAGGLE_ARCHIVE_HELD",json.dumps({"date":d,"race_id":rid,"reason":why}),flush=True)
+    unique={T.digest(x):x for x in matches}
+    return next(iter(unique.values())) if len(unique)==1 else None
+
+
 def reviewed_archive_candidate(R,e,r,ids,cards):
     """Build only a unique retained complete result, independently reviewed."""
     T=R.T
@@ -307,7 +372,9 @@ def reviewed_archive_candidate(R,e,r,ids,cards):
         candidate={**a,"status":"final","runners":fixed}
         data,reason=T.V.build_archive(candidate,{T.V.n(h["horse"]):h for h in fixed},{})
         if data and T.valid_field(data):options[T.digest(data)]=data
-    return next(iter(options.values())) if len(options)==1 else None
+    if len(options)==1:return next(iter(options.values()))
+    if options:return None
+    return reviewed_preoff_archive_candidate(R,e,r,ids,cards)
 
 
 def resolve_reviewed_price_variants(T,rid,groups,r):
