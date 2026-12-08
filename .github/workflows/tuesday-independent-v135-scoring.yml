@@ -1,0 +1,244 @@
+name: Tuesday independent V135 scoring recovery
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/tuesday-independent-v135-scoring.yml'
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: tuesday-independent-v135-scoring
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TARGET_DAY: '2026-12-08'
+      SOURCE_RUN: '47946692942'
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Check target and pin the latest confirmed recovered checkpoint
+        run: |
+          set -euo pipefail
+          trap 'echo "::error::Checkpoint setup failed at line $LINENO"' ERR
+          today=$(TZ=Europe/Dublin date +%F)
+          [[ "$today" == "$TARGET_DAY" ]]
+          [[ "$SOURCE_RUN" =~ ^[0-9]+$ ]]
+          mkdir -p stage239-work/{prior,evidence,restored,sealed} stage239-output
+          meta=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN")
+          jq -e --arg repo "$GITHUB_REPOSITORY" '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .head_repository.full_name==$repo' <<<"$meta" >/dev/null
+          case "$(jq -er .path <<<"$meta")" in
+            .github/workflows/stage250-tuesday-final-inputs.yml) stem=stage250-tuesday-final-inputs;;
+            .github/workflows/stage250-tuesday-hpr-repair.yml) stem=stage250-tuesday-hpr-repair;;
+            *) echo "::error::Untrusted final checkpoint workflow"; exit 1;;
+          esac
+          timeout 60s gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name "$stem-$TARGET_DAY" --dir stage239-work/prior
+          if [[ "$stem" == stage250-tuesday-hpr-repair ]]; then
+            jq -e '.hpr_repair_source_run==47940790048 and .hpr.targeted_repair.verified==3 and .hpr.targeted_repair.gaps==0 and .hpr.verified==15' stage239-work/prior/summary.json >/dev/null
+          fi
+          jq -e --arg d "$TARGET_DAY" '.target_exclusive==$d and .production_changed==false' stage239-work/prior/checkpoint-manifest.json >/dev/null
+          jq -e --argjson r "$SOURCE_RUN" '.source_run==$r and .status=="ENCRYPTED_ACTIONS_ARTIFACT_SAVED" and .artifact_id>0' stage239-work/prior/checkpoint-receipt.json >/dev/null
+          jq -e --arg d "$TARGET_DAY" '.target==$d and .score_ready==true and .unique_gap_horses==0 and .monday_results=="VERIFIED_AND_INTEGRATED" and .final_live_census_required==false and .monthly_source_audit=="ALL_RUNNERS_AUDITED_V135" and (.hpr.status=="HPR_VERIFIED_SCOPE" or .hpr.status=="NO_APPLICABLE_RACES") and .hpr.gaps==0' stage239-work/prior/summary.json >/dev/null
+          # The verified final-input checkpoint already contains the complete Monday intake.
+          intake=$(jq -er '.intake_run' stage239-work/prior/summary.json)
+          [[ "$intake" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$intake" | jq -e '.status=="completed" and .conclusion=="success" and .path==".github/workflows/stage248-incremental-results.yml"' >/dev/null
+          echo "PINNED_CHECKPOINT_RECEIPT_VERIFIED $SOURCE_RUN"
+          cp stage239-work/prior/checkpoint-manifest.json stage239-work/evidence/manifest.json
+          cp stage239-work/prior/checkpoint-receipt.json stage239-work/checkpoint-input-receipt.json
+          pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7' 'beautifulsoup4>=4.12,<5'
+          git cat-file -e a5987838b0e3f28b53686bac60d52cd164738718^{commit}
+          git cat-file -e 278c2d1a3065f6b32ae705c68be221f47b201724^{commit}
+          python scripts/stage24_history_integrity.py self-test
+      - name: Restore encrypted verified history and HPR
+        timeout-minutes: 18
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          w=stage239-work
+          aid=$(jq -er '.artifact_id' "$w/checkpoint-input-receipt.json")
+          expected=$(jq -er '.artifact_digest' "$w/checkpoint-input-receipt.json" | sed 's/^sha256://')
+          source=$(jq -er '.source_run' "$w/checkpoint-input-receipt.json")
+          timeout 30s gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" > "$w/artifact-meta.json"
+          jq -e --arg sha "sha256:$expected" --argjson source "$source" '.expired==false and .digest==$sha and .workflow_run.id==$source' "$w/artifact-meta.json" >/dev/null
+          timeout --kill-after=5s 900s curl --fail --location --show-error --progress-bar --connect-timeout 15 --max-time 420 --speed-time 45 --speed-limit 32768 --retry 1 --retry-all-errors --retry-delay 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$w/sealed.zip.part" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          mv "$w/sealed.zip.part" "$w/sealed.zip"
+          echo "$expected  $w/sealed.zip" | sha256sum --check
+          unzip -q "$w/sealed.zip" -d "$w/sealed";rm "$w/sealed.zip"
+          (cd "$w/sealed" && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage248-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          cat "$w"/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$w/restored"
+          rm -rf "$w/sealed"
+      - name: Verify recovered views, immutable source pins, and pre-off racecards
+        run: |
+          set -euo pipefail
+          mkdir -p independent-output
+          python - <<'PY'
+          import hashlib,json,pathlib,sqlite3,datetime as D,os
+          p=pathlib.Path('stage239-work/restored')
+          m=json.loads((p/'manifest.json').read_text())
+          expected=json.loads(pathlib.Path('stage239-work/prior/checkpoint-manifest.json').read_text())
+          assert m==expected and m['target_exclusive']==os.environ['TARGET_DAY']
+          for view in ('shared','g5-stage167'):
+              for file,k in [('candidate.sqlite','database_sha256'),('candidate-reference.csv','reference_sha256')]:
+                  f=p/view/file
+                  with f.open('rb') as src:assert hashlib.file_digest(src,'sha256').hexdigest()==m['views'][view][k],(view,file)
+              with sqlite3.connect((p/view/'candidate.sqlite').resolve().as_uri()+'?mode=ro',uri=True) as db:
+                  assert db.execute('pragma quick_check').fetchone()==('ok',)
+                  assert db.execute('select max(race_date) from historical_races').fetchone()[0]<os.environ['TARGET_DAY']
+          h=p/'candidate-hpr.sqlite'
+          with h.open('rb') as src:assert hashlib.file_digest(src,'sha256').hexdigest()==m['candidate_hpr_sha256']
+          with sqlite3.connect(h.resolve().as_uri()+'?mode=ro',uri=True) as db:
+              assert db.execute('select max(race_date) from hpr_ratings').fetchone()[0]<os.environ['TARGET_DAY']
+          model=json.loads(pathlib.Path('data/strategy-historical-model.json').read_text())
+          assert model['state']=='VALIDATED' and model['history_integrity_version']=='stage25-2026-11-starter-identity-v2'
+          cards=json.loads(pathlib.Path('data/racecards.json').read_text())
+          from scripts.rhp_runner_eligibility import active_runner
+          now=D.datetime.now(D.timezone.utc)
+          target=os.environ['TARGET_DAY']
+          stamp=D.datetime.fromisoformat(cards['collected_at'].replace('Z','+00:00'))
+          assert D.timedelta(0)<=now-stamp<=D.timedelta(hours=2),'STALE_CARDS'
+          active=[h for h in cards['runners'] if h.get('date')==target and active_runner(h) and D.datetime.fromisoformat(h['race_time'].replace('Z','+00:00'))>now]
+          assert len({h['race_id'] for h in active})>=3,'MISSING_CURRENT_FIELDS'
+          cards['runners']=active
+          pathlib.Path('independent-output/cards.json').write_text(json.dumps(cards))
+          pathlib.Path('independent-output/provenance.json').write_text(json.dumps({'target':target,'checkpoint_run':int(os.environ['SOURCE_RUN']),'source':'ALL_RUNNERS_AUDITED_V135','engine':'original standalone scoring scripts; original model weights unchanged','views':{v:m['views'][v] for v in ('shared','g5-stage167')},'card_collected_at':stamp.isoformat(),'fields':len({h['race_id'] for h in active}),'research_only':True},indent=2))
+          print('VERIFIED_V135_STANDALONE_INPUTS',len(active))
+          PY
+      - name: Original Model A - independently score all current fields with retained V135
+        id: a
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          mkdir -p independent-output/A
+          python - <<'PY'
+          import base64,gzip,pathlib,re
+          source=pathlib.Path('.github/workflows/stage13-strategy-learning.yml').read_text()
+          found=[]
+          for encoded,path in re.findall(r"printf '%s' '([A-Za-z0-9+/=]+)' \| base64 --decode \| gzip --decompress > ([\w/.-]+\.py)",source):
+              if path.startswith('scripts/stage16_') or path=='stage10_exact_history.py' or path=='scripts/test_stage16.py':
+                  code=gzip.decompress(base64.b64decode(encoded)).decode()
+                  compile(code,path,'exec');pathlib.Path(path).write_text(code);found.append(path)
+          assert {'scripts/stage16_score.py','scripts/stage16_history_model.py'}.issubset(found),found
+          PY
+          cp stage239-work/restored/shared/candidate.sqlite "$RUNNER_TEMP/standalone-a.sqlite"
+          python scripts/stage24_history_integrity.py prepare --db "$RUNNER_TEMP/standalone-a.sqlite" --repo . --strict --assert-form
+          python scripts/stage16_score.py --cards independent-output/cards.json --model data/strategy-historical-model.json --online data/strategy-online-calibration.json --db "$RUNNER_TEMP/standalone-a.sqlite" --day "$TARGET_DAY" --out independent-output/A/probabilities.json
+          python - <<'PY'
+          import csv,json,datetime as D,pathlib,os
+          p=pathlib.Path('independent-output/A')
+          j=json.loads((p/'probabilities.json').read_text())
+          assert j['state']=='VALIDATED'
+          now=D.datetime.now(D.timezone.utc);rows=[]
+          for r in j['races']:
+              if r.get('date')!=os.environ['TARGET_DAY'] or not r.get('complete_field'):continue
+              off=D.datetime.fromisoformat(r['race_time'].replace('Z','+00:00'))
+              if off<=now:continue
+              rr=sorted(r['runners'],key=lambda h:-float(h['probability']))
+              assert len(rr)>=2 and abs(sum(h['probability'] for h in rr)-1)<.001
+              for i,h in enumerate(rr,1):
+                  rows.append(dict(date=r['date'],meeting=r['course'],time_utc=off.strftime('%H:%M'),model='A',horse=h['horse'],rank=i,win_probability=h['probability'],prediction_asof=now.isoformat()))
+          assert rows,'NO_INDEPENDENT_A_RANKINGS'
+          with (p/'rankings.csv').open('w',newline='') as f:
+              w=csv.DictWriter(f,fieldnames=list(rows[0]));w.writeheader();w.writerows(rows)
+          print('A_FULL_RANKINGS',len(rows))
+          PY
+          rm -f "$RUNNER_TEMP/standalone-a.sqlite"
+      - name: Save independent A immediately
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: standalone-v135-A-${{ github.run_id }}
+          path: |
+            independent-output/A/rankings.csv
+            independent-output/A/probabilities.json
+            independent-output/provenance.json
+          if-no-files-found: warn
+      - name: Original D142 - exact Stage151 scorer against verified V135
+        id: d142
+        if: success()
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          python scripts/stage151_d142_core_form_or_weight_today.py self-test
+          python -u scripts/stage151_d142_core_form_or_weight_today.py today --db stage239-work/restored/shared/candidate.sqlite --reference stage239-work/restored/shared/candidate-reference.csv --cards independent-output/cards.json --date "$TARGET_DAY" --out independent-output/D142
+          test -s independent-output/D142/stage151-d142-core-form-weight-all-runners.csv
+      - name: Save D142 independent rankings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: standalone-v135-D142-${{ github.run_id }}
+          path: |
+            independent-output/D142/stage151-d142-core-form-weight-all-runners.csv
+            independent-output/D142/stage151-d142-core-form-weight-audit.json
+            independent-output/provenance.json
+          if-no-files-found: warn
+      - name: Original 143/146 - exact Stage147 independent scorer
+        id: classifiers
+        if: success()
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          python scripts/stage147_daily_143_146.py self-test
+          python -u scripts/stage147_daily_143_146.py today --db stage239-work/restored/shared/candidate.sqlite --reference stage239-work/restored/shared/candidate-reference.csv --cards independent-output/cards.json --config scripts/stage143_race_type_specialist_config.json --date "$TARGET_DAY" --out independent-output/classifier
+          test -s independent-output/classifier/stage146-today-all-runners.csv
+      - name: Save independent classifier rankings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: standalone-v135-classifier-${{ github.run_id }}
+          path: |
+            independent-output/classifier/stage146-today-all-runners.csv
+            independent-output/classifier/stage146-today-audit.json
+            independent-output/provenance.json
+          if-no-files-found: warn
+      - name: Original G5 - exact Stage128 with recovered G5 history and HPR
+        id: g5
+        if: success()
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          mkdir -p g5-pins/{g3,models}
+          gh run download 43407036838 --name stage109-g3-learning-43407036838 --dir g5-pins/g3
+          gh run download 43539599590 --name stage127-g5-quarterly-43539599590 --dir g5-pins/models
+          python scripts/stage128_g5_today_paper.py self-test
+          python -u scripts/stage128_g5_today_paper.py paper --date "$TARGET_DAY" --cutoff "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --state g5-pins/g3/stage109-prior-form-state.joblib --g3 g5-pins/g3/stage109-future-form-model.joblib --models g5-pins/models --db stage239-work/restored/g5-stage167/candidate.sqlite --reference stage239-work/restored/g5-stage167/candidate-reference.csv --hpr stage239-work/restored/candidate-hpr.sqlite --cards independent-output/cards.json --out independent-output/G5
+          test -s independent-output/G5/stage128-g5-all-horses.csv
+      - name: Save G5 independent rankings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: standalone-v135-G5-${{ github.run_id }}
+          path: |
+            independent-output/G5/stage128-g5-all-horses.csv
+            independent-output/G5/stage128-g5-paper-audit.json
+            independent-output/provenance.json
+          if-no-files-found: warn
+      - name: Record actual model outcomes without publishing to app
+        if: always()
+        env:
+          A: ${{ steps.a.outcome }}
+          D142: ${{ steps.d142.outcome }}
+          CLASSIFIER: ${{ steps.classifiers.outcome }}
+          G5: ${{ steps.g5.outcome }}
+        run: |
+          printf 'A=%s D142=%s CLASSIFIER=%s G5=%s\n' "$A" "$D142" "$CLASSIFIER" "$G5" | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$A" = success && test "$D142" = success && test "$CLASSIFIER" = success && test "$G5" = success
