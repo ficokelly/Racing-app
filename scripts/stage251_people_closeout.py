@@ -78,6 +78,11 @@ def main():
                     # explicitly dated external zero activity + independent
                     # fully reconciled archived fixture census. Never treat a
                     # declared name or a missing map entry alone as proof.
+                    elif x.get("status")=="DATED_RACECARD_NO_ACTIVITY_PENDING_COMPLETE_ARCHIVE_CONFIRMATION" and complete:
+                        end=(day-D.timedelta(days=2)).isoformat()
+                        dated=hosts=={"paddocksense.com"} and x.get("external_window_end")==end and prev in verified_days and all(urlparse(u).path.startswith("/races/"+target+"/") for u in x["sources"])
+                        explicit=x.get("external_finding")==("No runners" if role=="trainer" else "No rides")+" (to "+D.date.fromisoformat(end).strftime("%-d %b")+")"
+                        if dated and explicit and not any(person_key(v.get("name"))==n for v in mapping.values()):proofs.append(x)
                     elif x.get("status")=="EXTERNAL_NO_ACTIVITY_PENDING_COMPLETE_ARCHIVE_CONFIRMATION" and complete:
                         end=x.get("external_window_end")
                         if role=="trainer":
@@ -89,7 +94,7 @@ def main():
                         if dated and explicit and not any(person_key(v.get("name"))==n for v in mapping.values()):proofs.append(x)
                 if len(proofs)!=1 or not complete:
                     report["missing"].append({"role":role,"id":key,"name":name,"from":first,"through":prev,"reason":"EXACT_INACTIVITY_EVIDENCE_REQUIRED"});continue
-                sources=proofs[0]["sources"];reason="DATED_EXTERNAL_STATS_AND_COMPLETE_ARCHIVE" if proofs[0]["status"]=="EXTERNAL_NO_ACTIVITY_PENDING_COMPLETE_ARCHIVE_CONFIRMATION" else "EXACT_EXTERNAL_REVIEW"
+                sources=proofs[0]["sources"];reason="DATED_EXTERNAL_STATS_AND_COMPLETE_ARCHIVE" if proofs[0]["status"] in ("EXTERNAL_NO_ACTIVITY_PENDING_COMPLETE_ARCHIVE_CONFIRMATION","DATED_RACECARD_NO_ACTIVITY_PENDING_COMPLETE_ARCHIVE_CONFIRMATION") else "EXACT_EXTERNAL_REVIEW"
             v={"name":name,("runs" if role=="trainer" else "rides"):0,"wins":0,"strike_rate":0.0,"strike_rate_defined":False,"activity_status":"VERIFIED_NO_ACTIVITY","verification_sources":sources,"verified_from":first,"verified_through":prev}
             mapping[key]=v;verified+=1
             inactive.append({"role":role,"id":key,"name":name,"sources":sources,"from":first,"through":prev,"status":"EXTERNALLY_CORROBORATED_NO_ACTIVITY","route":reason})
