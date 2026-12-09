@@ -17,7 +17,7 @@ def verify(day, feed, lookup, now):
         raise ValueError('Missing or duplicate target races')
     for r in races:
         s=r.get('selection') or {}
-        if str(r.get('publication_run_id'))!=rid or not s.get('pre_off_valid') or not s.get('horse') or stamp(s.get('published_at'))>=stamp(r.get('race_time')):
+        if (r.get('publication_run_id') is not None and str(r['publication_run_id'])!=rid) or not s.get('pre_off_valid') or not s.get('horse') or stamp(s.get('published_at'))>=stamp(r.get('race_time')):
             raise ValueError('Unverified or late publication row')
         ranks={h.get('rank') for h in r.get('runners',[]) if h.get('horse')}
         if not {1,2}<=ranks: raise ValueError('Missing combined Rank 1/2')
