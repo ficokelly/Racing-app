@@ -19,6 +19,11 @@ def split(value):
         country = "SUI"
     if country == "IT":
         country = "ITY"
+    # A bare trailing IT is ambiguous English text, not sufficient country
+    # evidence. Explicit (IT) and unambiguous ITY remain valid country tags.
+    if match and match.group(2) and match.group(2).upper() == "IT":
+        match = None
+        country = ""
     if match:
         text = text[:match.start()]
     return re.sub(r"[^A-Z0-9]", "", text), country
@@ -74,6 +79,9 @@ def selftest():
     assert key("A New Beginning")=="ANEWBEGINNING"
     assert conflict_value("Father (IRE)","Father GB")
     assert not conflict_value("Father","Father GB")
+    assert key("Now U Have It")==key("Now U Have It (IRE)")=="NOWUHAVEIT"
+    assert split("Example (IT)")==("EXAMPLE","ITY")
+    assert exact({"horse":"Now U Have It","horse_id":"hrs_46265422","sire":"Phoenix Of Spain","dam":"Minionette"},{"horse":"Now U Have It (IRE)","sire":"Phoenix Of Spain (IRE)","dam":"Minionette (IRE)"})
     print("HORSE_IDENTITY_POLICY_REGRESSION_OK",POLICY_VERSION,20,flush=True)
 
 if __name__=="__main__":selftest()
