@@ -112,15 +112,25 @@ def run(R,active,index):
                             # SL 947680 and RP 930550, Carlisle 15:02, 9 Nov.
                             # Only the existing Disco Annie row may receive blank
                             # staged optional features; verify the entire field.
-                            expected={"KIENTZHEIM":1,"HARMONYHEIGHTS":2,"OHCLARE":3,"JUSTANARTIST":4,"OHJANEY":5,"REDEEMINGLOVE":6,"DISCOANNIE":7}
-                            if (hid,day,raw,refraw)!=("hrs_29409814","2026-11-09","947680","930550") or T.venue(x[23])!=T.venue("Carlisle"):continue
-                            field=c.execute("select horse_name,finish_position from historical_runs where race_id=?",(old[0],)).fetchall() if "finish_position" in cols else c.execute("select horse_name,"+cols[7]+" from historical_runs where race_id=?",(old[0],)).fetchall()
-                            # Column 7 is the historical finishing position; use
-                            # the schema already used by the source row parser.
+                            # A cross-provider reference is authorized only for an
+                            # independently reviewed full finishing order and exact focal horse.
+                            alias=(hid,day,raw,refraw,T.venue(x[23]))
+                            approved={
+                                ("hrs_29409814","2026-11-09","947680","930550",T.venue("Carlisle")):(
+                                    ["Kientzheim","Harmony Heights","Oh Clare","Just An Artist","Oh Janey","Redeeming Love","Disco Annie"],
+                                    ["https://www.sportinglife.com/racing/results/2026-11-09/carlisle/947680/great-gable-mares-handicap-chase-gbb-race","https://www.racingpost.com/results/8/carlisle/2026-11-09/930550/"]),
+                                ("hrs_17392002789","2026-11-04","946936","930683",T.venue("Nottingham")):(
+                                    ["Indhaar","The Resdev Tyke","Secret Squirrel","Corallience","Velardo","Marquetry","Temple","Salver","Train In Vain","Ace Artist"],
+                                    ["https://www.sportinglife.com/racing/results/2026-11-04/nottingham/946936/experience-hospitality-at-nottingham-racecourse-novice-stakes-gbb-gbbplus-race","https://www.racingpost.com/results/40/nottingham/2026-11-04/930683/"]),
+                            }
+                            if alias not in approved:continue
+                            order,sources=approved[alias]
+                            expected={T.V.n(n):p for p,n in enumerate(order,1)}
+                            field=c.execute("select horse_name,"+cols[7]+" from historical_runs where race_id=?",(old[0],)).fetchall()
                             try:actual={T.V.n(name):int(pos) for name,pos in field}
                             except (ValueError,TypeError):continue
-                            if len(field)!=7 or actual!={T.V.n(n):p for n,p in expected.items()}:continue
-                            action["reviewed_reference_alias"]={"sporting_life":"947680","racing_post":"930550","sources":["https://www.sportinglife.com/racing/results/2026-11-09/carlisle/947680/great-gable-mares-handicap-chase-gbb-race","https://www.racingpost.com/results/8/carlisle/2026-11-09/930550/"]}
+                            if len(field)!=len(order) or actual!=expected:continue
+                            action["reviewed_reference_alias"]={"sporting_life":raw,"racing_post":refraw,"sources":sources}
                         if anchors and old[0] not in anchors:continue
                         candidates.append(old)
                     if len(candidates)!=1 or len(anchors)>1:
