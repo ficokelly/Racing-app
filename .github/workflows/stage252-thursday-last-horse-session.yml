@@ -1,0 +1,618 @@
+name: Stage252 Thursday - Final career identity and feature recovery
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/stage252-thursday-last-horse-session.yml'
+
+permissions:
+  contents: write # retained private draft release access, as in the verified batch
+  actions: write
+concurrency:
+  group: stage250-tuesday-batch
+  cancel-in-progress: false
+jobs:
+  recover:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      RACING_API_USERNAME: ${{ secrets.RACING_API_USERNAME }}
+      RACING_API_PASSWORD: ${{ secrets.RACING_API_PASSWORD }}
+      PUNTERSEDGE_API_KEY: ${{ secrets.PUNTERSEDGE_API_KEY }}
+      REQUESTED_TARGET: 2026-12-10
+      STAGE250_DISCOVER_PINS: '1'
+      RECOVERY_DECLARATION_PHASE: historical
+      CHAIN_SOURCE_RUN: '48352319290'
+      BATCH_NUMBER: '3'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Guard recovery date
+        run: |
+          set -euo pipefail
+          today=$(TZ=Europe/Dublin date +%F)
+          tomorrow=$(TZ=Europe/Dublin date -d tomorrow +%F)
+          target="$REQUESTED_TARGET"
+          [[ "$target" == "$today" || "$target" == "$tomorrow" ]]
+          prev=$(date -d "$target -1 day" +%F)
+          echo "TARGET_DAY=$target" >> "$GITHUB_ENV"
+          echo "ASKED_DATE=$target" >> "$GITHUB_ENV"
+          echo "RESULT_DAY=$prev" >> "$GITHUB_ENV"
+          mkdir -p stage239-work/{sealed,restored,evidence,prior} stage239-output stage248-intake
+      - name: Authenticate same-target audit checkpoint
+        id: source
+        run: |
+          set -euo pipefail
+          w=stage239-work
+          run="$CHAIN_SOURCE_RUN"
+          [[ "$run" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" > "$w/prior-run.json"
+          jq -e --arg repo "$GITHUB_REPOSITORY" '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .head_repository.full_name==$repo' "$w/prior-run.json" >/dev/null
+          predecessor=$(jq -er '.path' "$w/prior-run.json")
+          [[ "$predecessor" =~ ^\.github/workflows/stage25[0-9](-[a-z0-9]+)*-(form-audit|batch|session)\.yml$ ]]
+          stem=$(basename "$predecessor" .yml)
+          timeout 90s gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "$stem-$TARGET_DAY" --dir "$w/prior"
+          jq -e --argjson run "$run" '.source_run==$run and .status=="ENCRYPTED_ACTIONS_ARTIFACT_SAVED" and .artifact_id>0 and (.artifact_digest|length)>0' "$w/prior/checkpoint-receipt.json" >/dev/null
+          jq -e --arg prev "$RESULT_DAY" '.target_exclusive==$prev and .production_changed==false' "$w/prior/checkpoint-manifest.json" >/dev/null
+          jq -e --arg target "$TARGET_DAY" '.target==$target and .monthly_source_audit=="ALL_RUNNERS_AUDITED_V135" and .production_changed==false and .score_ready==false' "$w/prior/summary.json" >/dev/null
+          cp "$w/prior/checkpoint-manifest.json" "$w/evidence/manifest.json"
+          cp "$w/prior/checkpoint-receipt.json" "$w/checkpoint-input-receipt.json"
+      - name: Validate outstanding audit against reviewed external evidence before restoring history
+        run: |
+          set -euo pipefail
+          python -m scripts.recovery_validation_worklist --self-test
+          python -m scripts.recovery_validation_worklist --prior stage239-work/prior --out stage239-output/external-validation-intake.json
+          jq -e '.database_writes==0 and .score_ready==false and (.tasks|length)==.exact_tasks' stage239-output/external-validation-intake.json
+      - name: Install pinned dependencies; reuse verified declaration census
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7' 'beautifulsoup4>=4.12,<5'
+          python -m py_compile scripts/stage248_form_hpr.py scripts/stage249_recovery_queue.py
+          python scripts/stage249_recovery_queue.py
+          python scripts/stage250_exact_queue.py
+          python -m scripts.recovery_evidence_gate
+          python -m scripts.recovery_session_policy
+          # Historical-only repair does not require another live provider call.
+          # Reuse the preceding snapshot, or authenticate the checked-out card
+          # against the preceding census below. Final inputs require live refresh.
+      - name: Restore encrypted history checkpoint (HPR unchanged)
+        timeout-minutes: 30
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          w=stage239-work
+          aid=$(jq -er '.artifact_id' "$w/checkpoint-input-receipt.json")
+          expected=$(jq -er '.artifact_digest' "$w/checkpoint-input-receipt.json" | sed 's/^sha256://')
+          source=$(jq -er '.source_run' "$w/checkpoint-input-receipt.json")
+          timeout 30s gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" > "$w/artifact-meta.json"
+          jq -e --arg sha "sha256:$expected" --argjson source "$source" '.expired==false and .digest==$sha and .workflow_run.id==$source' "$w/artifact-meta.json" >/dev/null
+          timeout --kill-after=5s 1500s curl --fail --location --show-error --progress-bar --connect-timeout 15 --max-time 1100 --speed-time 45 --speed-limit 32768 --retry 1 --retry-all-errors --retry-delay 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$w/sealed.zip.part" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          mv "$w/sealed.zip.part" "$w/sealed.zip"
+          echo "$expected  $w/sealed.zip" | sha256sum --check
+          unzip -q "$w/sealed.zip" -d "$w/sealed";rm "$w/sealed.zip"
+          (cd "$w/sealed" && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage248-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          cat "$w"/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$w/restored"
+          rm -rf "$w/sealed"
+      - name: Run bounded targeted repair waves in one restored checkpoint
+        timeout-minutes: 80
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import datetime as D, collections as C, json, copy, re, os
+          from scripts import stage248_form_hpr as R
+          from scripts import stage249_recovery_queue as Q
+          from scripts import stage250_exact_queue as X
+          T=R.T
+          m=R.restore()
+          ev=R.evidence()
+          prior_snapshot=R.W/"prior/historical-declaration-snapshot.json"
+          z=T.read(prior_snapshot) if prior_snapshot.is_file() else T.read(R.DATA/"racecards.json")
+          from scripts.recovery_declaration_policy import retained_census
+          prior_ids={str(r["horse_id"]) for r in T.read(R.W/"prior/shared-monthly-source-audit.json")}
+          active=retained_census(z,R.TARGET,prior_ids,T.active_runner,T.now())
+          snapshot={**z,"runners":active}
+          # This is not a live declaration certificate and must not feed publication.
+          T.dump(R.OUT/"historical-declaration-snapshot.json",snapshot)
+          T.dump(R.OUT/"historical-declaration-source.json",{"mode":"PRIOR_VERIFIED_CENSUS","collected_at":z["collected_at"],"live_refresh_required":True,"runners":len(active),"source_run":int(os.environ["CHAIN_SOURCE_RUN"])})
+          assert active and len({r["horse_id"] for r in active})==len(active),"TUESDAY_DECLARATIONS_UNAVAILABLE_OR_DUPLICATE"
+          previous=T.grouped(T.read(R.DATA/"racecards-archive.json",{}).get("runners",[]),R.PREV)
+          if not previous:previous=T.grouped(z["runners"],R.PREV)
+          ov=T.overlap(active,previous)
+          for r in active:
+              if T.E.expected(r,R.TARGET)!=R.PREV:continue
+              options=[p for g in previous.values() for p in g if T.E.exact(r,p)]
+              earlier={T.E.expected(p,R.PREV) for p in options if T.E.expected(p,R.PREV)}
+              if len(earlier)==1:
+                  d=next(iter(earlier))
+                  r["last_run"]=(D.date.fromisoformat(R.TARGET)-D.date.fromisoformat(d)).days
+          # Repair only a uniquely identified, existing, complete, externally
+          # verified Irish Flat field. No invented IDs, no partial inserts.
+          import sqlite3,csv
+          from scripts import horse_identity_policy as ID
+          from scripts import recovery_validation_worklist as VW
+          hid="hrs_46265422"
+          card=next(h for h in active if str(h["horse_id"])==hid)
+          assert ID.pedigree_key(card)==("NOWUHAVEIT","PHOENIXOFSPAIN","MINIONETTE")
+          proof_dates={"2024-10-21","2024-11-22","2025-04-02"}
+          evidence=[e for e in ev["fields"] if e["date"] in proof_dates and VW.complete_field(e) and any(ID.exact(card,h) for h in e["result"]["runners"])]
+          assert {e["date"] for e in evidence}==proof_dates
+          repairs=[]
+          for view in T.VIEWS:
+              db=R.DB/view/"candidate.sqlite"; ref=R.DB/view/"candidate-reference.csv"
+              with ref.open(encoding="utf-8-sig",newline="") as f:
+                  rd=csv.DictReader(f); cols=rd.fieldnames; refrows=list(rd)
+              refs={x["stage2_race_id"]:x for x in refrows}
+              for e in evidence:
+                  r=e["result"]; exp=T.states(r["runners"]); n=T.V.n(card["horse"]); d=e["date"]
+                  assert n in exp and T.R.region(r["course"])=="IRELAND"
+                  with sqlite3.connect(db) as c:
+                      c.execute("pragma foreign_keys=ON")
+                      candidates=[]; diagnostics=[]
+                      for rid,co in c.execute("select id,course from historical_races where race_date=?",(d,)):
+                          if T.venue(co)!=T.venue(r["course"]):continue
+                          race,rows=T.get_full(c,rid)
+                          starters=[x for x in rows if T.V.st(x)[0]!="NR"]
+                          by={T.V.n(x[3]):x for x in starters}
+                          if n not in by:continue
+                          old=by[n]; rr=refs.get(rid)
+                          diagnostics.append({"race_id":rid,"reference":rr,"identity":T.V.aid(old),"outcome":T.V.st(old),"expected":exp[n],"starter_count":len(starters),"complete_field":len(by)==len(starters) and {k:T.V.st(x) for k,x in by.items()}==exp})
+                          if len(by)!=len(starters) or {k:T.V.st(x) for k,x in by.items()}!=exp:continue
+                          if ID.conflict(card,T.V.aid(old)) or ID.conflict_value(card["horse"],old[3]):continue
+                          if str(old[2] or "").startswith("hrs_") and str(old[2])!=hid:continue
+                          if T.V.M.sp_decimal(next(h["sp"] for h in r["runners"] if T.V.n(h["horse"])==n))!=old[13] and not T.blank(old[13]):continue
+                          if not T.blank(race[3]) and ID.key(race[3])!="FLAT":continue
+                          if rr and (str(rr.get("region_scope") or "").upper() not in ("","IE","IRE","IRELAND") or (rr.get("race_type") and ID.key(rr["race_type"])!="FLAT")):continue
+                          if c.execute("select 1 from historical_runs where race_id=? and runner_key<>? and horse_source_id=?",(rid,old[1],hid)).fetchone():continue
+                          candidates.append((rid,race,old,rr))
+                      print("LAST_HORSE_FIELD_DIAGNOSTIC",json.dumps({"view":view,"date":d,"candidates":len(candidates),"records":diagnostics},default=str),flush=True)
+                      if len(candidates)!=1:
+                          repairs.append({"view":view,"date":d,"status":"HELD_NO_UNIQUE_VERIFIED_COMPLETE_FIELD","diagnostics":diagnostics})
+                          continue
+                      rid,race,old,rr=candidates[0]
+                      # The full official field and exact public pedigree prove this row;
+                      # preserve existing noncanonical source identifiers and all outcomes.
+                      new_id=old[2] or hid
+                      c.execute("update historical_runs set horse_name=?,horse_name_norm=?,horse_source_id=?,sire=?,dam=? where race_id=? and runner_key=?",(card["horse"],T.I.normname(card["horse"]),new_id,old[17] or card["sire"],old[18] or card["dam"],rid,old[1]))
+                      if T.blank(race[3]):c.execute("update historical_races set race_type='Flat' where id=?",(rid,))
+                      if rr is None:
+                          rr={k:"" for k in cols};rr.update(stage2_race_id=rid,date=d,course=race[2],region_scope="IRELAND",race_type="Flat",race_name=r["race_name"],source_race_id=str(e.get("source_race_id") or "850782"))
+                          refrows.append(rr);refs[rid]=rr
+                      else:
+                          rr["region_scope"]="IRELAND";rr["race_type"]=rr.get("race_type") or "Flat";rr["race_name"]=rr.get("race_name") or r["race_name"]
+                      assert T.eligible_ref(rr)
+                      check=c.execute("select * from historical_runs where race_id=? and runner_key=?",(rid,old[1])).fetchone()
+                      assert T.E.exact(card,T.V.aid(check)) and T.V.st(check)==exp[n]
+                      assert c.execute("pragma quick_check").fetchone()==("ok",) and not c.execute("pragma foreign_key_check").fetchone()
+                      repairs.append({"view":view,"date":d,"race_id":rid,"status":"VERIFIED_EXISTING_FIELD_IDENTITY_AND_SCOPE","original_identity":T.V.aid(old),"new_identity":T.V.aid(check),"sources":e["sources"]})
+              with ref.open("w",encoding="utf-8",newline="") as f:
+                  wr=csv.DictWriter(f,fieldnames=cols);wr.writeheader();wr.writerows(refrows)
+          T.dump(R.OUT/"last-horse-career-repair.json",repairs)
+          print("LAST_HORSE_CAREER_REPAIR",json.dumps(repairs,default=str),flush=True)
+          before=R.reviews(active,ov,ev)
+          index=T.read(R.DB/"stage248-monthly-source-index.json",{})
+          assert index.get("version")==135 and index.get("cutoff")==R.PREV
+          prior=T.read(R.W/"prior/summary.json")
+          assert prior["target"]==R.TARGET and prior["monthly_source_audit"]=="ALL_RUNNERS_AUDITED_V135"
+          cards={str(h["horse_id"]):h for h in active}
+          monthly={v:T.read(R.W/"prior"/(v+"-monthly-source-audit.json")) for v in T.VIEWS}
+          assert all(isinstance(rr,list) for rr in monthly.values()),"INVALID_SAVED_MONTHLY_REPORT"
+          old_by_view={v:{str(r["horse_id"]):r for r in rr} for v,rr in monthly.items()}
+          old_ids=set.intersection(*(set(rr) for rr in old_by_view.values()))
+          assert len(old_ids)==prior["active_runners"] and all(set(rr)==old_ids for rr in old_by_view.values()),"INCOMPLETE_PRIOR_AUDIT"
+          identity=lambda h:[str(h.get(k)) for k in ("horse","sire","dam")]
+          previous_identity=index.get("tuesday_identities",index.get("monday_identities",{}))
+          delta_ids={hid for hid,h in cards.items() if hid not in old_ids or any(T.V.n(rr[hid]["horse"])!=T.V.n(h["horse"]) for rr in old_by_view.values()) or (hid in previous_identity and previous_identity[hid]!=identity(h))}
+          assert not delta_ids and set(cards)==old_ids,"RETAINED_CENSUS_IDENTITY_MISMATCH"
+          removed=old_ids-set(cards)
+          declaration_delta={"previous":len(old_ids),"current":len(cards),"removed":sorted(removed),"new_or_changed":sorted(delta_ids)}
+          T.dump(R.OUT/"declaration-delta.json",declaration_delta)
+          print("TUESDAY_DECLARATION_DELTA",json.dumps(declaration_delta),flush=True)
+          if delta_ids:
+              src=R.retained_kaggle_source()
+              version=int((R.W/"retained-kaggle"/"verified").read_text().rsplit("/",1)[1])
+              assert version==135,"PINNED_V135_REQUIRED"
+              delta=R.Monthly.source_index(T,src,[cards[hid] for hid in sorted(delta_ids)],R.PREV,version,R.W/"monday-delta-source-index.json")
+              for k in ("events","uncertain","excluded"):
+                  dest=index.setdefault(k,{})
+                  for hid in delta_ids:
+                      dest.pop(hid,None)
+                      if hid in delta[k]:dest[hid]=delta[k][hid]
+              assert delta["source_latest_eligible_date"]==index["source_latest_eligible_date"],"SOURCE_VERSION_DRIFT"
+              index["key"]=T.digest({"prior_key":index["key"],"delta_key":delta["key"]})
+          index["tuesday_identities"]={hid:identity(h) for hid,h in cards.items()}
+          T.dump(R.DB/"stage248-monthly-source-index.json",index)
+          monthly=R.monthly_compare(active,index)
+          assert all({str(r["horse_id"]) for r in rr}==set(cards) for rr in monthly.values()),"CURRENT_AUDIT_INCOMPLETE"
+          # Full declared-census source import and independent fresh audit.
+          # Rebuild the V135 index from the retained archive instead of using
+          # the earlier gap list or its untyped feature presence flags.
+          from scripts import stage250_career_import as CI, rules_race_scope as Scope
+          Scope.selftest()
+          from scripts import horse_identity_policy as Identity
+          Identity.selftest()
+          imported=T.read(R.DB/"stage250-career-import-receipt.json",{})
+          if imported.get("status")!="FULL_DECLARED_CAREER_SOURCE_IMPORTED_AND_REAUDITED" or imported.get("source_index")!=index.get("key") or index.get("feature_schema")!="typed-v2" or index.get("scope_policy")!=Scope.POLICY_VERSION:
+              src=R.retained_kaggle_source()
+              assert (R.W/"retained-kaggle"/"verified").read_text().endswith("/135")
+              index=R.Monthly.source_index(T,src,active,R.PREV,135,R.W/"fresh-career-source-index.json")
+              index["tuesday_identities"]={hid:identity(h) for hid,h in cards.items()}
+              T.dump(R.DB/"stage248-monthly-source-index.json",index)
+              monthly,imported=CI.run(R,active,src,index)
+              before=R.reviews(active,ov,ev)
+          assert imported["source_index"]==index["key"] and imported["declared_horses"]==len(active)
+          T.dump(R.OUT/"career-import-receipt.json",imported)
+          bulk={"status":"VERIFIED_CENSUS_BULK_MERGE_READBACK","after_unique_features":imported["after_unique_features"]}
+          T.dump(R.OUT/"kaggle-bulk-receipt.json",bulk)
+          from scripts import stage250_individual_import as IR
+          normalization=T.read(R.DB/"verified-identity-policy-receipt.json",{})
+          if normalization.get("policy")!=Identity.POLICY_VERSION or normalization.get("target")!=R.TARGET:
+              # On an already imported census, limit the corrective pass to
+              # exact outstanding horses from the prior sealed checkpoint.
+              # A new daily census gets the same normalization on first import.
+              if prior.get("kaggle_full_career_import")=="FULL_DECLARED_CAREER_SOURCE_IMPORTED_AND_REAUDITED":
+                  focus={str(r["horse_id"]) for v in T.VIEWS for r in T.read(R.W/"prior"/(v+"-monthly-source-audit.json")) if r.get("missing_starts") or r.get("conflicts") or r.get("richer_source_fields")}
+                  focus.update(str(r["horse_id"]) for v in T.VIEWS for r in T.read(R.W/"prior/exact-date-tasks.json",{}).get(v,[]))
+              else:focus=set(cards)
+              updates=IR.canonicalize_verified_runs(R,[cards[h] for h in sorted(focus&set(cards))])
+              normalization={"policy":Identity.POLICY_VERSION,"target":R.TARGET,"horses_in_scope":len(focus&set(cards)),"updated_rows":len(updates),"hpr_ledger_keys_changed":False}
+              T.dump(R.DB/"verified-identity-policy-receipt.json",normalization)
+              before=R.reviews(active,ov,ev)
+              monthly=R.monthly_compare(active,index)
+          T.dump(R.OUT/"verified-identity-policy-receipt.json",normalization)
+          individual=T.read(R.DB/"individual-import-receipt.json",{})
+          if individual.get("status")!="INDIVIDUAL_RUN_RECONCILIATION_READBACK" or individual.get("source_index")!=index["key"] or (individual.get("carlisle_feature_alias_review")!=1 and any(str(h["horse_id"])=="hrs_29409814" and any(x.get("date")=="2026-11-09" and str(x.get("source_race_id"))=="947680" for x in h.get("richer_source_fields",[])) for rr in monthly.values() for h in rr)):
+              monthly,individual=IR.run(R,active,index)
+              individual["carlisle_feature_alias_review"]=1
+              # Try complete missing fields once under the corrected optional-
+              # column variant rules. No partial historical races are inserted.
+              if any(x["missing_starts"] for rr in monthly.values() for x in rr):
+                  src=R.retained_kaggle_source()
+                  assert (R.W/"retained-kaggle"/"verified").read_text().endswith("/135")
+                  repairs=R.jumps_monthly_merge(active,monthly,src,135,bulk_index=index)
+                  monthly=R.monthly_compare(active,index)
+                  individual["complete_field_actions"]=dict(C.Counter(x["view"]+":"+x["status"] for x in repairs))
+                  individual["after_complete_field_pass"]={v:R.Monthly.summary(rr) for v,rr in monthly.items()}
+              T.dump(R.DB/"individual-import-receipt.json",individual)
+              before=R.reviews(active,ov,ev)
+          # Reuse retained staged V135 for exact outstanding optional features;
+          # no bulk source download or full career import.
+          feature_ids={str(h["horse_id"]) for rr in monthly.values() for h in rr if h.get("richer_source_fields")}
+          if feature_ids:
+              focus=[cards[h] for h in sorted(feature_ids)]
+              _,feature_receipt=IR.run(R,focus,index)
+              T.dump(R.OUT/"targeted-feature-receipt.json",feature_receipt)
+              T.dump(R.OUT/"targeted-feature-actions.json",T.read(R.OUT/"individual-import-actions.json"))
+              T.dump(R.DB/"individual-import-receipt.json",individual)
+              monthly=R.monthly_compare(active,index)
+          print("TARGETED_FEATURE_REMAINING",json.dumps({v:[{"horse":h["horse"],"horse_id":h["horse_id"],"tasks":h["richer_source_fields"]} for h in rr if h["richer_source_fields"]] for v,rr in monthly.items()},default=str),flush=True)
+          T.dump(R.OUT/"individual-import-receipt.json",individual)
+          print("INDIVIDUAL_AND_COMPLETE_FIELD_READBACK",json.dumps(individual),flush=True)
+          # Include exact dated career conflicts, not just missing starts.
+          # The evidence and merge gates still determine whether repair is safe.
+          original_impact_dates=Q.impact_dates
+          def all_exact_dates(reviews,monthly,cutoff,is_gap):
+              work=original_impact_dates(reviews,monthly,cutoff,is_gap)
+              for rows in monthly.values():
+                  for row in rows:
+                      for conflict in row.get("conflicts",[]):
+                          d=conflict.get("date")
+                          if d and d<cutoff:work.setdefault(d,set()).add(str(row["horse_id"]))
+              return work
+          Q.impact_dates=all_exact_dates
+          impact=Q.impact_dates(before,monthly,R.PREV,R.gap)
+          from scripts import recovery_evidence_gate as G, recovery_validation_worklist as W
+          intake=T.read(R.OUT/"external-validation-intake.json")
+          assert intake["target"]==R.TARGET and intake["database_writes"]==0 and not intake["score_ready"],"INVALID_VALIDATION_INTAKE"
+          approved_intake=C.defaultdict(set)
+          for item in intake["tasks"]:
+              if item["status"]=="REVIEWED_RESULT_PENDING_EXACT_IDENTITY_GATE":
+                  approved_intake[(item["date"],item["horse_id"])].update(item["evidence_sha256"])
+          def approved_field(day,hid,e):
+              return W.digest(e) in approved_intake.get((day,hid),set())
+          ledger=T.read(R.DB/"stage249-recovery-playbook.json",{})
+          if ledger.get("target")!=R.TARGET:ledger={"target":R.TARGET}
+          ledger.setdefault("external_verified_tasks",{})
+          ledger.setdefault("held_dates",{})
+          # Revalidate older evidence at the exact task level. Never treat an
+          # attempted date or a generic source match as permission to write.
+          # Keep source fields cached for the original worklist; shrinking gaps
+          # should not force another bulk restore of retained V135.
+          original_cache=R.dec4_source_field_cache
+          def reusable_cache(work,byid,idx):
+              path=R.DB/"stage250-source-fields-cache.json"
+              requested={(d,hid,*identity(byid[hid])) for d,ids in work.items() for hid in ids}
+              cached=T.read(path,{})
+              payload={k:cached.get(k) for k in ("groups","meta")}
+              if cached.get("target")==R.TARGET and cached.get("version")==135 and cached.get("index_key")==idx["key"] and requested<={tuple(x) for x in cached.get("pairs",[])}:
+                  assert cached["digest"]==T.digest(payload),"CACHED_SOURCE_FIELDS_DIGEST_MISMATCH"
+                  return payload["groups"],payload["meta"]
+              groups,meta=original_cache(work,byid,idx)
+              payload={"groups":groups,"meta":meta}
+              T.dump(path,{"target":R.TARGET,"version":135,"index_key":idx["key"],"pairs":sorted(requested),"digest":T.digest(payload),**payload})
+              return groups,meta
+          R.dec4_source_field_cache=reusable_cache
+          def validation_plan(work):
+              external_fields=[e for e in ev.get("fields",[]) if e.get("date") in work and e.get("verified_by")=="external_review" and T.source_urls(e)]
+              authorized_work={d:{h for h in hs if approved_intake.get((d,h))} for d,hs in work.items()}
+              authorized_work={d:hs for d,hs in authorized_work.items() if hs}
+              groups,meta=R.dec4_source_field_cache(authorized_work,cards,index) if external_fields and authorized_work else ({},{})
+              def identity_link(day,card,result):
+                  name=T.V.n(card["horse"])
+                  exp=T.states(result["runners"])
+                  published=next((h for h in result["runners"] if T.V.n(h.get("horse"))==name),{})
+                  # An independently verified exact pedigree link is accepted;
+                  # otherwise require a unique full-field/outcome/source link.
+                  if all(published.get(k) and card.get(k) and T.E.parent(published[k])==T.E.parent(card[k]) for k in ("sire","dam")) and T.E.exact(card,published):
+                      return True
+                  matches=[]
+                  for rid in groups:
+                      if meta[rid][0][1]!=day or T.venue(meta[rid][0][2])!=T.venue(result["course"]):continue
+                      field=T.A.source_field(groups,rid)
+                      if set(field)!=set(exp):continue
+                      if not any(T.E.exact(card,T.V.aid(x)) for x in field.get(name,[])):continue
+                      if any(T.V.st(x)[0]!="UNKNOWN" and T.V.st(x)!=exp[n] for n,vv in field.items() for x in vv):continue
+                      matches.append(rid)
+                  return len(matches)==1
+              return G.plan(work,cards,external_fields,parse_field=T.external_field,source_urls=T.source_urls,digest=T.digest,normal=T.V.n,identity_link=identity_link,task_key=X.task_key,attempted=ledger["external_verified_tasks"],approved_field=approved_field)
+          # One bounded reattempt for the expanded archived-identity route.
+          # Only exact still-open tasks previously blocked by missing field IDs.
+          # Unchanged evidence is not retried for any other reason.
+          revision="archive-identity-all-dates-v1"
+          retried=ledger.setdefault("diagnostic_route_retries",{})
+          previous_actions=T.read(R.W/"prior/batch-actions.json",{})
+          retry_keys=set()
+          for request in previous_actions.get("requests",[]):
+              if request.get("reason")!="SOURCE_FIELD_VALIDATION_HELD" or not any("id" in issue.get("missing",[]) for issue in request.get("issues",[])):continue
+              d=request.get("date")
+              for h in impact.get(d,set()):
+                  if T.V.n(cards[h]["horse"]) not in {T.V.n(n) for n in request.get("horses",[])}:continue
+                  k=X.task_key(d,h,cards[h])
+                  if revision not in retried.get(k,[]):retry_keys.add(k)
+          # The new post-Kaggle archive route has independent pre-off identity
+          # and final-result proof. Permit one bounded retry of exact open
+          # December 2 fields previously attempted without that route.
+          post_revision="post-kaggle-pinned-archive-v1"
+          for h in impact.get("2026-12-02",set()):
+              k=X.task_key("2026-12-02",h,cards[h])
+              if k in ledger["external_verified_tasks"] and post_revision not in retried.get(k,[]):
+                  retry_keys.add(k)
+                  retried.setdefault(k,[]).append(post_revision)
+          for k in retry_keys:ledger["external_verified_tasks"].pop(k,None)
+          from scripts import recovery_session_policy as SP
+          from scripts import stage249_monday_reviewed_repair as ER
+          # Freeze reviewed evidence at checkout. Do not retry an identical
+          # evidence fingerprint, or wait idle for unverified external data.
+          max_waves=8
+          actions=[];errors=[];requests=[];dates=[];approved_log=[];wave_log=[]
+          current_reviews=before
+          current_monthly=monthly
+          pending=impact
+          for wave in range(1,max_waves+1):
+              ready,receipts,waiting_tasks=validation_plan(pending)
+              wave_dates=sorted(ready,key=lambda d:(-len(ready[d]),-D.date.fromisoformat(d).toordinal()))[:20]
+              selected_impact={d:ready[d] for d in wave_dates}
+              approved_keys={X.task_key(d,h,cards[h]) for d,ids in selected_impact.items() for h in ids}
+              if not approved_keys:break
+              assert all(k in receipts for k in approved_keys),"UNVERIFIED_REPAIR_TASK"
+              approved=[receipts[k] for k in sorted(approved_keys)]
+              approved_fields=list({T.digest(e):e for r in approved for e in r["fields"]}.values())
+              approved_log.extend({k:v for k,v in x.items() if k!="fields"} for x in approved)
+              print("SESSION_WAVE_SCOPE",json.dumps({"wave":wave,"dates":wave_dates,"tasks":len(approved),"horses":[r["horse"] for r in approved]}),flush=True)
+              # A bad historical field must not discard other recovered dates.
+              # Keep a reversible copy of both private database views and references
+              # for each date; only verified, completed date repairs survive.
+              import shutil, sqlite3, tempfile, traceback
+              wa=[];we=[];wr=[]
+              for repair_date in wave_dates:
+                  day_impact={repair_date:selected_impact[repair_date]}
+                  day_fields=[e for e in approved_fields if e.get("date")==repair_date]
+                  with tempfile.TemporaryDirectory(prefix="stage250-date-rollback-",dir=R.W) as backup:
+                      from pathlib import Path
+                      copies=[]
+                      for view in T.VIEWS:
+                          db=R.DB/view/"candidate.sqlite"; ref=R.DB/view/"candidate-reference.csv"
+                          saved_db=Path(backup)/(view+".sqlite")
+                          saved_ref=Path(backup)/(view+".csv")
+                          with sqlite3.connect(db) as src, sqlite3.connect(saved_db) as dst:
+                              src.backup(dst)
+                          shutil.copy2(ref,saved_ref)
+                          copies.append((db,ref,saved_db,saved_ref))
+                      try:
+                          aa,ee,rr=ER.run(R,active,day_impact,{**ev,"fields":day_fields},index,cards)
+                          # Do not keep a partially completed failed date.
+                          if ee:raise RuntimeError("REPAIR_REPORTED_ERRORS: "+repr(ee))
+                      except Exception as exc:
+                          for db,ref,saved_db,saved_ref in copies:
+                              with sqlite3.connect(saved_db) as src, sqlite3.connect(db) as dst:
+                                  src.backup(dst)
+                              shutil.copy2(saved_ref,ref)
+                          error={"date":repair_date,"error":type(exc).__name__,"detail":str(exc),"status":"DATE_ROLLED_BACK_OTHER_DATES_PRESERVED"}
+                          we.append(error);wr.append(error)
+                          print("SESSION_DATE_REPAIR_HELD",json.dumps(error),flush=True)
+                          traceback.print_exc()
+                          continue
+                      wa.extend(aa);wr.extend(rr)
+                      print("SESSION_DATE_REPAIR_COMPLETE",json.dumps({"date":repair_date,"actions":len(aa)}),flush=True)
+              actions.extend(wa);errors.extend(we);requests.extend(wr);dates.extend(wave_dates)
+              for k in approved_keys:ledger["external_verified_tasks"][k]=receipts[k]["evidence_sha256"]
+              for k in approved_keys & retry_keys:retried.setdefault(k,[]).append(revision)
+              for d in wave_dates:ledger["held_dates"][d]=[x for x in wr if x.get("date")==d]
+              T.dump(R.DB/"stage249-recovery-playbook.json",ledger)
+              affected=SP.affected_ids(cards,selected_impact,approved_fields,T.V.n)
+              # A complete field can affect several of today's runners. Audit
+              # all of them, including conservative name collisions, not just
+              # the explicitly requested horses. Keep untouched rows intact.
+              focus=[h for h in active if str(h["horse_id"]) in affected]
+              focus_overlap=[o for o in ov if str(o["horse_id"]) in affected]
+              delta_reviews=R.reviews(focus,focus_overlap,ev)
+              delta_monthly=R.monthly_compare(focus,index)
+              current_reviews=SP.replace_audit_rows(current_reviews,delta_reviews,affected,cards)
+              current_monthly=SP.replace_audit_rows(current_monthly,delta_monthly,affected,cards)
+              next_pending=Q.impact_dates(current_reviews,current_monthly,R.PREV,R.gap)
+              report={"wave":wave,"dates":wave_dates,"attempted_tasks":len(approved_keys),"affected_horses":len(affected),"before_pairs":sum(map(len,pending.values())),"after_pairs":sum(map(len,next_pending.values())),"errors":we}
+              wave_log.append(report)
+              print("SESSION_WAVE_READBACK",json.dumps(report,default=str),flush=True)
+              T.dump(R.OUT/"session-waves.json",wave_log)
+              pending=next_pending
+              if not pending:break
+          T.dump(R.DB/"stage249-recovery-playbook.json",ledger)
+          T.dump(R.OUT/"external-validation-before-repair.json",{"target":R.TARGET,"authorized_tasks":approved_log,"waiting_validation_or_new_evidence":waiting_tasks,"historical_write_gate":"EXTERNAL_EVIDENCE_REQUIRED"})
+          T.dump(R.OUT/"session-waves.json",wave_log)
+          dates=sorted(set(dates))
+          health=T.read(R.DB/"stage250-historical-provider-health.json",{})
+          T.dump(R.OUT/"provider-health.json",{"target":R.TARGET,"providers":health.get("providers",{}),"mode":"EXTERNAL_REVIEWED_ONLY"})
+          reviews=R.reviews(active,ov,ev)
+          monthly=R.monthly_compare(active,index)
+          # Derive the successor queue before monthly_gate changes labels in-place.
+          # The raw review contains real last-start gaps; monthly contains actual
+          # missing older dates. A verified latest start is NOT an eligible task.
+          pending_impact=Q.impact_dates(reviews,monthly,R.PREV,R.gap)
+          pending_dates=set(pending_impact)
+          tasks=R.monthly_tasks(copy.deepcopy(reviews),monthly)
+          exact_tasks={v:[dict(x) for x in rows if R.gap(x) and x.get("expected") in pending_impact and str(x["horse_id"]) in pending_impact[x["expected"]]] for v,rows in tasks.items()}
+          reviews=R.monthly_gate(reviews,monthly)
+          for v,rows in monthly.items():
+              T.dump(R.OUT/(v+"-monthly-source-audit.json"),rows)
+          T.dump(R.OUT/"exact-date-tasks.json",exact_tasks)
+          next_ready,next_receipts,waiting_tasks=validation_plan(pending_impact)
+          fresh_evidence=sorted(next_ready)
+          unattempted=[]
+          waiting={}
+          T.dump(R.OUT/"external-validation-worklist.json",{"target":R.TARGET,"pending_tasks":waiting_tasks,"verified_ready_tasks":[{"date":d,"horse_id":h,"horse":cards[h]["horse"]} for d,ids in sorted(next_ready.items()) for h in sorted(ids)],"requires_external_validation":True})
+          assert not set(fresh_evidence)-pending_dates,"PHANTOM_SUCCESSOR_DATE"
+          # Final independent full census is authoritative; any unexpected
+          # new gaps or remaining authorized tasks are reported, not scored.
+          debutants={str(x["horse_id"]):{"horse":cards[str(x["horse_id"])]["horse"],"horse_id":str(x["horse_id"]),"sire":cards[str(x["horse_id"])].get("sire"),"dam":cards[str(x["horse_id"])].get("dam"),"course":cards[str(x["horse_id"])].get("course"),"time":cards[str(x["horse_id"])].get("race_time")} for rr in reviews.values() for x in rr if x["status"]=="POSSIBLE_DEBUT"}
+          plan={"target":R.TARGET,"cooldown_waiting_tasks":waiting,"attempt_tracking":"horse_date_pedigree_method","exact_historical_tasks":{d:[{"horse_id":hid,"horse":cards[hid]["horse"],"sire":cards[hid].get("sire"),"dam":cards[hid].get("dam")} for hid in sorted(ids)] for d,ids in sorted(pending_impact.items())},"nonhistorical_reviews":{v:[dict(x) for x in rr if R.gap(x) and (not x.get("expected") or x.get("expected")>=R.PREV)] for v,rr in reviews.items()},"unattempted_dates":unattempted,"new_evidence_dates":fresh_evidence,"held_dates":ledger["held_dates"],"potential_debutants":list(debutants.values()),"requires_external_review":sorted({x["date"] for x in waiting_tasks}),"external_validation_worklist":waiting_tasks,"policy":"EXTERNAL_VALIDATION_BEFORE_RECONCILIATION"}
+          T.dump(R.OUT/"recovery-playbook.json",plan)
+          print("STAGE249_RECOVERY_PLAYBOOK",json.dumps(plan,default=str),flush=True)
+          T.dump(R.OUT/"batch-actions.json",{"queue_schema":"stage249-finite-v2","batch_number":int(__import__("os").environ["BATCH_NUMBER"]),"dates":dates,"actions":actions,"errors":errors,"requests":requests,"remaining_eligible_dates":fresh_evidence,"external_validation_required":len(waiting_tasks),"policy":"EXTERNAL_VALIDATION_BEFORE_RECONCILIATION"})
+          print("TUESDAY_BATCH_READBACK",json.dumps({"dates":dates,"actions":actions,"errors":errors,"requests":requests,"monthly":{v:R.Monthly.summary(rows) for v,rows in monthly.items()}},default=str),flush=True)
+          import shutil
+          shutil.rmtree(R.W/"retained-kaggle",ignore_errors=True)
+          import sqlite3
+          views={}
+          for v in T.VIEWS:
+              db=R.DB/v/"candidate.sqlite";ref=R.DB/v/"candidate-reference.csv"
+              with sqlite3.connect(db) as c:
+                  assert c.execute("pragma quick_check").fetchone()==("ok",) and not c.execute("pragma foreign_key_check").fetchone()
+                  d,n=c.execute("select max(race_date),count(*) from historical_races").fetchone()
+                  nr=c.execute("select count(*) from historical_runs").fetchone()[0]
+                  assert d<R.TARGET
+              views[v]={"through":d,"races":n,"runners":nr,"database_sha256":T.sha(db),"reference_sha256":T.sha(ref)}
+          # Keep the prior cutoff label until Monday's complete results are integrated.
+          new={**m,"views":views,"candidate_hpr_sha256":T.sha(R.CAND) if R.CAND.is_file() else None,"production_changed":False}
+          T.dump(R.DB/"manifest.json",new)
+          T.dump(R.OUT/"checkpoint-manifest.json",new)
+          T.dump(R.OUT/"local-repair-actions.json",actions)
+          cards={str(x["horse_id"]):x for x in active}
+          work={}
+          counts={}
+          for v,rows in reviews.items():
+              assert len(rows)==len(active),"INCOMPLETE_RUNNER_CENSUS"
+              outstanding=[]
+              for row in rows:
+                  if not R.gap(row):continue
+                  h=cards[str(row["horse_id"])]
+                  outstanding.append({**row,"horse":h["horse"],"course_today":h.get("course"),"time_today":h.get("race_time")})
+              work[v]=outstanding
+              counts[v]={"audited":len(rows),"gap_horses":len({str(x["horse_id"]) for x in outstanding}),"status_counts":dict(C.Counter(x["status"] for x in rows))}
+              T.dump(R.OUT/(v+"-form-review.json"),rows)
+          summary={"target":R.TARGET,"source_run":int(__import__('os').environ['CHAIN_SOURCE_RUN']),"status":"EXACT_DATE_BATCH_READBACK","races":len({r["race_id"] for r in active}),"active_runners":len(active),"meetings":dict(C.Counter(r.get("course") for r in active)),"counts":counts,"unique_gap_horses":len({str(x["horse_id"]) for rows in work.values() for x in rows}),"unique_horse_date_pairs":len({(str(x["horse_id"]),x.get("expected")) for rows in work.values() for x in rows}),"overlap":ov,"monthly_source_audit":"ALL_RUNNERS_AUDITED_V135","baseline_results_through":m["target_exclusive"],"prior_day_results":"PENDING_COMPLETE_DAY_INTAKE","session_waves":len(wave_log),"hpr":"NOT_RUN","score_ready":False,"production_changed":False,"final_live_census_required":True}
+          T.dump(R.OUT/"gap-worklist.json",work)
+          summary["kaggle_bulk_integration"]=bulk["status"]
+          summary["kaggle_full_career_import"]=imported["status"]
+          summary["race_scope_policy"]=index["scope_policy"]
+          summary["kaggle_individual_import"]=individual["status"]
+          summary["kaggle_bulk_feature_tasks_remaining"]=len({(str(h["horse_id"]),x["date"],str(x["source_race_id"]),k) for rows in monthly.values() for h in rows for x in h["richer_source_fields"] for k in x["fields"]})
+          T.dump(R.OUT/"summary.json",summary)
+          print("TUESDAY_CENSUS",json.dumps(summary,default=str),flush=True)
+          PY
+      - name: Classify remaining exact repair blockers from the current readback
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          python -m scripts.recovery_validation_worklist --prior stage239-output --out stage239-output/next-repair-diagnostics.json
+          jq -e '.database_writes==0 and .score_ready==false and all(.tasks[]; .repair_authorized==false)' stage239-output/next-repair-diagnostics.json
+      - name: Encrypt and validate reusable private checkpoint
+        timeout-minutes: 16
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          w=stage239-work;mkdir -p "$w/sealed"
+          export GNUPGHOME="$RUNNER_TEMP/stage248-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          tar -C "$w/restored" -cf - . | gzip -1 > "$w/history.tar.gz"
+          expected=$(sha256sum "$w/history.tar.gz" | cut -d' ' -f1)
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --cipher-algo AES256 --s2k-mode 3 --s2k-digest-algo SHA512 --compress-algo none --output "$w/history.tar.gz.gpg" --symmetric "$w/history.tar.gz" 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          actual=$(gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$w/history.tar.gz.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE" | sha256sum | cut -d' ' -f1)
+          test "$expected" = "$actual"
+          split -b 900M -d -a 3 "$w/history.tar.gz.gpg" "$w/sealed/history.tar.gz.gpg.part-"
+          (cd "$w/sealed" && sha256sum history.tar.gz.gpg.part-* > SHA256SUMS)
+          rm -f "$w/history.tar.gz" "$w/history.tar.gz.gpg"
+      - name: Upload encrypted checkpoint
+        id: sealed
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage252-thursday-last-horse-session-sealed-${{ github.run_id }}
+          path: |
+            stage239-work/sealed/history.tar.gz.gpg.part-*
+            stage239-work/sealed/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - name: Record checkpoint receipt
+        if: steps.sealed.outcome == 'success'
+        env:
+          SEALED_ID: ${{ steps.sealed.outputs.artifact-id }}
+          SEALED_DIGEST: ${{ steps.sealed.outputs.artifact-digest }}
+        run: |
+          python - <<'PY'
+          import json,os,pathlib as P
+          r={'status':'ENCRYPTED_ACTIONS_ARTIFACT_SAVED','source_run':int(os.environ['GITHUB_RUN_ID']),'artifact_id':int(os.environ['SEALED_ID']),'artifact_digest':os.environ['SEALED_DIGEST'],'production_changed':False}
+          P.Path('stage239-output/checkpoint-receipt.json').write_text(json.dumps(r,indent=2))
+          PY
+      - name: Persist recovery readback
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage252-thursday-last-horse-session-2026-12-10
+          path: stage239-output/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Record final independent audit and stop decision
+        if: success()
+        run: |
+          python - <<'PY'
+          import json,os,pathlib
+          p=pathlib.Path("stage239-output")
+          s=json.loads((p/"summary.json").read_text())
+          a=json.loads((p/"batch-actions.json").read_text())
+          assert not s["score_ready"] and not s["production_changed"]
+          reason="FULL_HISTORICAL_CENSUS_CLEAR" if not s["unique_gap_horses"] else "BOUNDED_SESSION_STOPPED_WITH_EXPLICIT_REMAINING_GAPS"
+          r={"reason":reason,"remaining_horses":s["unique_gap_horses"],"waves":s["session_waves"],"eligible_remaining_dates":a["remaining_eligible_dates"],"hpr":"NOT_RUN","score_ready":False}
+          print("SESSION_FINAL_DECISION",json.dumps(r),flush=True)
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:f.write("### Recovery session result\n\n"+json.dumps(r,indent=2)+"\n")
+          PY
+      - name: Remove restored private datasets
+        if: always()
+        run: rm -rf stage239-work "$RUNNER_TEMP/stage248-gnupg"
