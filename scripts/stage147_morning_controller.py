@@ -17,15 +17,16 @@ OUT=pathlib.Path('reports/stage147/morning')
 # Research baselines without genuine daily scoring are listed further below.
 ENABLED=(
  {'id':'A_B','models':['A','B'],'workflow':'stage148-daily-ab.yml','inputs':{'selection_date':'$DAY'},'source':'artifact','csv':'stage148-ab-rank1-rank2.csv'},
- {'id':'C','models':['C'],'workflow':'stage21-model-c-live.yml','inputs':{},'source':'published'},
- {'id':'D_Z','models':['D','Z'],'workflow':'stage38-model-d-repair.yml','inputs':{'day':'$DAY'},'source':'published'},
- {'id':'Dc','models':['D(c)'],'workflow':'rhp-stage69-dc-live.yml','inputs':{'day':'$DAY'},'source':'published'},
+ {'id':'C','models':['C'],'workflow':'standalone-c-paper.yml','inputs':{},'source':'artifact_json'},
+ {'id':'D_Z','models':['D','Z'],'workflow':'standalone-dz-paper.yml','inputs':{'day':'$DAY'},'source':'artifact_json'},
+ {'id':'Dc','models':['D(c)'],'workflow':'standalone-dc-paper.yml','inputs':{'day':'$DAY'},'source':'artifact_json'},
  {'id':'G','models':['G'],'workflow':'stage107-model-g-paper.yml','inputs':{'selection_date':'$DAY','bookmaker':'williamhill'},'source':'artifact','csv':'stage107-paper-all-rankings.csv'},
  {'id':'G2_G3','models':['G2_FROZEN','G3_LEARNED'],'workflow':'stage109-g3-paper.yml','inputs':{'selection_date':'$DAY','bookmaker':'williamhill'},'source':'artifact','csv':'stage109-paper-all-horses.csv'},
  {'id':'G4','models':['G4_SPECIALIST'],'workflow':'stage111b-g4-paper-fix.yml','inputs':{'selection_date':'$DAY'},'source':'artifact','csv':'stage111-paper-all-horses.csv'},
  {'id':'G5','models':['G5_STRENGTH_QUARTERLY','G5_NETWORK_QUARTERLY','G5_COMBINED_QUARTERLY','G5_ADAPTIVE_QUARTERLY'],'workflow':'stage128-g5-paper.yml','inputs':{'selection_date':'$DAY'},'source':'artifact','csv':'stage128-g5-all-horses.csv'},
  {'id':'Stage141','models':['D137_HPR_ABILITY_OR_WEIGHT'],'workflow':'stage141-today-or-weight-paper.yml','inputs':{'selection_date':'$DAY'},'source':'artifact','csv':'stage141-today-rank1-rank2.csv'},
  {'id':'Stage143_146','models':['STAGE143_TYPE_EVIDENCE','STAGE143_TYPE_INTERACTIONS','STAGE146_A_RETRAINED_TRENDS','STAGE146_B_RETRAINED_TRENDS'],'workflow':'stage147-daily-143-146.yml','inputs':{'selection_date':'$DAY'},'source':'artifact','csv':'stage146-today-rank1-rank2.csv'},
+ {'id':'Stage151','models':['D142_LONG_CORE_FORM_OR_WEIGHT'],'workflow':'stage151-d142-core-form-or-weight-today.yml','inputs':{'selection_date':'$DAY'},'source':'artifact','csv':'stage151-d142-core-form-weight-all-runners.csv'},
 )
 # These had historical tests but lack an independently verified genuine *daily* Rank1 scorer.
 CONDITIONAL_MODELS={'Z'}  # Do not force rankings in races to which this specialist does not apply.
@@ -34,7 +35,7 @@ NOT_READY={
  'E_75_25':'No verified general daily scorer (earlier one-day NH handicap test only)',
  'F':'Research-only; no verified daily paper scorer',
  'Stage137_140':'Historical training/backtest controls, not separate daily selection workflows',
- 'Stage142':'Historical model; no verified daily full-field scorer',
+ 'Other_Stage142_variants':'Historical models other than the independently connected D142 core variant',
  'Stage144_145':'Trend research/replay, not standalone daily model predictions',
  'Original_D_variants_A_B_C':'Archived A/B/C D variants beyond the current live A/B/C are research-only',
 }
@@ -106,7 +107,7 @@ def check_cards(path,target):
 
 def dry_run(day):
     status={'day':day,'enabled_jobs':len(ENABLED),'enabled_models':sum(len(z['models']) for z in ENABLED),
-        'run_at':'04:37 Europe/Dublin','deadline':'09:45 Europe/Dublin','known_not_ready':NOT_READY,
+        'run_at':'after successful target-date Combined publication','deadline':'4h45m collection limit; individual races must be pre-off','known_not_ready':NOT_READY,
         'groups':[{**z,'inputs':{k:(day if v=='$DAY' else v) for k,v in z['inputs'].items()}} for z in ENABLED]}
     return status
 
@@ -173,7 +174,7 @@ def extract_archive(rows,task,day,run_url):
           'model_version':r.get('model_version') or '',
           'relative_form_score':r.get('relative_form_score') or '',
           'trend_source':r.get('trend_source') or '', 'source':'IMMUTABLE_PAPER_ARTIFACT','run_url':run_url,
-          'prediction_asof':r.get('scored_at') or r.get('decision_utc') or r.get('asof_utc') or ''})
+          'prediction_asof':r.get('prediction_asof') or r.get('scored_at') or r.get('decision_utc') or r.get('asof_utc') or ''})
     return out
 
 def get_repo_json(path):
@@ -212,7 +213,7 @@ def published_rankings(race, model):
     return result if len(result)==2 else []
 
 
-def extract_published(task,day,rec):
+def extract_published(task,day,rec,loader=get_repo_json):
     # Only use the new target day; these published JSON files contain historical cards too.
     out=[]
     if task['id']=='A_B':
@@ -236,7 +237,7 @@ def extract_published(task,day,rec):
     elif task['id']=='Dc':files=[('D(c)','data/strategy-dc-probabilities.json')]
     else:return out
     for name,path in files:
-        try:j=get_repo_json(path)
+        try:j=loader(path)
         except Exception as ex:
             print('STAGE147_PUBLISHED_ERROR',name,path,str(ex),flush=True);continue
         for race in j.get('races',[]):
@@ -255,15 +256,45 @@ def extract_published(task,day,rec):
                   'prediction_asof':race.get('published_at') or race.get('scored_at') or j.get('generated_at') or ''})
     return out
 
+def get_child_json(rec,task,out):
+    folder=out/'children'/rec['group']
+    folder.mkdir(parents=True,exist_ok=True)
+    arts=api(f"actions/runs/{rec['run_id']}/artifacts",per_page=50).get('artifacts',[])
+    for item in arts:
+        if item.get('expired') or (item.get('size_in_bytes') or 0)>=60_000_000:continue
+        dest=folder/str(item['id']);dest.mkdir(exist_ok=True)
+        subprocess.run(['gh','run','download',str(rec['run_id']),'--repo',repo(),'--name',item['name'],'--dir',str(dest)],check=True,timeout=120)
+    def load(path):
+        matches=list(folder.rglob(pathlib.Path(path).name))
+        if len(matches)!=1:raise RuntimeError('Missing or ambiguous child output '+path)
+        return json.loads(matches[0].read_text())
+    return load
+
+def eligible_rows(rows,rec,day):
+    # Only genuine dated pre-off forecasts, never old rows copied from a live feed.
+    cutoff=dt_parse(rec.get('requested_at'))
+    if cutoff is None:return []
+    safe=[]
+    for r in rows:
+        try:off=dt.datetime.fromisoformat(day+'T'+r['time_utc']+':00+00:00')
+        except (ValueError,TypeError):continue
+        ts=dt_parse(r.get('prediction_asof'))
+        if ts and cutoff-dt.timedelta(seconds=5)<=ts<off:safe.append(r)
+    return safe
+
 def record_outputs(rec,task,day,out):
     if task['source']=='artifact':
         source,status=get_artifact_csv(rec,task,out)
         if status!='OK':return [],status
-        rows=extract_archive(source,task,day,rec['url'])
+        rows=eligible_rows(extract_archive(source,task,day,rec['url']),rec,day)
         return rows,'OK' if rows else 'EMPTY_OR_WRONG_DATE'
+    elif task['source']=='artifact_json':
+        rows=extract_published(task,day,rec,loader=get_child_json(rec,task,out))
+        for row in rows:row['source']='IMMUTABLE_PAPER_ARTIFACT'
+        rows=eligible_rows(rows,rec,day)
+        return rows,'OK' if rows else 'NO_VERIFIED_NEW_PREOFF_ROWS'
     else:
-        rows=extract_published(task,day,rec)
-        return rows,'OK' if rows else 'EMPTY_OR_WRONG_DATE'
+        raise RuntimeError('Live source disabled for standalone audit')
 
 def validate_rows(rows,day):
     seen=set()
@@ -345,7 +376,7 @@ def run(args):
         print(json.dumps({**data,'groups':[{k:v for k,v in z.items() if k!='inputs'} for z in data['groups']]},indent=2));return
     recovery=args.command=='reconcile'
     records=existing_runs(day,args.since) if recovery else dispatch(day)
-    deadline=dt.datetime.combine(dt.date.fromisoformat(day),dt.time(9,45),ZONE).astimezone(dt.timezone.utc)
+    deadline=now_utc()+dt.timedelta(hours=4,minutes=45)
     if now_utc()>=deadline:
         print('STAGE147_LATE_MANUAL_RUN: deadline already passed; do not claim before 10AM',flush=True)
     # Start after dispatch, poll run records and fail closed on missing artifacts.
@@ -394,7 +425,8 @@ def run(args):
                    'coverage_percent':round(100*bymodel[m]/card['races'],1) if card['races'] else 0} 
               for task in ENABLED for m in task['models']}
     manifest={'version':1,'date':day,'generated_at':now_utc().isoformat(),
-      'deadline':'09:45 Europe/Dublin','before_deadline':finished_before_deadline,
+      'deadline':deadline.isoformat(),'before_deadline':finished_before_deadline,
+      'combined_publication_run_id':os.environ.get('COMBINED_PUBLICATION_RUN_ID',''),
       'status':'CONNECTED_MODELS_HAVE_SELECTIONS' if healthy and finished_before_deadline else 'INCOMPLETE_CHECK_REQUIRED',
       'controller_mode':'RECONCILE_EXISTING_ONLY' if recovery else 'DISPATCH_NEW',
       'prediction_times_are_not_normalized_to_deadline':True,
@@ -412,9 +444,9 @@ def run(args):
 def rec_ok(r):return r.get('output_status')=='OK'
 
 def self_test():
-    assert len(ENABLED)==10
-    assert sum(len(z['models']) for z in ENABLED)==19
-    assert date_dublin() and '2026' in previous_day_test()
+    assert len(ENABLED)==11
+    assert sum(len(z['models']) for z in ENABLED)==20
+    assert date_dublin() and previous_day_test()=='2026-11-16'
     assert normalize('D(c)')=='DC'
     x=[{'date':'2026-11-17','model':'G4_SPECIALIST','course':'Wolverhampton','race_id':'abc',
        'off_utc':'17:00','rank':'1','horse':'Example','win_probability':'.33'}]
