@@ -1,0 +1,149 @@
+name: Stage286 - December matched-cohort comparison and certification audit
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage286-december-matched-cohort.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage286-december-matched-cohort
+  cancel-in-progress: false
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: f79181e156df605aa6f02efe477e313ca911944e
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore verified settled selections only
+        run: |
+          set -euo pipefail
+          mkdir -p stage286-sealed stage286-input stage286-private stage286-output
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16469342397" | jq -e '.expired==false and .digest=="sha256:9b27771a5d481a318820e0d1836343982b8dbaf5379593a6520fcb90ba6ee3eb" and .workflow_run.id==48675251673' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16469342397/zip" > stage286-sealed/archive.zip
+          echo "9b27771a5d481a318820e0d1836343982b8dbaf5379593a6520fcb90ba6ee3eb  stage286-sealed/archive.zip" | sha256sum --check
+          unzip -q stage286-sealed/archive.zip -d stage286-sealed
+          rm stage286-sealed/archive.zip
+          (cd stage286-sealed && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage286-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt stage286-sealed/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage286-input
+      - name: Calculate fair comparisons on exact same race IDs and record scope and calibration gaps
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import collections as C,csv,hashlib,itertools,json,math,pathlib as P
+          inp=P.Path("stage286-input");out=P.Path("stage286-private");pub=P.Path("stage286-output")
+          def sha(p):
+              with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          receipt=json.loads(P.Path("stage286-sealed/receipt.json").read_text())
+          assert receipt["settled_selection_rows"]==243436 and receipt["starters_sp_coverage_pct"]==100
+          assert {p.name:sha(p) for p in inp.iterdir()}==receipt["files"]
+          rows=json.loads((inp/"settled-selections.json").read_text())
+          assert len(rows)==243436
+          models=C.defaultdict(dict);meta={};probs=C.Counter();napnb=C.Counter()
+          for r in rows:
+              model=r["model"];rid=r["race_id"];rank=r["rank"]
+              pair=models[model].setdefault(rid,{})
+              assert rank not in pair and r["sp"]>1 and math.isfinite(r["pnl"])
+              pair[rank]=r
+              m=tuple(str(r.get(k) or "unknown") for k in ("date","discipline","race_type","region","going"))
+              if rid in meta:assert meta[rid]==m
+              else:meta[rid]=m
+              p=r.get("win_probability")
+              probs[model,"non_null" if p is not None else "null"]+=1
+              for k in ("nap","nb","nap_nb","selection_label","nap_qualified","nb_qualified"):
+                  if r.get(k) is not None:napnb[model,k]+=1
+          assert len(models)==52 and len(meta)==2914
+          assert all(set(v)=={1,2} for g in models.values() for v in g.values())
+          equiv=json.loads((inp/"ranking-equivalence.json").read_text())
+          assert len(equiv)==51 and sorted(sum(equiv,[]))==sorted(models)
+          representatives=sorted(min(g) for g in equiv)
+          # Retain exact observed equivalents as aliases, without assuming
+          # algorithm or future predictions are identical.
+          scope=[]
+          for model,g in sorted(models.items()):
+              n=len(g)
+              scope.append({"model":model,"races":n,"selection_rows":2*n,"date_min":min(meta[r][0] for r in g),"date_max":max(meta[r][0] for r in g),"coverage_of_rules_cohort_pct":100*n/len(meta),"by_year":dict(C.Counter(meta[r][0][:4] for r in g)),"by_discipline":dict(C.Counter(meta[r][1] for r in g)),"by_race_type":dict(C.Counter(meta[r][2] for r in g)),"by_region":dict(C.Counter(meta[r][3] for r in g)),"probability_rows_non_null":probs[model,"non_null"],"probability_rows_null":probs[model,"null"],"nap_nb_fields":{k:v for (m,k),v in napnb.items() if m==model}})
+          (out/"model-scope-and-calibration-audit.json").write_text(json.dumps(scope,indent=2))
+          keys=("dimension","category","model_a","model_b","rank","common_races","a_wins","b_wins","a_sr_pct","b_sr_pct","a_roi_pct","b_roi_pct","roi_difference_pp","sr_difference_pp","same_selection_count","low_sample")
+          total=0;zero=0;matched_pairs=0;min_common=2914;max_common=0
+          with (out/"pairwise-matched-performance.csv").open("w",newline="",encoding="utf-8") as f:
+              w=csv.writer(f);w.writerow(keys)
+              for a,b in itertools.combinations(representatives,2):
+                  ga,gb=models[a],models[b]
+                  common=sorted(ga.keys()&gb.keys())
+                  if not common:zero+=1;continue
+                  matched_pairs+=1;min_common=min(min_common,len(common));max_common=max(max_common,len(common))
+                  cohorts=C.defaultdict(list)
+                  for rid in common:
+                      d,disc,typ,reg,going=meta[rid]
+                      for dim,val in (("overall","all"),("year",d[:4]),("discipline",disc),("race_type",typ),("region",reg),("going",going),("year_race_type",d[:4]+":"+typ)):
+                          cohorts[dim,val].append(rid)
+                  for (dim,val),ids in sorted(cohorts.items()):
+                      n=len(ids)
+                      for rank in (1,2):
+                          aa=[ga[r][rank] for r in ids];bb=[gb[r][rank] for r in ids]
+                          aw=sum(x["win"] for x in aa);bw=sum(x["win"] for x in bb)
+                          ar=100*math.fsum(x["pnl"] for x in aa)/n;br=100*math.fsum(x["pnl"] for x in bb)/n
+                          asr=100*aw/n;bsr=100*bw/n
+                          same=sum(x["horse_key"]==y["horse_key"] for x,y in zip(aa,bb))
+                          w.writerow((dim,val,a,b,rank,n,aw,bw,asr,bsr,ar,br,ar-br,asr-bsr,same,n<30))
+                          total+=1
+          # Full-cohort summaries per race type; retain sample counts and label
+          # as different cohorts where eligibility differs.
+          with (out/"model-race-type-cohorts.csv").open("w",newline="",encoding="utf-8") as f:
+              w=csv.writer(f);w.writerow(("model","race_type","year","races","rank1_wins","rank2_wins","either_rank_wins","rank1_sr_pct","rank2_sr_pct","either_rank_sr_pct","rank1_roi_pct","rank2_roi_pct","low_sample"))
+              for model,g in sorted(models.items()):
+                  buckets=C.defaultdict(list)
+                  for rid,p in g.items():
+                      year=meta[rid][0][:4];typ=meta[rid][2]
+                      for y in (year,"all"):buckets[typ,y].append(p)
+                  for (typ,y),rr in sorted(buckets.items()):
+                      n=len(rr);a=sum(p[1]["win"] for p in rr);b=sum(p[2]["win"] for p in rr);e=sum(p[1]["win"] or p[2]["win"] for p in rr)
+                      w.writerow((model,typ,y,n,a,b,e,100*a/n,100*b/n,100*e/n,100*math.fsum(p[1]["pnl"] for p in rr)/n,100*math.fsum(p[2]["pnl"] for p in rr)/n,n<30))
+          report={"status":"MATCHED_COHORT_COMPARISONS_PROVISIONAL","source_run":48675251673,"model_variants":len(models),"observed_ranking_cohorts":len(representatives),"matched_model_pairs":matched_pairs,"pairs_without_overlap":zero,"comparison_rows":total,"common_race_count_range":[min_common,max_common],"settled_selection_rows":len(rows),"sp_coverage_pct":100,"probability_rows_present":sum(v for (m,k),v in probs.items() if k=="non_null"),"probability_rows_missing":sum(v for (m,k),v in probs.items() if k=="null"),"nap_nb_fields_present":sum(napnb.values()),"limitations":["All comparisons on same race IDs; native model scope retained. Low-sample flag below 30 races is descriptive only, not a significance threshold. No new calibration or NAP/NB invented. Original model eligibility inventory and remaining independent validation gates require completion. No prospective performance claim, no production changes."],"files":{p.name:sha(p) for p in out.iterdir()}}
+          (pub/"receipt.json").write_text(json.dumps(report,indent=2))
+          print("STAGE286_RECEIPT",json.dumps(report),flush=True)
+          PY
+      - name: Encrypt and preserve provisional analysis
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage286-gnupg"
+          tar -C stage286-private -czf - . | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 --output stage286-output/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          (cd stage286-output && sha256sum receipt.json state.tar.gz.gpg > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage286-matched-cohort-${{ github.run_id }}
+          path: stage286-output/
+          retention-days: 90
+      - name: Verify durable analysis
+        run: |
+          set -euo pipefail
+          mkdir -p stage286-check stage286-restored
+          for delay in 0 3 6 12 24 48; do
+            sleep "$delay"
+            if gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "stage286-december-settlement-$GITHUB_RUN_ID" --dir stage286-check; then break; fi
+          done
+          (cd stage286-check && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage286-gnupg"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt stage286-check/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage286-restored
+          python - <<'PY'
+          import hashlib,json,pathlib as P
+          r=json.loads(P.Path("stage286-check/receipt.json").read_text())
+          assert {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in P.Path("stage286-restored").iterdir()}==r["files"]
+          print("STAGE286_DURABLE_READBACK_PASS",flush=True)
+          PY
+      - name: Clean private files
+        if: always()
+        run: rm -rf stage286-input stage286-sealed stage286-private stage286-restored "$RUNNER_TEMP/stage286-gnupg"
