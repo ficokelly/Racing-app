@@ -1,0 +1,178 @@
+name: Stage252 Thursday - Exact Freddie Fleetfoot HPR repair
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage252-thursday-hpr-repair.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage252-thursday-final-inputs
+  cancel-in-progress: false
+jobs:
+  recover:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      TARGET_DAY: '2026-12-10'
+      ASKED_DATE: '2026-12-10'
+      RESULT_DAY: '2026-12-09'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Authenticate exact prior integrated checkpoint
+        run: |
+          set -euo pipefail
+          today=$(TZ=Europe/Dublin date +%F)
+          [[ "$today" == 2026-12-09 || "$today" == 2026-12-10 ]]
+          w=stage239-work
+          mkdir -p "$w"/{sealed,restored,evidence,prior} stage239-output
+          trap 'echo "::error::Checkpoint setup failed at line $LINENO"' ERR
+          run=48420937995
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e --arg repo "$GITHUB_REPOSITORY" '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .head_repository.full_name==$repo and .path==".github/workflows/stage252-thursday-final-inputs.yml"' >/dev/null
+          timeout 60s gh run download "$run" --repo "$GITHUB_REPOSITORY" --name stage252-thursday-final-inputs-2026-12-10 --dir "$w/prior"
+          jq -e '(.source_run|tonumber)==48420937995 and (.artifact_id|tonumber)==16343302354 and (.artifact_digest|sub("^sha256:";""))=="e72e10f9c7c7f50438da7ddc177a94a20f0377e375f674f170f8ce66635e510c" and .status=="ENCRYPTED_ACTIONS_ARTIFACT_SAVED"' "$w/prior/checkpoint-receipt.json" >/dev/null || { echo "::error::Checkpoint receipt identity or digest mismatch"; exit 1; }
+          echo PINNED_RECEIPT_VERIFIED
+          jq -e '.target=="2026-12-10" and .unique_gap_horses==0 and .wednesday_results=="VERIFIED_AND_INTEGRATED" and .hpr.gaps==1 and .final_live_census_required==false' "$w/prior/summary.json" >/dev/null || { echo "::error::Prior summary gate mismatch"; exit 1; }
+          echo PRIOR_SUMMARY_VERIFIED
+          cp "$w/prior/checkpoint-manifest.json" "$w/evidence/manifest.json"
+          cp "$w/prior/checkpoint-receipt.json" "$w/checkpoint-input-receipt.json"
+          pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7' 'beautifulsoup4>=4.12,<5'
+          python -m py_compile scripts/stage239_trial_hpr.py
+          python -m scripts.stage251_hpr_regression
+          echo HPR_PREFLIGHT_PASSED_BEFORE_RESTORE
+      - name: Restore encrypted history checkpoint (HPR unchanged)
+        timeout-minutes: 30
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          w=stage239-work
+          aid=$(jq -er '.artifact_id' "$w/checkpoint-input-receipt.json")
+          expected=$(jq -er '.artifact_digest' "$w/checkpoint-input-receipt.json" | sed 's/^sha256://')
+          source=$(jq -er '.source_run' "$w/checkpoint-input-receipt.json")
+          timeout 30s gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" > "$w/artifact-meta.json"
+          jq -e --arg sha "sha256:$expected" --argjson source "$source" '.expired==false and .digest==$sha and .workflow_run.id==$source' "$w/artifact-meta.json" >/dev/null
+          timeout --kill-after=5s 1500s curl --fail --location --show-error --progress-bar --connect-timeout 15 --max-time 1100 --speed-time 45 --speed-limit 32768 --retry 1 --retry-all-errors --retry-delay 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$w/sealed.zip.part" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          mv "$w/sealed.zip.part" "$w/sealed.zip"
+          echo "$expected  $w/sealed.zip" | sha256sum --check
+          unzip -q "$w/sealed.zip" -d "$w/sealed";rm "$w/sealed.zip"
+          (cd "$w/sealed" && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage248-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          cat "$w"/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$w/restored"
+          rm -rf "$w/sealed"
+      - name: Replay only exact outstanding HPR career
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import inspect,json,shutil,sqlite3
+          from scripts import stage248_form_hpr as R
+          T=R.T;m=R.restore();ev=R.evidence()
+          p=R.W/"prior";old=T.read(p/"hpr-review.json");s=T.read(p/"summary.json")
+          gaps=[r for r in old if r["status"]=="HPR_GAP"]
+          ids={r["horse_id"] for r in gaps};assert ids=={"hrs_29212582"}
+          index=T.read(R.DB/"stage248-monthly-source-index.json")
+          ident=index["tuesday_identities"]
+          # Exact identities already sealed in the final declaration index.
+          active=[dict(horse_id=hid,horse=ident[hid][0],sire=ident[hid][1],dam=ident[hid][2]) for hid in sorted(ids)]
+          reviews={v:[dict(horse_id=r["horse_id"],status="VERIFIED_RULES_HISTORY",eligible_latest=r["expected"]) for r in gaps] for v in T.VIEWS}
+          R.H.eligible_ref=T.eligible_ref
+          R.H.evidence=lambda:ev
+          src=inspect.getsource(R.rate)
+          start=src.index('    ledger=W/"hpr-start.sqlite"; restore_live=')
+          end=src.index('    old=C.defaultdict(list);',start)
+          src=src[:start]+'    ledger=W/"hpr-start.sqlite"\n    assert CAND.is_file() and T.sha(CAND)==_sealed_hpr_sha\n    shutil.copy2(CAND,ledger)\n'+src[end:]
+          ns=dict(R.__dict__,_sealed_hpr_sha=m["candidate_hpr_sha256"])
+          exec(compile(src,"<sealed-targeted-hpr>","exec"),ns)
+          result=ns["rate"](active,reviews,{},ev,m)
+          new=T.read(R.OUT/"hpr-review.json")
+          assert {r["horse_id"] for r in new}==ids
+          for row in new:print("EXACT_TARGETED_HPR_READBACK",json.dumps(row),flush=True)
+          print("TARGETED_HPR_REPAIR",json.dumps(result),flush=True)
+          assert result["gaps"]==0 and result["verified"]==1,"EXACT_HPR_GAPS_REMAIN"
+          for f in p.iterdir():
+              if f.is_file() and f.name not in ("hpr-review.json","summary.json","hpr-state.json","held-race-inputs.json","hpr-applicable-race-plan.json","checkpoint-manifest.json","checkpoint-receipt.json"):shutil.copy2(f,R.OUT/f.name)
+          rows=[r for r in old if r["horse_id"] not in ids]+new
+          assert len(rows)==15 and all(r["status"]=="VERIFIED" for r in rows)
+          T.dump(R.OUT/"hpr-review.json",rows)
+          plan=T.read(p/"hpr-applicable-race-plan.json")
+          for r in plan:
+              if r["status"]=="HPR_FIELD_HELD":
+                  assert set(r["gap_horse_ids"])==ids
+                  r.update(status="HPR_VERIFIED_FIELD",verified=r["runners"],gaps=0,gap_horse_ids=[])
+          assert all(r["status"] in ("HPR_VERIFIED_FIELD","HPR_NOT_REQUIRED","OFF_OR_VOID") for r in plan)
+          T.dump(R.OUT/"hpr-applicable-race-plan.json",plan);T.dump(R.OUT/"held-race-inputs.json",[])
+          hpr={**s["hpr"],"status":"HPR_VERIFIED_SCOPE","verified":15,"gaps":0,"targeted_repair":result}
+          T.dump(R.OUT/"hpr-state.json",hpr)
+          s.update(status="FINAL_FORM_AND_APPLICABLE_HPR_VERIFIED",hpr=hpr,score_ready=True,held_races=0,independently_ready_races=sum(r["status"] in ("HPR_VERIFIED_FIELD","HPR_NOT_REQUIRED") for r in plan),hpr_repair_source_run=48420937995)
+          T.dump(R.OUT/"summary.json",s)
+          for v in T.VIEWS:
+              assert T.sha(R.DB/v/"candidate.sqlite")==m["views"][v]["database_sha256"]
+              assert T.sha(R.DB/v/"candidate-reference.csv")==m["views"][v]["reference_sha256"]
+          m["candidate_hpr_sha256"]=T.sha(R.CAND)
+          T.dump(R.DB/"manifest.json",m);T.dump(R.OUT/"checkpoint-manifest.json",m)
+          print("FULL_HPR_VERIFIED",json.dumps(hpr),flush=True)
+          PY
+      - name: Encrypt and validate reusable private checkpoint
+        timeout-minutes: 16
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          w=stage239-work;mkdir -p "$w/sealed"
+          export GNUPGHOME="$RUNNER_TEMP/stage248-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          tar -C "$w/restored" -cf - . | gzip -1 > "$w/history.tar.gz"
+          expected=$(sha256sum "$w/history.tar.gz" | cut -d' ' -f1)
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --cipher-algo AES256 --s2k-mode 3 --s2k-digest-algo SHA512 --compress-algo none --output "$w/history.tar.gz.gpg" --symmetric "$w/history.tar.gz" 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          actual=$(gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$w/history.tar.gz.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE" | sha256sum | cut -d' ' -f1)
+          test "$expected" = "$actual"
+          split -b 900M -d -a 3 "$w/history.tar.gz.gpg" "$w/sealed/history.tar.gz.gpg.part-"
+          (cd "$w/sealed" && sha256sum history.tar.gz.gpg.part-* > SHA256SUMS)
+          rm -f "$w/history.tar.gz" "$w/history.tar.gz.gpg"
+      - name: Upload encrypted checkpoint
+        id: sealed
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage252-thursday-hpr-repair-sealed-${{ github.run_id }}
+          path: |
+            stage239-work/sealed/history.tar.gz.gpg.part-*
+            stage239-work/sealed/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - name: Record checkpoint receipt
+        if: steps.sealed.outcome == 'success'
+        env:
+          SEALED_ID: ${{ steps.sealed.outputs.artifact-id }}
+          SEALED_DIGEST: ${{ steps.sealed.outputs.artifact-digest }}
+        run: |
+          python - <<'PY'
+          import json,os,pathlib as P
+          r={'status':'ENCRYPTED_ACTIONS_ARTIFACT_SAVED','source_run':int(os.environ['GITHUB_RUN_ID']),'artifact_id':int(os.environ['SEALED_ID']),'artifact_digest':os.environ['SEALED_DIGEST'],'production_changed':False}
+          P.Path('stage239-output/checkpoint-receipt.json').write_text(json.dumps(r,indent=2))
+          PY
+      - name: Persist recovery readback
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage252-thursday-hpr-repair-2026-12-10
+          path: stage239-output/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Remove restored private datasets
+        if: always()
+        run: rm -rf stage239-work "$RUNNER_TEMP/stage248-gnupg"
