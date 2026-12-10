@@ -1,0 +1,289 @@
+name: Stage259 - December Stage30 ABC pilot and parallel adapter audit
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage259-december-abc-pilot.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage259-december-abc-pilot
+  cancel-in-progress: false
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_RUN: '48500430558'
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 9aa7d3f06deaadaa66fc74fd599ddef08521e927
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Pin existing verified source and validate code prerequisites
+        run: |
+          set -euo pipefail
+          mkdir -p stage239-work/{prior,evidence,restored,sealed} research253
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" | jq -e '.status=="completed" and .conclusion=="success" and .path==".github/workflows/stage252-thursday-hpr-repair.yml"' >/dev/null
+          gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name stage252-thursday-hpr-repair-2026-12-10 --dir stage239-work/prior
+          jq -e '.target_exclusive=="2026-12-10" and .production_changed==false and .views.shared.through=="2026-12-09"' stage239-work/prior/checkpoint-manifest.json >/dev/null
+          jq -e --argjson r "$SOURCE_RUN" '.source_run==$r and .status=="ENCRYPTED_ACTIONS_ARTIFACT_SAVED" and .artifact_id>0' stage239-work/prior/checkpoint-receipt.json >/dev/null
+          cp stage239-work/prior/checkpoint-receipt.json stage239-work/checkpoint-input-receipt.json
+          pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2
+          python -m py_compile scripts/stage30_gap_aware_abcd.py scripts/stage38_model_dz_live.py scripts/rules_race_scope.py
+          python scripts/stage30_gap_aware_abcd.py --self-test
+          python scripts/stage38_model_dz_live.py self-test
+          python scripts/rules_race_scope.py
+          echo STATIC_BASELINE_TESTS_PASSED
+      - name: Restore pinned encrypted archive (no HPR calculation)
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          w=stage239-work
+          aid=$(jq -er '.artifact_id' "$w/checkpoint-input-receipt.json")
+          expected=$(jq -er '.artifact_digest' "$w/checkpoint-input-receipt.json" | sed 's/^sha256://')
+          source=$(jq -er '.source_run' "$w/checkpoint-input-receipt.json")
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" > "$w/artifact-meta.json"
+          jq -e --arg sha "sha256:$expected" --argjson source "$source" '.expired==false and .digest==$sha and .workflow_run.id==$source' "$w/artifact-meta.json" >/dev/null
+          curl --fail --location --show-error --progress-bar --connect-timeout 15 --retry 1 --retry-all-errors --retry-delay 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$w/sealed.zip.part" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          mv "$w/sealed.zip.part" "$w/sealed.zip"
+          echo "$expected  $w/sealed.zip" | sha256sum --check
+          unzip -q "$w/sealed.zip" -d "$w/sealed";rm "$w/sealed.zip"
+          (cd "$w/sealed" && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage248-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          cat "$w"/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$w/restored"
+          rm -rf "$w/sealed"
+      - name: Verify completed source preflight
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/48519905460" | jq -e '.conclusion=="success"' >/dev/null
+      - name: Independent Stage30 ABC historical scoring pilot
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/stage259.py" <<'PY'
+          import collections as C,csv,hashlib,json,math,os,pathlib as P,sqlite3,time,traceback
+          import numpy as np
+          from scripts.rules_race_scope import classify,RULES
+          import stage30_gap_aware_abcd as OLD
+          import stage38_model_dz_live as L
+          root=P.Path("stage239-work/restored")
+          db=root/"shared/candidate.sqlite";ref=root/"shared/candidate-reference.csv"
+          manifest=json.loads(P.Path("stage239-work/prior/checkpoint-manifest.json").read_text())
+          def sha(p):
+              with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          assert json.loads((root/"manifest.json").read_text())==manifest
+          assert sha(db)==manifest["views"]["shared"]["database_sha256"]
+          assert sha(ref)==manifest["views"]["shared"]["reference_sha256"]
+          archive=json.loads(P.Path("reports/stage30/stage30-summary.json").read_text())
+          assert archive["learning_years"]==[2023,2024] and archive["test_year"]==2025
+          assert archive["named_event_map"]["status"]=="unrecognised_format"
+          conf={m:archive["model_results"][m] for m in "ABC"}
+          weights={}
+          for m,c in conf.items():
+              label=c["chosen_combination"]
+              assert label.split("-")[0]==m
+              w=OLD.candidates(m)[int(label.split("-")[1])]
+              assert len(w)==9 and all(abs(float(v)*100-c["weights_pct"][k])<=.0051 for v,k in zip(w,(*OLD.METRICS,"Comparable-race trend")))
+              weights[m]=w
+          def predict(r,m):
+              w=weights[m].copy()
+              w[4 if r["kind"]=="jumps" else 7]=0
+              w=w/max(1e-8,float(w.sum()))
+              scores=r["x"]@w
+              return scores,np.argsort(-scores,kind="stable")
+          target={};known={}
+          with ref.open(encoding="utf-8-sig",newline="") as f:
+              for r in csv.DictReader(f):
+                  rid=str(r["stage2_race_id"]);d=r["date"]
+                  if "2026-12-01"<=d<="2026-12-09" or d in ("2023-12-09","2024-12-01","2025-12-01"):
+                      val=(d,r["region_scope"],classify(r["race_type"],r["race_name"],r["region_scope"]),r["race_name"],r["race_type"])
+                      if rid in known and known[rid]!=val:known[rid]=None
+                      elif rid not in known:known[rid]=val
+          for rid,r in known.items():
+              if r and r[2]==RULES:target[rid]=r
+          out=P.Path("research259-private");out.mkdir(exist_ok=True)
+          pub=P.Path("research259");pub.mkdir(exist_ok=True)
+          history=L.LivePast({})
+          counts=C.Counter();results=[];errors=[];t0=time.monotonic();state_error=False
+          fingerprint=hashlib.sha256(json.dumps({"db":sha(db),"ref":sha(ref),"model":conf,"stage30":sha(P.Path("scripts/stage30_gap_aware_abcd.py")),"stage38":sha(P.Path("scripts/stage38_model_dz_live.py"))},sort_keys=True).encode()).hexdigest()
+          def emit(day,rows,fail):
+              if not rows and not fail:return
+              payload={"date":day,"fingerprint":fingerprint,"rows":rows,"errors":fail}
+              p=out/(day+".json");tmp=p.with_suffix(".tmp")
+              tmp.write_text(json.dumps(payload,sort_keys=True,allow_nan=False));tmp.replace(p)
+              assert json.loads(p.read_text())==payload
+              print("ABC_PILOT_DAY_SAVED",json.dumps({"date":day,"rows":len(rows),"errors":len(fail),"sha256":sha(p)}),flush=True)
+          def score(g):
+              rid=str(g[0][0]);day=g[0][1]
+              if rid not in target:return
+              counts["attempted"]+=1
+              try:
+                  # Keep all native confirmed starters, including known nonfinishers.
+                  starters=[x for x in g if OLD.started(x)]
+                  if len(starters)<2:raise ValueError("insufficient confirmed starters")
+                  winners=[i for i,x in enumerate(starters) if x[12]==1]
+                  if not winners:raise ValueError("no verified winner")
+                  # Score only result-blinded rows; do not make past results or SP available to scorer.
+                  cards=[tuple(list(x[:12])+[None,"declared"]+list(x[14:20])+[None,x[21],None]) for x in starters]
+                  masked=history.score(cards,live=True)
+                  assert masked is not None and masked["winning_index"] is None
+                  assert masked["horse"]==[x[9] for x in starters] and np.isfinite(masked["x"]).all()
+                  raw=None
+                  if len(winners)==1:
+                      raw=history.score(g,live=True)
+                      assert raw is not None and np.array_equal(masked["x"],raw["x"])
+                      if day[:4] in ("2023","2024","2025"):
+                          original=OLD.Past.score(history,g)
+                          assert original is not None and np.array_equal(original["x"],masked["x"])
+                          counts["original_parity"]+=1
+                  for model in "ABC":
+                      try:
+                          scores,order=predict(masked,model)
+                          assert np.isfinite(scores).all()
+                          gap=float(scores[order[0]]-scores[order[1]])
+                          if raw is not None:
+                              native=OLD.prediction([raw],weights[model],model)[0]
+                              assert int(order[0])==native[1] and abs(gap-native[4])<=1e-12
+                              counts["native_parity_"+model]+=1
+                          rows=[]
+                          for rank,i in enumerate(order[:2],1):
+                              i=int(i);x=starters[i];sp=OLD.number(x[20]);sp=sp if sp is not None and math.isfinite(sp) and sp>1 else None
+                              win=i in winners
+                              rows.append({"model":"STAGE30_"+conf[model]["chosen_combination"],"race_id":rid,"date":day,"course":x[2],"race_type":target[rid][4],"race_name":target[rid][3],"region":target[rid][1],"discipline":masked["kind"],"going":x[6],"rank":rank,"horse":x[9],"horse_id":str(x[11]),"score":float(scores[i]),"win_probability":None,"probability_status":"UNVALIDATED_RANKING_ONLY","gap":gap,"gate_qualified":bool(gap>=conf[model]["selection_margin"]),"finish":x[12],"win":win,"sp":sp,"pnl":None if sp is None else (sp/len(winners)-1 if win else -1)})
+                          results.extend(rows);counts["scored_"+model]+=1
+                      except Exception as e:
+                          errors.append({"race_id":rid,"date":day,"model":model,"error":str(e),"traceback":traceback.format_exc()});counts["race_errors"]+=1
+              except Exception as e:
+                  errors.append({"race_id":rid,"date":day,"error":str(e),"type":type(e).__name__,"traceback":traceback.format_exc()})
+                  counts["race_errors"]+=1
+          def update(g):
+              # Existing D historical state recipe. A state exception is systemic; never resume with corrupt state.
+              if OLD.track(g[0][2]) in OLD.TRACKS:history.update(g)
+          def finish_day(day,pending):
+              if day is None:return
+              a=len(results);b=len(errors)
+              for g in pending:score(g)
+              emit(day,results[a:],errors[b:])
+              for g in pending:update(g)
+              if day in {"2025-12-01","2026-11-30"} or day.startswith("2026-12"):
+                  print("ABC_PILOT_PROGRESS",json.dumps({"date":day,"elapsed":round(time.monotonic()-t0,1),"counts":dict(counts)}),flush=True)
+          sql="""SELECT r.id,r.race_date,r.course,r.race_type,r.surface,r.distance_f,r.going,r.race_class,
+          u.horse_name_norm,u.horse_name,u.horse_country,u.horse_source_id,u.finish_pos,u.outcome,
+          u.trainer,u.jockey,u.official_rating,u.age,u.sire,u.dam,u.sp_decimal,u.draw,u.race_comment
+          FROM historical_races r JOIN historical_runs u ON u.race_id=r.id
+          WHERE r.race_date <= ? ORDER BY r.race_date,r.id"""
+          with sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True) as c:
+              pending=[];group=[];day=None;rid=None
+              for row in c.execute(sql,("2026-12-09",)):
+                  if day is not None and row[1]!=day:
+                      if group:pending.append(group)
+                      finish_day(day,pending);group=[];pending=[];rid=None
+                  if group and row[0]!=rid:pending.append(group);group=[]
+                  group.append(row);rid=row[0];day=row[1];counts["source_rows"]+=1
+                  if counts["source_rows"]%500000==0:print("ABC_PILOT_WARMUP",counts["source_rows"],day,round(time.monotonic()-t0,1),flush=True)
+              if group:pending.append(group)
+              finish_day(day,pending)
+          assert counts["original_parity"]>0 and all(counts["scored_"+m]>0 for m in "ABC")
+          assert len(results)==2*sum(counts["scored_"+m] for m in "ABC")
+          assert len({(x["model"],x["race_id"],x["rank"]) for x in results})==len(results)
+          # Re-read actual saved checkpoints, prove completeness and per-race uniqueness.
+          saved=[];failed=[]
+          for p in sorted(out.glob("*.json")):
+              z=json.loads(p.read_text());assert z["fingerprint"]==fingerprint
+              saved.extend(z["rows"]);failed.extend(z["errors"])
+          assert saved==results and failed==errors
+          receipt={"status":"ABC_REAL_PILOT_COMPLETE_WITH_GAPS" if errors else "ABC_REAL_PILOT_COMPLETE","models":list(conf),"fingerprint":fingerprint,"counts":dict(counts),"scope_targets":len(target),"target_2026":sum(v[0].startswith("2026") for v in target.values()),"seconds":round(time.monotonic()-t0,2),"files":{p.name:sha(p) for p in sorted(out.glob("*.json"))},"limitations":["Stage30 A/B/C challengers only, not the legacy A/B/C engines. 2023/24 in-sample; 2025/26 retrospective. Probability calibration, NAP/NB and durable interruption pending.","Target scopes from verified reference; legacy warmup follows original UK/IE track policy. Actual final starter fields, not archived preoff cards. No raw history output in public artifacts."]}
+          (pub/"pilot-receipt.json").write_text(json.dumps(receipt,indent=2))
+          print("ABC_PILOT_RECEIPT",json.dumps(receipt),flush=True)
+          PY
+          python -m py_compile "$RUNNER_TEMP/stage259.py"
+          python -u "$RUNNER_TEMP/stage259.py"
+      - name: Encrypt and preserve any completed pilot checkpoints
+        if: always()
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          mkdir -p research259
+          if test -d research259-private && find research259-private -name '*.json' -print -quit | grep -q .; then
+            test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+            export GNUPGHOME="$RUNNER_TEMP/stage259-gnupg"
+            mkdir -p -m 700 "$GNUPGHOME"
+            tar -C research259-private -czf - . | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 --output research259/abc-pilot.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          fi
+          (cd research259 && find . -maxdepth 1 -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage259-abc-pilot-${{ github.run_id }}
+          path: research259/
+          retention-days: 90
+          if-no-files-found: error
+      - name: Remove private data
+        if: always()
+        run: rm -rf stage239-work research259-private "$RUNNER_TEMP/stage259-gnupg" "$RUNNER_TEMP/stage248-gnupg"
+  inventory:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 9aa7d3f06deaadaa66fc74fd599ddef08521e927
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Inventory exact historical adapter candidates and transitive local imports
+        run: |
+          set -euo pipefail
+          mkdir -p research259-inventory
+          python - <<'PY'
+          import ast,collections as C,hashlib,json,pathlib as P,re
+          root=P.Path("scripts")
+          files={p.stem:p for p in root.glob("*.py")}
+          stages={49,50,51,52,60,61,101,137,140,141,142,143,144,145,146,149,196,242,*range(174,190)}
+          records=[]
+          for name,p in sorted(files.items()):
+              m=re.search(r"stage(\d+)",name,re.I)
+              if not m or int(m.group(1)) not in stages:continue
+              visited=set();imports=set();markers=[];errors=[]
+              def visit(q):
+                  if q in visited:return
+                  visited.add(q)
+                  try:
+                      src=q.read_text();tree=ast.parse(src);compile(tree,str(q),"exec")
+                  except Exception as exc:
+                      errors.append({"path":str(q),"error":repr(exc)});return
+                  for n in ast.walk(tree):
+                      if isinstance(n,ast.Import):names=[a.name for a in n.names]
+                      elif isinstance(n,ast.ImportFrom):names=[n.module or ""]
+                      else:continue
+                      for item in names:
+                          imports.add(item)
+                          key=item.rsplit(".",1)[-1]
+                          if key in files:visit(files[key])
+                  for i,line in enumerate(src.splitlines(),1):
+                      if re.search(r"\bhpr\b|hpr_|_hpr|v3\.1|shared.v0",line,re.I):
+                          markers.append({"path":str(q),"line":i,"text":line.strip()[:200]})
+              visit(p)
+              records.append({"path":str(p),"stage":int(m.group(1)),"sha256":hashlib.sha256(p.read_bytes()).hexdigest(),"transitive_local_files":sorted(map(str,visited)),"imports":sorted(imports),"hpr_markers":markers,"compile_errors":errors,"status":"REVIEW_REQUIRED"})
+          out={"status":"STATIC_CANDIDATE_INVENTORY_ONLY","records":records,"limitations":["Text markers and transitive imports do not prove exact model eligibility; dynamic dependencies and trained features require further review. No models executed by this job."]}
+          P.Path("research259-inventory/inventory.json").write_text(json.dumps(out,indent=2))
+          print("STAGE259_INVENTORY",json.dumps(C.Counter(str(r["stage"]) for r in records)),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage259-adapter-inventory-${{ github.run_id }}
+          path: research259-inventory/
+          retention-days: 90
