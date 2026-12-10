@@ -1,0 +1,296 @@
+name: Stage274 - Three independent non-HPR model replays
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage274-independent-december-models.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage274-independent-december-models
+  cancel-in-progress: false
+jobs:
+  pilot:
+    name: Pilot / ${{ matrix.family }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        family: [STAGE34, STAGE35, STAGE138]
+    env:
+      FAMILY: ${{ matrix.family }}
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_RUN: '48500430558'
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 9aa7d3f06deaadaa66fc74fd599ddef08521e927
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Pin existing verified source and validate code prerequisites
+        run: |
+          set -euo pipefail
+          mkdir -p stage239-work/{prior,evidence,restored,sealed} research253
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" | jq -e '.status=="completed" and .conclusion=="success" and .path==".github/workflows/stage252-thursday-hpr-repair.yml"' >/dev/null
+          gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name stage252-thursday-hpr-repair-2026-12-10 --dir stage239-work/prior
+          jq -e '.target_exclusive=="2026-12-10" and .production_changed==false and .views.shared.through=="2026-12-09"' stage239-work/prior/checkpoint-manifest.json >/dev/null
+          jq -e --argjson r "$SOURCE_RUN" '.source_run==$r and .status=="ENCRYPTED_ACTIONS_ARTIFACT_SAVED" and .artifact_id>0' stage239-work/prior/checkpoint-receipt.json >/dev/null
+          cp stage239-work/prior/checkpoint-receipt.json stage239-work/checkpoint-input-receipt.json
+          pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2
+          python -m py_compile scripts/stage30_gap_aware_abcd.py scripts/stage38_model_dz_live.py scripts/stage50_model_d2_optimise.py scripts/stage51_model_d2_form_enhancements.py scripts/stage52_race_trends_d2.py
+          python scripts/stage30_gap_aware_abcd.py --self-test
+          python scripts/stage38_model_dz_live.py self-test
+          python scripts/rules_race_scope.py
+          echo STATIC_BASELINE_TESTS_PASSED
+      - name: Restore pinned encrypted archive (no HPR calculation)
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          w=stage239-work
+          aid=$(jq -er '.artifact_id' "$w/checkpoint-input-receipt.json")
+          expected=$(jq -er '.artifact_digest' "$w/checkpoint-input-receipt.json" | sed 's/^sha256://')
+          source=$(jq -er '.source_run' "$w/checkpoint-input-receipt.json")
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" > "$w/artifact-meta.json"
+          jq -e --arg sha "sha256:$expected" --argjson source "$source" '.expired==false and .digest==$sha and .workflow_run.id==$source' "$w/artifact-meta.json" >/dev/null
+          curl --fail --location --show-error --progress-bar --connect-timeout 15 --retry 1 --retry-all-errors --retry-delay 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$w/sealed.zip.part" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          mv "$w/sealed.zip.part" "$w/sealed.zip"
+          echo "$expected  $w/sealed.zip" | sha256sum --check
+          unzip -q "$w/sealed.zip" -d "$w/sealed";rm "$w/sealed.zip"
+          (cd "$w/sealed" && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage248-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          cat "$w"/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$w/restored"
+          rm -rf "$w/sealed"
+      - name: Replay exact frozen independent model family
+        run: |
+          set -euo pipefail
+          mkdir -p research274 research274-private
+          cat > "$RUNNER_TEMP/stage274.py" <<'PY'
+          import collections as C,csv,datetime as dt,gzip,hashlib,inspect,json,math,os,pathlib as P,pickle,sqlite3,textwrap,time
+          import numpy as np
+          import stage30_gap_aware_abcd as D
+          import stage34_model_d_course_research as Q
+          import stage35_model_d_going_5years as G
+          import stage36_model_d_best_chance as B
+          from scripts.rules_race_scope import classify,RULES
+          root=P.Path("stage239-work/restored")
+          db=root/"shared/candidate.sqlite";ref=root/"shared/candidate-reference.csv"
+          manifest=json.loads((root/"manifest.json").read_text())
+          def sha(p):
+              with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          assert sha(db)==manifest["views"]["shared"]["database_sha256"]
+          assert sha(ref)==manifest["views"]["shared"]["reference_sha256"]
+          family=os.environ["FAMILY"];out=P.Path("research274-private");pub=P.Path("research274")
+          def write(p,z):
+              tmp=p.with_suffix(".tmp");tmp.write_text(json.dumps(z,sort_keys=True,allow_nan=False));tmp.replace(p)
+          target={};conflicts=set()
+          with ref.open(encoding="utf-8-sig",newline="") as f:
+              for r in csv.DictReader(f):
+                  date=r["date"]
+                  if not "2023-12-09"<=date<="2026-12-09" or date[5:7]!="12":continue
+                  k=str(r["stage2_race_id"]);v=(date,r["race_name"],r["race_type"],r["region_scope"],classify(r["race_type"],r["race_name"],r["region_scope"]))
+                  if k in target and target[k]!=v:conflicts.add(k)
+                  target[k]=v
+          target={k:v for k,v in target.items() if k not in conflicts and v[-1]==RULES}
+          assert len(target)==2914
+          orig=json.loads(P.Path("reports/stage30/stage30-summary.json").read_text())["model_results"]["D"]
+          assert orig["chosen_combination"]=="D-064-gap14"
+          exact=np.asarray(D.candidates("D")[64],dtype=float);exact/=exact.sum()
+          assert np.allclose([orig["weights_pct"][k] for k in D.METRICS],exact*100,atol=.011)
+          by=C.defaultdict(list);missing={};scored=set()
+          fp=hashlib.sha256(json.dumps({"db":manifest["views"]["shared"]["database_sha256"],"ref":manifest["views"]["shared"]["reference_sha256"],"family":family,"adapter":sha(P.Path(__file__))},sort_keys=True).encode()).hexdigest()
+          if family=="STAGE138":
+              import stage137_frozen_d_race_type_walkforward as S
+              import stage138_integrated_eight_pillars as M
+              import stage108_model_g2 as GG
+              def blocked(*a,**k):raise RuntimeError("HPR state access forbidden")
+              GG.load_recent_hpr=blocked;GG.get_target_state=blocked
+              assert not any("hpr" in v.lower() for v in M.FEATURES)
+              S.FROZEN[:]=exact;S.CANDIDATES=S.candidate_weights()
+              M.self_test()
+              # Native constructor, extending only the permitted calendar endpoint.
+              guard="if day.year not in (2023,2024,2025):return None"
+              raw=textwrap.dedent(inspect.getsource(D.Past.score))
+              assert raw.count(guard)==1
+              scope=dict(vars(D));exec(compile(raw.replace(guard,"if day.year not in (2023,2024,2025,2026):return None"),"year_extension","exec"),scope)
+              native=D.Past.score
+              src=textwrap.dedent(inspect.getsource(M._load_and_construct))
+              assert src.count("'2025-12-31'")==2
+              context=dict(vars(M));exec(compile(src.replace("'2025-12-31'","'2026-12-09'"),"native_constructor_date_extension","exec"),context)
+              try:
+                  D.Past.score=scope["score"]
+                  races,audit,refs=context["_load_and_construct"](db,ref)
+              finally:D.Past.score=native
+              assert len(races)>15000
+              cache=out/"feature-cache.pkl.gz"
+              with gzip.open(cache,"wb",compresslevel=3) as f:pickle.dump({"fingerprint":fp,"races":races},f,protocol=5)
+              train=[r for r in races if "2023-01-01"<=r["date"]<"2023-10-01"]
+              meta=[r for r in races if M.INITIAL_META_START<=r["date"]<=M.INITIAL_META_END]
+              assert len(train)>=400 and len(meta)>=120
+              fit,_=M.fit_pillars(train)
+              prior=[{"race":r,"scores":M.predict_eight(fit,r)[0],"origin":"2023Q4_PREQUEL"} for r in meta]
+              periods=list(S.PERIODS)+[("2026Q1","2026-01-01","2026-03-31"),("2026Q2","2026-04-01","2026-06-30"),("2026Q3","2026-07-01","2026-09-30"),("2026Q4","2026-10-01","2026-12-09")]
+              for period,start,end in periods:
+                  training=[r for r in races if "2023-01-01"<=r["date"]<start]
+                  test=[r for r in races if start<=r["date"]<=end]
+                  assert len(test)>=200 and max(x["race"]["date"] for x in prior)<start
+                  fit,_=M.fit_pillars(training)
+                  decisions={}
+                  for r in test:
+                      key=(r["subtype"],r["group"],r["broad"])
+                      if key not in decisions:decisions[key]=M.weights_for(prior,r)
+                  ledger=[]
+                  for r in test:
+                      a,contributors=M.predict_eight(fit,r)
+                      w,decision=decisions[(r["subtype"],r["group"],r["broad"])]
+                      vals=a@w;order=np.argsort(-vals,kind="stable")
+                      rid=str(r["race_id"])
+                      if rid in target:
+                          date=r["date"];scored.add(rid)
+                          for rank,i in enumerate(order[:2],1):
+                              i=int(i);sp=float(r["sp"][i]) if np.isfinite(r["sp"][i]) else None
+                              by[date].append({"model":"STAGE138_D_138_EIGHT_PILLARS","race_id":rid,"date":date,"horse":r["horse"][i],"horse_identity":r["identity"][i],"rank":rank,"score":float(vals[i]),"win":i==r["winner_idx"],"sp":sp,"win_probability":None,"trained_through":str(dt.date.fromisoformat(start)-dt.timedelta(days=1)),"course":r["course"],"race_type":r["subtype"],"region":r["country"],"discipline":r["kind"]})
+                      ledger.append({"race":r,"scores":a,"origin":period})
+                  prior.extend(ledger)
+                  for date,rows in by.items():
+                      if start<=date<=end:write(out/(date+".json"),rows)
+                  # Checkpoint quarter banks and prior forecasts for exact restart without retraining.
+                  checkpoint=out/"quarter-checkpoint.pkl.gz"
+                  tmp=checkpoint.with_suffix(".tmp")
+                  with gzip.open(tmp,"wb",compresslevel=3) as f:pickle.dump({"fingerprint":fp,"period":period,"prior":prior,"fitted":fit,"decisions":decisions},f,protocol=5)
+                  tmp.replace(checkpoint)
+                  print("STAGE274_QUARTER_CHECKPOINT",period,len(test),flush=True)
+              for rid,v in target.items():
+                  if rid not in scored:missing[rid]="ORIGINAL_TRAINING_PERIOD" if v[0][:4]=="2023" else "NATIVE_ELIGIBILITY"
+              limitations=["Native Stage138 single independent variant; original 2023 training/calibration not test cohort. 2026 year extension only. Full prior out-of-fold predictions preserved; independent archive parity and controlled durable resume remain pending."]
+          else:
+              Q.self_test()
+              if family=="STAGE35":G.self_test()
+              config_path=P.Path("reports/stage34/stage34-frozen-track-profiles.json" if family=="STAGE34" else "reports/stage35/stage35-frozen-profiles.json")
+              config=json.loads(config_path.read_text())
+              profiles=config["profiles"]
+              prior=Q.from_pct(orig)
+              gate=float(orig["selection_margin"])
+              # Stage36 selected the Stage35 fallback for all three disciplines.
+              # No distinct Stage36 ranking arm is invented for rejected candidates.
+              if family=="STAGE35":
+                  rules=json.loads(P.Path("reports/stage36/stage36-frozen-best-chance-rules.json").read_text())["profile_selection"]
+                  assert all(z["selected_params"]=={"alpha":0,"beta":0,"gate":None,"filter":"incumbent_per_race","race_filter":"all"} for z in rules.values())
+                  state=G.GroundPast()
+              else:state=Q.CoursePast()
+              guard="if day.year not in (2023,2024,2025):return None"
+              src=textwrap.dedent(inspect.getsource(D.Past.score));assert src.count(guard)==1
+              scope=dict(vars(D));exec(compile(src.replace(guard,"if day.year not in (2023,2024,2025,2026):return None"),"native_year_extension","exec"),scope)
+              D.Past.score=scope["score"]
+              def score(group):
+                  rid=str(group[0][0])
+                  if rid not in target:return
+                  date=group[0][1]
+                  try:
+                      r=state.score(group)
+                      if r is None:missing[rid]="NATIVE_FIELD_OR_WINNER_ELIGIBILITY";return
+                      k,c,t=r["kind"],r["course_key"],r["trip_key"]
+                      if family=="STAGE34":
+                          w,threshold=prior,gate;level="global_fallback"
+                          for level0,key in (("course_trips",f"{k}|{c}|{t}"),("courses",f"{k}|{c}"),("disciplines",k)):
+                              p=profiles[level0].get(key)
+                              if p and p["status"]=="VALIDATED_CHALLENGER":
+                                  w,threshold=Q.from_pct(p),float(p["selection_margin"]);level=level0;break
+                          native=Q.forecast([r],w)[0];active=np.asarray(w,dtype=np.float32).copy();mode="original_ground"
+                      else:
+                          level,(w,mode,threshold)=B.base_params(r,profiles,(prior,"original_ground",gate))
+                          native=G.forecast([r],w,mode)[0];active=Q.normalize(w).copy()
+                      if k=="jumps":active[4]=0
+                      else:active[7]=0
+                      active/=max(1e-8,float(active.sum()))
+                      mat=r["x"] if mode=="original_ground" else r["ground_mode_matrices"][mode]
+                      vals=mat[:,:8]@active;order=np.argsort(-vals,kind="stable");gap=float(vals[order[0]]-vals[order[1]])
+                      assert int(order[0])==native[1] and abs(gap-native[4])<1e-6
+                      starters=[x for x in group if D.started(x)];assert len(starters)==len(r["horse"])
+                      for rank,j in enumerate(order[:2],1):
+                          j=int(j);x=starters[j];sp=D.number(x[20]);sp=sp if sp is not None and math.isfinite(sp) and sp>1 else None
+                          by[date].append({"model":family+"_FROZEN_HIERARCHICAL","race_id":rid,"date":date,"horse":r["horse"][j],"horse_id":str(x[11]),"rank":rank,"score":float(vals[j]),"win":j==r["winning_index"],"sp":sp,"win_probability":None,"gap":gap,"gate_qualified":bool(gap>=threshold),"profile_scope":level,"ground_mode":mode,"course":x[2],"going":x[6],"race_type":target[rid][2],"race_name":target[rid][1],"region":target[rid][3],"discipline":k})
+                      scored.add(rid)
+                  except Exception as e:
+                      missing[rid]="ERROR:"+type(e).__name__+":"+str(e)
+              def finish(day,pending):
+                  if day is None:return
+                  for group in pending:score(group)
+                  if day in by:write(out/(day+".json"),by[day])
+                  for group in pending:
+                      if D.track(group[0][2]) in D.TRACKS:state.update(group)
+              sql="""SELECT r.id,r.race_date,r.course,r.race_type,r.surface,r.distance_f,r.going,r.race_class,u.horse_name_norm,u.horse_name,u.horse_country,u.horse_source_id,u.finish_pos,u.outcome,u.trainer,u.jockey,u.official_rating,u.age,u.sire,u.dam,u.sp_decimal,u.draw,u.race_comment FROM historical_races r JOIN historical_runs u ON u.race_id=r.id WHERE r.race_date<='2026-12-09' ORDER BY r.race_date,r.id"""
+              with sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True) as cx:
+                  day=None;rid=None;group=[];pending=[]
+                  for row in cx.execute(sql):
+                      if day is not None and row[1]!=day:
+                          if group:pending.append(group)
+                          finish(day,pending);group=[];pending=[];rid=None
+                      if group and row[0]!=rid:pending.append(group);group=[]
+                      group.append(row);rid=row[0];day=row[1]
+                  if group:pending.append(group)
+                  finish(day,pending)
+              for rid in set(target)-scored-set(missing):missing[rid]="SOURCE_RACE_NOT_FOUND"
+              assert scored and not any(v.startswith("ERROR:") for v in missing.values()),C.Counter(missing.values())
+              limitations=["Exact published frozen profile hierarchy and native rank-one scorer verified per field. Retrospective for discovery/validation years; no prospective claim. Independent durable interruption test pending."]
+              if family=="STAGE35":limitations.append("Stage36 final configuration is Stage35 fallback in all disciplines; no distinct ranking variant. Rejected Stage36 training candidates not treated as deployed models.")
+          assert len(scored)+len(missing)==len(target)
+          assert all(len(v)%2==0 for v in by.values())
+          for day,rows in sorted(by.items()):write(out/(day+".json"),rows)
+          write(out/"unscored.json",missing)
+          result={"status":"NATIVE_DECEMBER_SCORING_PROVISIONAL","family":family,"fingerprint":fp,"target":len(target),"scored":len(scored),"excluded":len(missing),"exclusion_counts":dict(C.Counter(missing.values())),"files":{p.name:sha(p) for p in out.iterdir()},"limitations":limitations}
+          write(pub/"receipt.json",result)
+          print("STAGE274_RECEIPT",json.dumps(result),flush=True)
+          PY
+          python -m py_compile "$RUNNER_TEMP/stage274.py"
+          python -u "$RUNNER_TEMP/stage274.py"
+      - name: Encrypt and preserve output
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage274-gnupg"
+          tar -C research274-private -cf - . | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 --output research274/state.tar.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          (cd research274 && sha256sum receipt.json state.tar.gpg > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage274-${{ matrix.family }}-${{ github.run_id }}
+          path: research274/
+          retention-days: 90
+      - name: Remove local state before readback
+        run: rm -rf research274 research274-private
+      - uses: actions/download-artifact@v4
+        with:
+          name: stage274-${{ matrix.family }}-${{ github.run_id }}
+          path: research274/
+      - name: Verify durable output
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          (cd research274 && sha256sum --check SHA256SUMS)
+          mkdir -p research274-private
+          export GNUPGHOME="$RUNNER_TEMP/stage274-gnupg"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt research274/state.tar.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -x -C research274-private
+          python - <<'PY'
+          import hashlib,json,pathlib as P
+          r=json.loads(P.Path("research274/receipt.json").read_text())
+          def sha(p):
+              with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          assert {p.name:sha(p) for p in P.Path("research274-private").iterdir()}==r["files"]
+          print("STAGE274_DURABLE_READBACK_PASS",flush=True)
+          PY
+      - name: Remove private data
+        if: always()
+        run: rm -rf stage239-work d-private d-history-private d-sealed d-history-sealed saved-private saved-sealed research274-private "$RUNNER_TEMP/stage274-gnupg" "$RUNNER_TEMP/stage265-gnupg" "$RUNNER_TEMP/stage248-gnupg"
