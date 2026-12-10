@@ -1,0 +1,245 @@
+name: Stage254 - December non-HPR Model D real pilot
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage254-december-d-pilot.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage254-december-d-pilot
+  cancel-in-progress: false
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_RUN: '48500430558'
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Pin existing verified source and validate code prerequisites
+        run: |
+          set -euo pipefail
+          mkdir -p stage239-work/{prior,evidence,restored,sealed} research253
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" | jq -e '.status=="completed" and .conclusion=="success" and .path==".github/workflows/stage252-thursday-hpr-repair.yml"' >/dev/null
+          gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name stage252-thursday-hpr-repair-2026-12-10 --dir stage239-work/prior
+          jq -e '.target_exclusive=="2026-12-10" and .production_changed==false and .views.shared.through=="2026-12-09"' stage239-work/prior/checkpoint-manifest.json >/dev/null
+          jq -e --argjson r "$SOURCE_RUN" '.source_run==$r and .status=="ENCRYPTED_ACTIONS_ARTIFACT_SAVED" and .artifact_id>0' stage239-work/prior/checkpoint-receipt.json >/dev/null
+          cp stage239-work/prior/checkpoint-receipt.json stage239-work/checkpoint-input-receipt.json
+          pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2
+          python -m py_compile scripts/stage30_gap_aware_abcd.py scripts/stage38_model_dz_live.py scripts/rules_race_scope.py
+          python scripts/stage30_gap_aware_abcd.py --self-test
+          python scripts/stage38_model_dz_live.py self-test
+          python scripts/rules_race_scope.py
+          echo STATIC_BASELINE_TESTS_PASSED
+      - name: Restore pinned encrypted archive (no HPR calculation)
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          w=stage239-work
+          aid=$(jq -er '.artifact_id' "$w/checkpoint-input-receipt.json")
+          expected=$(jq -er '.artifact_digest' "$w/checkpoint-input-receipt.json" | sed 's/^sha256://')
+          source=$(jq -er '.source_run' "$w/checkpoint-input-receipt.json")
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" > "$w/artifact-meta.json"
+          jq -e --arg sha "sha256:$expected" --argjson source "$source" '.expired==false and .digest==$sha and .workflow_run.id==$source' "$w/artifact-meta.json" >/dev/null
+          curl --fail --location --show-error --progress-bar --connect-timeout 15 --retry 1 --retry-all-errors --retry-delay 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$w/sealed.zip.part" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          mv "$w/sealed.zip.part" "$w/sealed.zip"
+          echo "$expected  $w/sealed.zip" | sha256sum --check
+          unzip -q "$w/sealed.zip" -d "$w/sealed";rm "$w/sealed.zip"
+          (cd "$w/sealed" && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage248-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          cat "$w"/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$w/restored"
+          rm -rf "$w/sealed"
+      - name: Verify completed source preflight
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/48519905460" | jq -e '.conclusion=="success"' >/dev/null
+      - name: Real Model D blinded chronological pilot
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/stage254_pilot.py" <<'PY'
+          import collections as C,csv,hashlib,json,math,os,pathlib as P,sqlite3,time,traceback
+          import numpy as np
+          from scripts.rules_race_scope import classify,RULES
+          import stage30_gap_aware_abcd as OLD
+          import stage38_model_dz_live as L
+          root=P.Path("stage239-work/restored")
+          db=root/"shared/candidate.sqlite";ref=root/"shared/candidate-reference.csv"
+          manifest=json.loads(P.Path("stage239-work/prior/checkpoint-manifest.json").read_text())
+          def sha(p):
+              with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          assert json.loads((root/"manifest.json").read_text())==manifest
+          assert sha(db)==manifest["views"]["shared"]["database_sha256"]
+          assert sha(ref)==manifest["views"]["shared"]["reference_sha256"]
+          conf=json.loads(P.Path("reports/stage30/stage30-summary.json").read_text())["model_results"]["D"]
+          assert conf["chosen_combination"]=="D-064-gap14" and abs(conf["selection_margin"]-.14)<1e-9
+          weights=[conf["weights_pct"][k]/100 for k in L.METRICS]
+          assert len(weights)==8 and abs(sum(weights)-1)<.002
+          target={};known={}
+          with ref.open(encoding="utf-8-sig",newline="") as f:
+              for r in csv.DictReader(f):
+                  rid=str(r["stage2_race_id"]);d=r["date"]
+                  if "2026-12-01"<=d<="2026-12-09" or d=="2025-12-01":
+                      val=(d,r["region_scope"],classify(r["race_type"],r["race_name"],r["region_scope"]),r["race_name"],r["race_type"])
+                      if rid in known and known[rid]!=val:known[rid]=None
+                      elif rid not in known:known[rid]=val
+          for rid,r in known.items():
+              if r and r[2]==RULES:target[rid]=r
+          out=P.Path("research254-private");out.mkdir(exist_ok=True)
+          pub=P.Path("research254");pub.mkdir(exist_ok=True)
+          history=L.LivePast({})
+          counts=C.Counter();results=[];errors=[];t0=time.monotonic();state_error=False
+          fingerprint=hashlib.sha256(json.dumps({"db":sha(db),"ref":sha(ref),"model":conf,"stage30":sha(P.Path("scripts/stage30_gap_aware_abcd.py")),"stage38":sha(P.Path("scripts/stage38_model_dz_live.py"))},sort_keys=True).encode()).hexdigest()
+          def emit(day,rows,fail):
+              if not rows and not fail:return
+              payload={"date":day,"fingerprint":fingerprint,"rows":rows,"errors":fail}
+              p=out/(day+".json");tmp=p.with_suffix(".tmp")
+              tmp.write_text(json.dumps(payload,sort_keys=True,allow_nan=False));tmp.replace(p)
+              assert json.loads(p.read_text())==payload
+              print("D_PILOT_DAY_SAVED",json.dumps({"date":day,"rows":len(rows),"errors":len(fail),"sha256":sha(p)}),flush=True)
+          def score(g):
+              rid=str(g[0][0]);day=g[0][1]
+              if rid not in target:return
+              counts["attempted"]+=1
+              try:
+                  # Keep all native confirmed starters, including known nonfinishers.
+                  starters=[x for x in g if OLD.started(x)]
+                  if len(starters)<2:raise ValueError("insufficient confirmed starters")
+                  winners=[i for i,x in enumerate(starters) if x[12]==1]
+                  if not winners:raise ValueError("no verified winner")
+                  # Score only result-blinded rows; do not make past results or SP available to scorer.
+                  cards=[tuple(list(x[:12])+[None,"declared"]+list(x[14:20])+[None,x[21],None]) for x in starters]
+                  masked=history.score(cards,live=True)
+                  assert masked is not None and masked["winning_index"] is None
+                  assert masked["horse"]==[x[9] for x in starters] and np.isfinite(masked["x"]).all()
+                  scores,order,gap=L.prediction_rows(masked,weights)
+                  # Native historical scorer vs blinded forecast parity on single-winner fields.
+                  if len(winners)==1:
+                      raw=history.score(g,live=True);assert raw is not None
+                      rs,ro,rg=L.prediction_rows(raw,weights)
+                      assert np.array_equal(masked["x"],raw["x"]) and np.array_equal(order,ro) and np.allclose(scores,rs,rtol=0,atol=1e-12)
+                      counts["blinded_parity"]+=1
+                      if day=="2025-12-01":
+                          original=OLD.Past.score(history,g)
+                          assert original is not None and np.array_equal(original["x"],masked["x"])
+                          counts["original_2025_parity"]+=1
+                  rows=[]
+                  for rank,i in enumerate(order[:2],1):
+                      i=int(i);x=starters[i];sp=OLD.number(x[20]);sp=sp if sp is not None and math.isfinite(sp) and sp>1 else None
+                      win=i in winners
+                      rows.append({"race_id":rid,"date":day,"course":x[2],"race_type":target[rid][4],"race_name":target[rid][3],"region":target[rid][1],"discipline":masked["kind"],"going":x[6],"rank":rank,"horse":x[9],"horse_id":str(x[11]),"score":float(scores[i]),"win_probability":None,"probability_status":"UNVALIDATED_RANKING_ONLY","gap":float(gap),"gate_qualified":bool(gap>=conf["selection_margin"]),"finish":x[12],"outcome":x[13],"win":win,"sp":sp,"pnl":None if sp is None else (sp/len(winners)-1 if win else -1)})
+                  results.extend(rows);counts["scored"]+=1
+              except Exception as e:
+                  errors.append({"race_id":rid,"date":day,"error":str(e),"type":type(e).__name__,"traceback":traceback.format_exc()})
+                  counts["race_errors"]+=1
+          def update(g):
+              # Existing D historical state recipe. A state exception is systemic; never resume with corrupt state.
+              if OLD.track(g[0][2]) in OLD.TRACKS:history.update(g)
+          def finish_day(day,pending):
+              if day is None:return
+              a=len(results);b=len(errors)
+              for g in pending:score(g)
+              emit(day,results[a:],errors[b:])
+              for g in pending:update(g)
+              if day in {"2025-12-01","2026-11-30"} or day.startswith("2026-12"):
+                  print("D_PILOT_PROGRESS",json.dumps({"date":day,"elapsed":round(time.monotonic()-t0,1),"counts":dict(counts)}),flush=True)
+          sql="""SELECT r.id,r.race_date,r.course,r.race_type,r.surface,r.distance_f,r.going,r.race_class,
+          u.horse_name_norm,u.horse_name,u.horse_country,u.horse_source_id,u.finish_pos,u.outcome,
+          u.trainer,u.jockey,u.official_rating,u.age,u.sire,u.dam,u.sp_decimal,u.draw,u.race_comment
+          FROM historical_races r JOIN historical_runs u ON u.race_id=r.id
+          WHERE r.race_date <= ? ORDER BY r.race_date,r.id"""
+          with sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True) as c:
+              pending=[];group=[];day=None;rid=None
+              for row in c.execute(sql,("2026-12-09",)):
+                  if day is not None and row[1]!=day:
+                      if group:pending.append(group)
+                      finish_day(day,pending);group=[];pending=[];rid=None
+                  if group and row[0]!=rid:pending.append(group);group=[]
+                  group.append(row);rid=row[0];day=row[1];counts["source_rows"]+=1
+                  if counts["source_rows"]%500000==0:print("D_PILOT_WARMUP",counts["source_rows"],day,round(time.monotonic()-t0,1),flush=True)
+              if group:pending.append(group)
+              finish_day(day,pending)
+          assert counts["scored"]>0 and counts["original_2025_parity"]>0
+          assert len(results)==2*counts["scored"]
+          assert len({(x["race_id"],x["rank"]) for x in results})==len(results)
+          # Re-read actual saved checkpoints, prove completeness and per-race uniqueness.
+          saved=[];failed=[]
+          for p in sorted(out.glob("*.json")):
+              z=json.loads(p.read_text());assert z["fingerprint"]==fingerprint
+              saved.extend(z["rows"]);failed.extend(z["errors"])
+          assert saved==results and failed==errors
+          receipt={"status":"D_REAL_PILOT_COMPLETE_WITH_GAPS" if errors else "D_REAL_PILOT_COMPLETE","model":"D-064-gap14","fingerprint":fingerprint,"counts":dict(counts),"scope_targets":len(target),"target_2026":sum(v[0].startswith("2026") for v in target.values()),"seconds":round(time.monotonic()-t0,2),"files":{p.name:sha(p) for p in sorted(out.glob("*.json"))},"limitations":["Pilot only; legacy D identity and historical state retained exactly; not independent prospective holdout; probability calibration and durable interruption test pending.","Target scopes from verified reference; legacy warmup follows original UK/IE track policy. Actual final starter fields, not archived preoff cards. No raw history output in public artifacts."]}
+          (pub/"pilot-receipt.json").write_text(json.dumps(receipt,indent=2))
+          print("D_PILOT_RECEIPT",json.dumps(receipt),flush=True)
+          
+          PY
+          python -m py_compile "$RUNNER_TEMP/stage254_pilot.py"
+          python -u "$RUNNER_TEMP/stage254_pilot.py"
+      - name: Encrypt and preserve any completed pilot checkpoints
+        if: always()
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          mkdir -p research254
+          if test -d research254-private && find research254-private -name '*.json' -print -quit | grep -q .; then
+            test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+            export GNUPGHOME="$RUNNER_TEMP/stage254-gnupg"
+            mkdir -p -m 700 "$GNUPGHOME"
+            tar -C research254-private -czf - . | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 --output research254/d-pilot.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          fi
+          (cd research254 && find . -maxdepth 1 -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage254-d-pilot-${{ github.run_id }}
+          path: research254/
+          retention-days: 90
+          if-no-files-found: error
+      - name: Remove private data
+        if: always()
+        run: rm -rf stage239-work research254-private "$RUNNER_TEMP/stage254-gnupg" "$RUNNER_TEMP/stage248-gnupg"
+  readback:
+    needs: pilot
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: stage254-d-pilot-${{ github.run_id }}
+          path: research254
+      - name: Independent encrypted checkpoint readback
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          cd research254
+          sha256sum --check SHA256SUMS
+          jq -e '.counts.scored>0 and .counts.original_2025_parity>0' pilot-receipt.json >/dev/null
+          export GNUPGHOME="$RUNNER_TEMP/stage254-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          mkdir -p "$RUNNER_TEMP/pilot-readback"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt d-pilot.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$RUNNER_TEMP/pilot-readback"
+          python - <<'PY'
+          import json,hashlib,pathlib as P,os
+          receipt=json.loads(P.Path("pilot-receipt.json").read_text())
+          root=P.Path(os.environ["RUNNER_TEMP"])/"pilot-readback"
+          assert {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in root.glob("*.json")}==receipt["files"]
+          print("D_PILOT_DURABLE_READBACK_PASS",flush=True)
+          PY
+      - name: Clean readback
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/pilot-readback" "$RUNNER_TEMP/stage254-gnupg"
