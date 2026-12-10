@@ -1,0 +1,255 @@
+name: Stage280 - Audit retained V135 raw December SPs
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage280-december-raw-sp-audit.yml']
+  workflow_dispatch:
+permissions:
+  contents: write # draft release access only; no repository writes
+  actions: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: b14ae6a16b95d57d533342db7a32a309d70ef394
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify visibility and restore exact retained v135 archive
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          w="$RUNNER_TEMP/stage280-source"
+          mkdir -p "$w/sealed" "$w/source" "$w/gnupg"
+          chmod 700 "$w/gnupg"; export GNUPGHOME="$w/gnupg"
+          gh api "repos/$GITHUB_REPOSITORY/releases/466435839" > "$w/release.json"
+          jq -e '.draft==true and .tag_name=="stage248-kaggle-source-v135"' "$w/release.json" >/dev/null
+          echo "V135_DRAFT_VISIBLE"
+          jq -r '.assets[]|[.id,.name,.size]|@tsv' "$w/release.json" | while IFS=$'\t' read -r id name size; do
+            case "$name" in SHA256SUMS|source-manifest.json|source.tar.gz.gpg.part-[0-9][0-9][0-9]) ;; *) exit 1 ;; esac
+            timeout 420 gh api "repos/$GITHUB_REPOSITORY/releases/assets/$id" -H 'Accept: application/octet-stream' > "$w/sealed/$name"
+            test "$(stat -c %s "$w/sealed/$name")" = "$size"
+          done
+          (cd "$w/sealed"; sha256sum --check --strict SHA256SUMS)
+          echo "V135_ENCRYPTED_HASHES_OK"
+          cat "$w"/sealed/source.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$w/source"
+          export SOURCE_TEST_ROOT="$w"
+          python - <<'PY'
+          import os,json,hashlib,pathlib
+          p=pathlib.Path(os.environ["SOURCE_TEST_ROOT"]);m=json.loads((p/"sealed/source-manifest.json").read_text())
+          assert m["handle"]=="deltaromeo/horse-racing-results-ukireland-2015-2025/versions/135"
+          expected={x["path"]:x for x in m["files"]}
+          files={x.relative_to(p/"source").as_posix():x for x in (p/"source").rglob("*") if x.is_file()}
+          assert files.keys()==expected.keys()
+          for n,x in files.items():
+              with x.open("rb") as f:assert hashlib.file_digest(f,"sha256").hexdigest()==expected[n]["sha256"]
+              assert x.stat().st_size==expected[n]["bytes"]
+          print("V135_RAW_RESTORE_VERIFIED",len(files),sum(x.stat().st_size for x in files.values()),flush=True)
+          PY
+      - name: Restore verified internal settlement and unresolved queue
+        run: |
+          set -euo pipefail
+          mkdir -p stage280-prior stage280-input stage280-output stage280-private
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16466820980" | jq -e '.expired==false and .digest=="sha256:1c52b2952038acac3ad6a460fd4b52da8b5b11bcbb6c9fbd4cfefdb96c2c794c" and .workflow_run.id==48667979234' >/dev/null
+          gh run download 48667979234 --repo "$GITHUB_REPOSITORY" --name stage279-december-internal-sp-48667979234 --dir stage280-prior
+          (cd stage280-prior && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage280-source/gnupg"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt stage280-prior/settlement.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage280-input
+      - name: Audit every missing starter against all original SP columns and native parser
+        env:
+          PYTHONPATH: .
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/stage280.py" <<'PY'
+          import collections as C,csv,hashlib,json,math,os,pathlib as P,re,unicodedata
+          from fractions import Fraction
+          import import_historical_ukie as I
+          root=P.Path(os.environ["RUNNER_TEMP"])/"stage280-source"/"source"
+          inp=P.Path("stage280-input");out=P.Path("stage280-output");private=P.Path("stage280-private")
+          def sha(p):
+              with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          receipt=json.loads(P.Path("stage280-prior/report.json").read_text())
+          assert {p.name:sha(p) for p in inp.iterdir()}==receipt["files"]
+          assert receipt["unique_missing_after"]==397 and receipt["ambiguous_races"]==0
+          queue=json.loads((inp/"external-queue.json").read_text())
+          settlement=json.loads((inp/"settlement-map.json").read_text())
+          def norm(s):return I.normname(s)
+          def venue(s):
+              s=I.normhead(s)
+              while re.search(r"_(aw|ire|gb|uk|all_weather)$",s):s=re.sub(r"_(aw|ire|gb|uk|all_weather)$","",s)
+              return {"sandown_park":"sandown","epsom_downs":"epsom","the_curragh":"curragh","chelmsford_city":"chelmsford","kempton_park":"kempton","lingfield_park":"lingfield","catterick_bridge":"catterick"}.get(s,s)
+          def valid(x):
+              return x is not None and math.isfinite(x) and 1<x<=5000
+          def extended(raw):
+              # Only explicit and known favourite markers; no guesses for arbitrary suffixes.
+              s=unicodedata.normalize("NFKC",str(raw or "")).strip().upper()
+              s=re.sub(r"[\s\u00a0]+"," ",s)
+              s=re.sub(r"\s*\(?\s*(?:JOINT[ -]?FAVOU?RITE|CO[ -]?FAVOU?RITE|FAVOU?RITE|J/F|C/F|JTF|JFAV|CFAV|JF|CF|FAV|F)\s*\)?$","",s).strip()
+              s=re.sub(r"\s+","",s)
+              if s in ("EVS","EVENS","EVEN","1/1"):return 2.
+              if re.fullmatch(r"\d+(?:\.\d+)?/\d+(?:\.\d+)?",s):
+                  a,b=map(float,s.split("/"));x=1+a/b if b else None
+              elif re.fullmatch(r"\d+(?:\.\d+)?",s):x=float(s)
+              else:return None
+              return x if valid(x) else None
+          for raw,val in [("5/2JF",3.5),("5/2 (Joint Favourite)",3.5),("EvsF",2),("3.50",3.5),("5/2CF",3.5),("9/4 J/F",3.25)]:
+              assert extended(raw)==val,(raw,extended(raw))
+          for raw in ("","NR","SP","5/2XYZ","1/0","0","NaN","Inf"):
+              assert extended(raw) is None,(raw,extended(raw))
+          for raw in ("5/2F","5/2JF","5/2CF","EvsF"):assert I.odds(raw)==extended(raw)
+          target={}
+          for r in queue:
+              for h in r["missing"]:
+                  k=(r["race_id"],norm(h["horse"]))
+                  assert k not in target
+                  target[k]={**h,"race_id":r["race_id"],"date":r["date"],"course":r["course"],"race_name":r["race_name"]}
+          assert len(target)==397
+          existing={(r["race_id"],norm(r["horse"])):r for r in settlement}
+          assert all(k in existing and existing[k]["sp"] is None for k in target)
+          # Full runner identity via original exact race ID, with audited canonical
+          # date/course/source-race-number fallback for display-name variants.
+          aliases=C.defaultdict(set);datekeys=set();racekeys=C.defaultdict(set)
+          for r in queue:
+              rid=r["race_id"];token=rid.rsplit(":",1)[-1]
+              key=(r["date"],venue(r["course"]),token)
+              racekeys[key].add(rid)
+              for h in r["missing"]:
+                  k=(rid,norm(h["horse"]))
+                  aliases[(r["date"],venue(r["course"]),token,k[1])].add(k)
+                  datekeys.add(r["date"])
+          found=C.defaultdict(list);stats=C.Counter();columns=[];raw_fields=C.Counter()
+          # Dataset scanning is local; no remote fetching. Parse all recognized SP fields,
+          # not merely the first alias selected by the importer.
+          for name,opener in I.source_iter(root):
+              with opener() as f:
+                  sample=f.read(8192);f.seek(0)
+                  try:dialect=csv.Sniffer().sniff(sample,delimiters=",;\t|")
+                  except csv.Error:dialect=csv.excel
+                  reader=csv.DictReader(f,dialect=dialect)
+                  if not reader.fieldnames:continue
+                  m=I.mapping(reader.fieldnames)
+                  if not all(m.get(k) for k in ("race_date","course","horse","finish","race_id")):continue
+                  spcols=[h for h in reader.fieldnames if I.normhead(h) in {"sp","sp_decimal","starting_price","starting_price_decimal","starting_price_fractional","sp_fractional","sp_frac","win_odds","odds"}]
+                  if not spcols:continue
+                  columns.append({"file":name,"importer_sp":m.get("sp"),"all_sp_columns":spcols})
+                  for row in reader:
+                      stats["source_rows"]+=1
+                      rawdate=I.value(row,m,"race_date")
+                      date=rawdate[:10] if len(rawdate)>=10 and rawdate[4:5]=="-" and rawdate[7:8]=="-" else I.dateparse(rawdate)
+                      if date not in datekeys:continue
+                      rc=I.value(row,m,"course");horse=I.value(row,m,"horse");token=re.sub("[^a-zA-Z0-9_-]","",I.value(row,m,"race_id"))[:90]
+                      rid=I.SOURCE+":"+date+":"+I.normhead(rc)+":"+token
+                      k=(rid,norm(horse))
+                      if k not in target:
+                          opts=aliases.get((date,venue(rc),token,k[1]),set())
+                          if len(opts)!=1:continue
+                          k=next(iter(opts))
+                      pos,outcome=I.intpos(I.value(row,m,"finish"))
+                      if pos!=target[k]["finish"]:
+                          stats["finish_mismatch"]+=1;continue
+                      source_id=I.value(row,m,"horse_id")
+                      stored_id=str(existing[k].get("horse_id") or "")
+                      if source_id and stored_id not in ("","None","null") and source_id!=stored_id:
+                          stats["horse_id_mismatch"]+=1;continue
+                      raw={h:str(row.get(h) or "").strip() for h in spcols}
+                      prices={}
+                      for col,val in raw.items():
+                          # A field named "odds" alone is not necessarily official SP.
+                          # Accept generic alias only if it is the native importer's
+                          # chosen source and there is no explicit SP column.
+                          if I.normhead(col) in ("win_odds","odds") and (col!=m.get("sp") or any(I.normhead(x) not in ("win_odds","odds") for x in spcols)):continue
+                          x=extended(val)
+                          if valid(x):prices[col]=x
+                          if val:raw_fields[col]+=1
+                      old=I.odds(raw.get(m.get("sp"),""))
+                      found[k].append({"file":name,"source_race_id":token,"source_horse_id":source_id,"raw":raw,"parsed":prices,"native":old if valid(old) else None,"native_column":m.get("sp")})
+          assert columns,"NO_RECOGNIZED_RAW_SOURCE_COLUMNS"
+          # Existing external evidence is an independent candidate, not blindly
+          # trusted; compare exact race/runner identity and mark disagreement.
+          ext=C.defaultdict(list)
+          for p in sorted(P.Path("research/december-sp-evidence").glob("batch-*.json")):
+              for x in json.loads(p.read_text()).get("rows",[]):
+                  k=(x["race_id"],norm(x["horse"]))
+                  if k in target:ext[k].append({"sp":x["sp_decimal"],"source_url":x["source_url"],"file":p.name})
+          results=[];remaining=[];reason_counts=C.Counter();cross=C.Counter()
+          for k,t in sorted(target.items()):
+              obs=found[k];vals=[v for z in obs for v in z["parsed"].values()]
+              unique=sorted(set(round(v,8) for v in vals))
+              if len(unique)>1:reason="RAW_SP_CONFLICT";sp=None
+              elif not obs:reason="NO_EXACT_RAW_RUNNER";sp=None
+              elif not unique:reason="RAW_SP_BLANK_OR_UNPARSEABLE";sp=None
+              else:
+                  sp=vals[0]
+                  if any(z["native"] is not None and abs(z["native"]-sp)<1e-5 for z in obs):reason="RAW_NATIVE_PARSER_ALREADY_SUPPORTS_PRICE"
+                  elif any(valid(extended(z["raw"].get(z["native_column"],""))) for z in obs):reason="EXTENDED_FAVOURITE_NOTATION"
+                  else:reason="ALTERNATE_SP_COLUMN"
+              evidence=ext.get(k,[])
+              match="NO_EXTERNAL_CANDIDATE"
+              if evidence:
+                  if sp is None:match="EXTERNAL_NOT_CORROBORATED_BY_RAW"
+                  elif all(abs(x["sp"]-sp)<1e-5 for x in evidence):match="EXTERNAL_AGREES_WITH_RAW"
+                  else:match="EXTERNAL_CONFLICT_REVERIFY"
+                  cross[match]+=1
+              row={**t,"horse_key":k[1],"reason":reason,"sp_decimal":sp,"raw_evidence":obs,"external_candidates":evidence,"external_comparison":match}
+              results.append(row);reason_counts[reason]+=1
+              if sp is None:remaining.append(row)
+          recovered=[r for r in results if r["sp_decimal"] is not None]
+          assert len(recovered)+len(remaining)==397
+          newmap=[]
+          recovered_map={(r["race_id"],r["horse_key"]):r for r in recovered}
+          for r in settlement:
+              k=(r["race_id"],norm(r["horse"]))
+              if k in recovered_map:
+                  assert r["sp"] is None
+                  r={**r,"sp":recovered_map[k]["sp_decimal"],"source":"retained_kaggle_v135"}
+              newmap.append(r)
+          assert len(newmap)==len(settlement)
+          for name,z in (("raw-audit-ledger.json",results),("settlement-map.json",newmap),("external-remaining.json",remaining)):
+              (private/name).write_text(json.dumps(z,allow_nan=False))
+          report={"status":"V135_RAW_SP_AUDIT_COMPLETE","raw_release":466435839,"prior_run":48667979234,"target_missing":397,"raw_recovered":len(recovered),"still_unresolved":len(remaining),"raw_reason_counts":dict(reason_counts),"external_batch_comparison":dict(cross),"source_columns":columns,"source_stats":dict(stats),"raw_nonblank_by_column":dict(raw_fields),"coverage_pct":100*sum(r["sp"] is not None for r in newmap)/len(newmap),"source_changed":False,"files":{p.name:sha(p) for p in private.iterdir()}}
+          (out/"report.json").write_text(json.dumps(report,indent=2,allow_nan=False))
+          print("STAGE280_RAW_SP_RECEIPT",json.dumps(report),flush=True)
+          for r in results:
+              if r["sp_decimal"] is None or r["external_comparison"]=="EXTERNAL_CONFLICT_REVERIFY":
+                  print("STAGE280_REVIEW",json.dumps({k:r[k] for k in ("race_id","date","course","horse","finish","reason","sp_decimal","external_comparison")}),flush=True)
+          PY
+          python -m py_compile "$RUNNER_TEMP/stage280.py"
+          python -u "$RUNNER_TEMP/stage280.py"
+      - name: Preserve verified research settlement map and raw audit
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage280-source/gnupg"
+          tar -C stage280-private -czf - . | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 --output stage280-output/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          (cd stage280-output && sha256sum report.json state.tar.gz.gpg > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage280-raw-sp-audit-${{ github.run_id }}
+          path: stage280-output/
+          retention-days: 90
+      - name: Verify durable output
+        run: |
+          set -euo pipefail
+          mkdir -p stage280-check stage280-restored
+          for delay in 0 3 6 12 24 48; do
+            sleep "$delay"
+            if gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "stage280-raw-sp-audit-$GITHUB_RUN_ID" --dir stage280-check; then break; fi
+          done
+          (cd stage280-check && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage280-source/gnupg"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt stage280-check/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage280-restored
+          python - <<'PY'
+          import hashlib,json,pathlib as P
+          r=json.loads(P.Path("stage280-check/report.json").read_text())
+          assert {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in P.Path("stage280-restored").iterdir()}==r["files"]
+          print("STAGE280_DURABLE_READBACK_PASS",flush=True)
+          PY
+      - name: Clean private files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/stage280-source" stage280-input stage280-private stage280-restored
