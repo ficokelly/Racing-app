@@ -1,0 +1,121 @@
+name: Stage283 - Final December settlement SP reconciliation
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage283-december-final-sp.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage283-december-final-sp
+  cancel-in-progress: false
+jobs:
+  reconcile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 801e95e13716cd7eaabfb43d970b5f7626803910
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore Stage282 after verified completion
+        run: |
+          set -euo pipefail
+          mkdir -p stage283-sealed stage283-input stage283-private stage283-output
+          for n in {1..100}; do
+            state=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/48673474498")
+            if test "$(jq -r '.status' <<<"$state")" = completed; then
+              jq -e '.conclusion=="success" and .path==".github/workflows/stage282-raw-sp-cofavourites.yml"' <<<"$state" >/dev/null
+              break
+            fi
+            sleep 5
+          done
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/48673474498" | jq -e '.status=="completed" and .conclusion=="success"' >/dev/null
+          for delay in 0 3 6 12 24 48; do
+            sleep "$delay"
+            if gh run download 48673474498 --repo "$GITHUB_REPOSITORY" --name stage282-raw-sp-cofavourites-48673474498 --dir stage283-sealed; then break; fi
+          done
+          (cd stage283-sealed && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage283-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt stage283-sealed/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage283-input
+      - name: Join exactly 59 verified external official SPs to all missing starters
+        run: |
+          set -euo pipefail
+          PYTHONPATH=. python - <<'PY'
+          import collections as C,hashlib,json,math,pathlib as P
+          from fractions import Fraction
+          from import_historical_ukie import normname
+          inp=P.Path("stage283-input");out=P.Path("stage283-output");private=P.Path("stage283-private")
+          def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
+          receipt=json.loads(P.Path("stage283-sealed/report.json").read_text())
+          assert {p.name:sha(p) for p in inp.iterdir()}==receipt["files"]
+          assert receipt["recovered"]==34 and receipt["remaining"]==59,receipt
+          rows=json.loads((inp/"external-remaining.json").read_text());settlement=json.loads((inp/"settlement-map.json").read_text())
+          assert len(rows)==59 and len(settlement)==27662
+          def key(r):return r["race_id"],normname(r["horse"])
+          remaining={key(r):r for r in rows}
+          evidence_path=P.Path("research/december-sp-evidence/batch-003-six-final-fields.json")
+          evidence=json.loads(evidence_path.read_text())["rows"]
+          verified={key(r):r for r in evidence}
+          assert len(verified)==len(evidence)==len(remaining)==59 and set(verified)==set(remaining)
+          for k,r in verified.items():
+              orig=remaining[k]
+              assert all(r[x]==orig[x] for x in ("date","course","finish"))
+              assert r["source_url"].startswith("https://www.racingpost.com/results/")
+              v=1+float(Fraction(r["sp_fractional"]))
+              assert math.isfinite(v) and v>1 and abs(v-r["sp_decimal"])<1e-8
+          updated=[];applied=set()
+          for r in settlement:
+              k=key(r)
+              if k in verified:
+                  e=verified[k]
+                  assert k not in applied and r["sp"] is None and r["finish"]==e["finish"] and r["date"]==e["date"] and r["course"]==e["course"]
+                  r={**r,"sp":e["sp_decimal"],"source":"externally_verified_racing_post_final","source_url":e["source_url"]}
+                  applied.add(k)
+              updated.append(r)
+          assert applied==set(verified) and len(updated)==27662 and all(r["sp"] is not None and math.isfinite(r["sp"]) and r["sp"]>1 for r in updated)
+          (private/"settlement-map.json").write_text(json.dumps(updated,allow_nan=False))
+          (private/"external-evidence.json").write_text(json.dumps(evidence,allow_nan=False))
+          report={"status":"DECEMBER_ALL_STARTER_SP_COVERAGE_COMPLETE","races":len({r["race_id"] for r in updated}),"starters":len(updated),"priced":len(updated),"coverage_pct":100.0,"recovered_internal":608,"recovered_J":304,"recovered_C":34,"recovered_external":59,"external_source_file_sha256":sha(evidence_path),"missing":0,"production_changed":False,"files":{p.name:sha(p) for p in private.iterdir()}}
+          (out/"report.json").write_text(json.dumps(report,indent=2))
+          print("STAGE283_RECEIPT",json.dumps(report),flush=True)
+          PY
+      - name: Seal verified research settlement
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage283-gnupg"
+          tar -C stage283-private -czf - . | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 --output stage283-output/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          (cd stage283-output && sha256sum report.json state.tar.gz.gpg > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage283-december-final-sp-${{ github.run_id }}
+          path: stage283-output/
+          retention-days: 90
+      - name: Verify durable output
+        run: |
+          set -euo pipefail
+          mkdir -p stage283-check stage283-restored
+          for delay in 0 3 6 12 24 48; do
+            sleep "$delay"
+            if gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "stage283-december-final-sp-$GITHUB_RUN_ID" --dir stage283-check; then break; fi
+          done
+          (cd stage283-check && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage283-gnupg"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt stage283-check/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage283-restored
+          python - <<'PY'
+          import hashlib,json,pathlib as P
+          r=json.loads(P.Path("stage283-check/report.json").read_text())
+          assert {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in P.Path("stage283-restored").iterdir()}==r["files"]
+          print("STAGE283_DURABLE_READBACK_PASS",flush=True)
+          PY
+      - name: Clean private files
+        if: always()
+        run: rm -rf stage283-input stage283-private stage283-restored "$RUNNER_TEMP/stage283-gnupg"
