@@ -1,0 +1,269 @@
+name: Stage279 - December all-runner internal SP reconciliation
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage279-december-internal-sp-census.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage279-december-internal-sp-census
+  cancel-in-progress: false
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_RUN: '48500430558'
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 5eb9379d352ab769d8856f88965773f9698a0cda
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Pin existing verified source and validate code prerequisites
+        run: |
+          set -euo pipefail
+          mkdir -p stage239-work/{prior,evidence,restored,sealed} research253
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" | jq -e '.status=="completed" and .conclusion=="success" and .path==".github/workflows/stage252-thursday-hpr-repair.yml"' >/dev/null
+          gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name stage252-thursday-hpr-repair-2026-12-10 --dir stage239-work/prior
+          jq -e '.target_exclusive=="2026-12-10" and .production_changed==false and .views.shared.through=="2026-12-09"' stage239-work/prior/checkpoint-manifest.json >/dev/null
+          jq -e --argjson r "$SOURCE_RUN" '.source_run==$r and .status=="ENCRYPTED_ACTIONS_ARTIFACT_SAVED" and .artifact_id>0' stage239-work/prior/checkpoint-receipt.json >/dev/null
+          cp stage239-work/prior/checkpoint-receipt.json stage239-work/checkpoint-input-receipt.json
+          pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2
+          python -m py_compile scripts/stage30_gap_aware_abcd.py scripts/stage38_model_dz_live.py scripts/rules_race_scope.py
+          python scripts/stage30_gap_aware_abcd.py --self-test
+          python scripts/stage38_model_dz_live.py self-test
+          python scripts/rules_race_scope.py
+          echo STATIC_BASELINE_TESTS_PASSED
+      - name: Restore pinned encrypted archive (no HPR calculation)
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          w=stage239-work
+          aid=$(jq -er '.artifact_id' "$w/checkpoint-input-receipt.json")
+          expected=$(jq -er '.artifact_digest' "$w/checkpoint-input-receipt.json" | sed 's/^sha256://')
+          source=$(jq -er '.source_run' "$w/checkpoint-input-receipt.json")
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" > "$w/artifact-meta.json"
+          jq -e --arg sha "sha256:$expected" --argjson source "$source" '.expired==false and .digest==$sha and .workflow_run.id==$source' "$w/artifact-meta.json" >/dev/null
+          curl --fail --location --show-error --progress-bar --connect-timeout 15 --retry 1 --retry-all-errors --retry-delay 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$w/sealed.zip.part" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          mv "$w/sealed.zip.part" "$w/sealed.zip"
+          echo "$expected  $w/sealed.zip" | sha256sum --check
+          unzip -q "$w/sealed.zip" -d "$w/sealed";rm "$w/sealed.zip"
+          (cd "$w/sealed" && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage248-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          cat "$w"/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$w/restored"
+          rm -rf "$w/sealed"
+      - name: Reconcile all December SP gaps from existing internal databases and saved results
+        run: |
+          set -euo pipefail
+          mkdir -p research279 research279-private
+          cat > "$RUNNER_TEMP/stage279.py" <<'PY'
+          import collections as C,csv,hashlib,json,math,os,pathlib as P,re,sqlite3
+          from fractions import Fraction
+          from scripts.stage30_gap_aware_abcd import started
+          from scripts.rules_race_scope import classify,RULES
+          root=P.Path("stage239-work/restored")
+          manifest=json.loads((root/"manifest.json").read_text())
+          out=P.Path("research279");private=P.Path("research279-private")
+          def sha(p):
+              with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          def norm(s):
+              return re.sub(r"[^a-z0-9]","",re.sub(r"\s*\([A-Z]{2,3}\)\s*$","",str(s or ""),flags=re.I).lower())
+          def course(s):
+              n=norm(s)
+              for suffix in ("allweather","aw","ire","uk","gb"):
+                  if n.endswith(suffix):n=n[:-len(suffix)]
+              return {"sandownpark":"sandown","epsomdowns":"epsom","thecurragh":"curragh","catterickbridge":"catterick","newmarketjuly":"newmarket","chelmsfordcity":"chelmsford","lingfieldpark":"lingfield","kemptonpark":"kempton","haydockpark":"haydock","hamiltonpark":"hamilton","greatyarmouth":"yarmouth"}.get(n,n)
+          def price(v):
+              if v is None or isinstance(v,bool):return None
+              try:
+                  s=str(v).strip().upper()
+                  x=2.0 if s in ("EVS","EVENS","EVEN") else 1+float(Fraction(s)) if "/" in s else float(s)
+                  return x if math.isfinite(x) and 1<x<=5000 else None
+              except (ValueError,TypeError,ZeroDivisionError,OverflowError):return None
+          def close(a,b):return abs(a-b)<=1e-5
+          def pos(v):
+              try:return int(v) if float(v)==int(v) and int(v)>0 else None
+              except (ValueError,TypeError,OverflowError):return None
+          def field(rows):
+              f={}
+              for h,n,sp in rows:
+                  k=norm(h)
+                  if not k or k in f:return None
+                  f[k]=(pos(n),price(sp))
+              return f if len(f)>=1 else None
+          def same(a,b):
+              return a is not None and b is not None and set(a)==set(b) and all(a[k][0]==b[k][0] for k in a)
+          def open_db(view):
+              p=root/view/"candidate.sqlite"
+              assert sha(p)==manifest["views"][view]["database_sha256"]
+              return sqlite3.connect(p.resolve().as_uri()+"?mode=ro",uri=True)
+          ref=root/"shared/candidate-reference.csv"
+          assert sha(ref)==manifest["views"]["shared"]["reference_sha256"]
+          target={};conflicts=set()
+          with ref.open(encoding="utf-8-sig",newline="") as f:
+              for r in csv.DictReader(f):
+                  date=r["date"]
+                  if not "2023-12-09"<=date<="2026-12-09" or date[5:7]!="12":continue
+                  k=str(r["stage2_race_id"]);v=(date,r["race_name"],r["race_type"],r["region_scope"],classify(r["race_type"],r["race_name"],r["region_scope"]))
+                  if k in target and target[k]!=v:conflicts.add(k)
+                  target[k]=v
+          target={k:v for k,v in target.items() if k not in conflicts and v[-1]==RULES}
+          assert len(target)==2914
+          sql="""SELECT r.id,r.race_date,r.course,r.race_type,r.surface,r.distance_f,r.going,r.race_class,
+            u.horse_name_norm,u.horse_name,u.horse_country,u.horse_source_id,u.finish_pos,u.outcome,
+            u.trainer,u.jockey,u.official_rating,u.age,u.sire,u.dam,u.sp_decimal,u.draw,u.race_comment
+            FROM historical_races r JOIN historical_runs u ON u.race_id=r.id"""
+          def fetch(cx,where,args):
+              g=C.defaultdict(list)
+              for row in cx.execute(sql+" WHERE "+where,args):
+                  if started(row):g[str(row[0])].append(row)
+              return g
+          def dbfield(g):return field((x[9],x[12],x[20]) for x in g)
+          with open_db("shared") as cx:
+              originals=fetch(cx,"r.race_date BETWEEN ? AND ? AND substr(r.race_date,6,2)='12'",("2023-12-09","2026-12-09"))
+          originals={k:v for k,v in originals.items() if k in target}
+          assert set(originals)==set(target),(len(originals),len(target))
+          base={rid:dbfield(g) for rid,g in originals.items()}
+          ambiguous={rid for rid,f in base.items() if f is None}
+          missing={(rid,norm(x[9])) for rid,rr in originals.items() if rid not in ambiguous for x in rr if price(x[20]) is None}
+          needed={rid for rid,h in missing}
+          dates=sorted({originals[rid][0][1] for rid in needed})
+          names={(rid,norm(x[9])):x[9] for rid,rr in originals.items() for x in rr}
+          candidates=C.defaultdict(list);rejected=C.Counter();source_stats={}
+          def accept(source,ref,rid,f):
+              if not same(base[rid],f):return False
+              if any(a[1] is not None and f[k][1] is not None and not close(a[1],f[k][1]) for k,a in base[rid].items()):
+                  rejected[source+":known_sp_conflict"]+=1;return False
+              for k in base[rid]:
+                  if (rid,k) in missing and f[k][1] is not None:
+                      candidates[rid,k].append((source,str(ref),f[k][1]))
+              return True
+          def compare_index(source,idx):
+              count=0
+              for rid in needed:
+                  rr=originals[rid]
+                  matches=[(oid,f) for oid,f in idx[rr[0][1],course(rr[0][2])] if same(base[rid],f)]
+                  # Distinct repeated observations of a full field may all contribute;
+                  # retain conflicting prices as conflicts, never arbitrarily choose one.
+                  for oid,f in matches:
+                      count+=accept(source,oid,rid,f)
+              return count
+          for view in sorted(manifest["views"]):
+              if view=="shared":continue
+              with open_db(view) as cx:
+                  g=fetch(cx,"r.race_date BETWEEN ? AND ? AND substr(r.race_date,6,2)='12'",("2023-12-09","2026-12-09"))
+              idx=C.defaultdict(list)
+              for oid,rr in g.items():
+                  if rr[0][1] in dates:idx[rr[0][1],course(rr[0][2])].append((oid,dbfield(rr)))
+              source_stats["checkpoint:"+view]={"matched_observations":compare_index("checkpoint:"+view,idx),"sha256":manifest["views"][view]["database_sha256"]}
+              del g,idx
+          # Only actual final results, not early/bookmaker quotes, BFSP or archived racecards.
+          files=[P.Path("data/race-results.json")]+sorted(P.Path("data/racing-results").glob("202?-12-??.json"))
+          for path in files:
+              doc=json.loads(path.read_text());idx=C.defaultdict(list)
+              for race in doc.get("races",doc.get("results",[])):
+                  d=str(race.get("date") or doc.get("date") or "")[:10]
+                  if d not in dates:continue
+                  if path.name=="race-results.json" and str(race.get("status","")).lower()!="final":continue
+                  if str(race.get("status","")).lower() in ("abandoned","cancelled","void","provisional"):continue
+                  off=race.get("off_dt") or race.get("race_time") or race.get("off") or race.get("race_id")
+                  if not off:continue
+                  rr=[]
+                  for r in race.get("runners",[]):
+                      st=re.sub(r"[^a-z]","",str(r.get("status") or r.get("outcome") or r.get("position") or "").lower())
+                      if st in ("nr","nonrunner","withdrawn","scratched","didnotstart","dns"):continue
+                      # Official SP fields only, require agreement if both supplied.
+                      sp1=price(r.get("sp_decimal"));sp2=price(r.get("sp"))
+                      sp=None if sp1 is not None and sp2 is not None and not close(sp1,sp2) else (sp1 if sp1 is not None else sp2)
+                      rr.append((r.get("horse") or r.get("horse_name"),r.get("position") if r.get("position") is not None else r.get("finish_pos"),sp))
+                  f=field(rr)
+                  if f:idx[d,course(race.get("course"))].append((str(off),f))
+              n=compare_index(str(path),idx)
+              if n:source_stats[str(path)]={"matched_observations":n,"sha256":sha(path)}
+          # Existing archived native historical result CSVs only when exact archived
+          # race ID, date, and runner finish match, with no known source-price conflict.
+          # The primary complete-field comparisons above are authoritative; partial
+          # selections/report rows cannot prove field identity and are not accepted.
+          resolved={};ledger=[];queue=C.defaultdict(list)
+          for rid,h in sorted(missing):
+              vals=candidates[rid,h]
+              good=bool(vals) and all(close(v[2],vals[0][2]) for v in vals)
+              status="RECOVERED_INTERNAL" if good else "CONFLICT" if vals else "NO_INTERNAL_PRICE"
+              if good:resolved[rid,h]=vals[0][2]
+              rr=originals[rid];date=rr[0][1];venue=rr[0][2]
+              row={"race_id":rid,"date":date,"course":venue,"race_name":target[rid][1],"race_type":target[rid][2],"horse":names[rid,h],"horse_key":h,"finish":base[rid][h][0],"status":status,"evidence":vals}
+              ledger.append(row)
+              if not good:queue[(date,venue,rid)].append({"horse":row["horse"],"finish":row["finish"],"reason":status})
+          for rid in sorted(ambiguous):
+              rr=originals[rid];queue[(rr[0][1],rr[0][2],rid)]=[{"horse":x[9],"finish":pos(x[12]),"reason":"AMBIGUOUS_RUNNER_IDENTITY"} for x in rr if price(x[20]) is None]
+          requests=[]
+          for (date,venue,rid),horses in sorted(queue.items()):
+              if horses:requests.append({"date":date,"course":venue,"race_id":rid,"race_name":target[rid][1],"missing":horses,"field":[{"horse":x[9],"finish":pos(x[12])} for x in originals[rid]]})
+          (private/"sp-ledger.json").write_text(json.dumps(ledger,indent=2,allow_nan=False))
+          (private/"external-queue.json").write_text(json.dumps(requests,indent=2,allow_nan=False))
+          # Known original prices are never changed. Store one race/runner keyed
+          # settlement map for every present and future candidate model.
+          settlement=[]
+          for rid,rr in originals.items():
+              for x in rr:
+                  k=(rid,norm(x[9]));original=price(x[20]);v=original if original is not None else resolved.get(k)
+                  settlement.append({"race_id":rid,"date":x[1],"course":x[2],"horse":x[9],"horse_key":k[1],"horse_id":str(x[11]),"finish":pos(x[12]),"sp":v,"source":"original" if original is not None else "internal" if v is not None else None})
+          (private/"settlement-map.json").write_text(json.dumps(settlement,allow_nan=False))
+          report={"status":"INTERNAL_DATABASE_CENSUS_COMPLETE","target_races":len(target),"starter_rows":len(settlement),"unique_missing_before":len(missing),"unique_recovered_internal":len(resolved),"unique_missing_after":len(missing)-len(resolved),"ambiguous_races":len(ambiguous),"external_races":len(requests),"external_runner_rows":sum(len(r["missing"]) for r in requests),"sources":source_stats,"rejected":dict(rejected),"remaining_by_meeting":[{"date":d,"course":c,"missing":n} for (d,c),n in sorted(C.Counter((r["date"],r["course"]) for r in ledger if r["status"]!="RECOVERED_INTERNAL").items())],"limitations":["Census of all starters, not selection-row count; covers Stage35 and any later model without repeating database recovery. Exact complete field and finish parity required. No historical source mutations or external retrieval. Selection intersection and external validation follow."],"files":{p.name:sha(p) for p in private.iterdir()}}
+          (out/"report.json").write_text(json.dumps(report,indent=2))
+          print("STAGE279_SP_RECEIPT",json.dumps(report),flush=True)
+          # Only public race-result identity gaps, never model picks or performance.
+          for r in requests:
+              print("STAGE279_EXTERNAL_GAP",json.dumps({k:v for k,v in r.items() if k!="field"},ensure_ascii=True),flush=True)
+          PY
+          python -m py_compile "$RUNNER_TEMP/stage279.py"
+          python -u "$RUNNER_TEMP/stage279.py"
+      - name: Seal internal settlement map for all models
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage279-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          tar -C research279-private -czf - . | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 --output research279/settlement.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          (cd research279 && sha256sum report.json settlement.tar.gz.gpg > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage279-december-internal-sp-${{ github.run_id }}
+          path: research279/
+          retention-days: 90
+      - name: Verify saved settlement artifact
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          mkdir -p research279-readback research279-restored
+          for delay in 0 3 6 12 24 48; do
+            sleep "$delay"
+            if gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "stage279-december-internal-sp-$GITHUB_RUN_ID" --dir research279-readback; then break; fi
+          done
+          (cd research279-readback && sha256sum --check SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage279-gnupg"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt research279-readback/settlement.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C research279-restored
+          python - <<'PY'
+          import hashlib,json,pathlib as P
+          r=json.loads(P.Path("research279-readback/report.json").read_text())
+          assert {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in P.Path("research279-restored").iterdir()}==r["files"]
+          print("STAGE279_DURABLE_READBACK_PASS",flush=True)
+          PY
+      - name: Remove private data
+        if: always()
+        run: rm -rf research279-private research279-restored stage239-work "$RUNNER_TEMP/stage279-gnupg" "$RUNNER_TEMP/stage248-gnupg"
