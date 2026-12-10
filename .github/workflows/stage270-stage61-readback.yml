@@ -1,0 +1,63 @@
+name: Stage270 - completed Stage61 artifact readback
+on:
+  push:
+    paths:
+      - '.github/workflows/stage270-stage61-readback.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  stage61_readback:
+    name: Verify existing Stage61 artifact without rescoring
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - name: Verify original archive identity and encrypted daily contents
+        run: |
+          set -euo pipefail
+          mkdir -p sealed private report
+          aid=16451797128
+          source=48628650825
+          digest=ceabc6df944809ab16912ca2104c3bdeeaf176fafff4acd7b95619ef453841de
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$source/artifacts" | jq -e --arg digest "sha256:$digest" --argjson aid "$aid" '.artifacts[] | select(.id==$aid and .digest==$digest and .expired==false)' >/dev/null
+          if gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > sealed/archive.zip && echo "$digest  sealed/archive.zip" | sha256sum --check; then
+            unzip -q sealed/archive.zip -d sealed
+          else
+            rm -f sealed/archive.zip
+            gh run download "$source" --repo "$GITHUB_REPOSITORY" --name stage267-STAGE61-48628650825 --dir sealed
+          fi
+          (cd sealed && sha256sum --check SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage270-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt sealed/selections.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C private
+          python - <<'PY'
+          import hashlib,json,pathlib as P,collections as C
+          r=json.loads(P.Path("sealed/receipt.json").read_text())
+          assert r["family"]=="STAGE61" and r["historical_cohort"]==2600
+          assert {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in P.Path("private").iterdir()}==r["files"]
+          v=json.loads(P.Path("sealed/validation.json").read_text())
+          assert v["status"]=="STAGE61_NATIVE_PARITY_AND_DURABLE_RESUME_PASS" and v["fingerprint"]==r["fingerprint"] and v["pilot_races"]==346 and v["historical_parity"]==32
+          missing=json.loads(P.Path("private/unscored.json").read_text())
+          assert len(set(missing))==len(missing)==r["missing_unique_races"]==6
+          seen=set()
+          for p in P.Path("private").glob("202*.json"):
+              z=json.loads(p.read_text());assert z["fingerprint"]==r["fingerprint"]
+              for row in z["rows"]:
+                  key=(row["race_id"],row["model"],row["rank"])
+                  assert key not in seen;seen.add(key)
+          assert len(seen)==r["eligible"]*6
+          assert len({k[0] for k in seen})==r["eligible"]==2594
+          summary={"status":"DURABLE_READBACK_PASS_WITH_RECORDED_GAPS","source_run":48628650825,"artifact":16451797128,"verified_files":len(r["files"]),"missing_unique_races":len(missing),"fingerprint":r["fingerprint"],"pilot_races":v["pilot_races"]}
+          P.Path("report/readback.json").write_text(json.dumps(summary,indent=2))
+          print("STAGE270_STAGE61_READBACK",json.dumps(summary),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage270-stage61-readback-${{ github.run_id }}
+          path: report/
+          retention-days: 90
+      - name: Remove private data
+        if: always()
+        run: rm -rf private sealed "$RUNNER_TEMP/stage270-gnupg"
