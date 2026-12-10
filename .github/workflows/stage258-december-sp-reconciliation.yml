@@ -1,0 +1,292 @@
+name: Stage258 - December settlement SP reconciliation
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage258-december-sp-reconciliation.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage258-december-sp-reconciliation
+  cancel-in-progress: false
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_RUN: '48500430558'
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 7038965bff61dbefad9ad1f1418eb9070a4c13a8
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Pin existing verified source and validate code prerequisites
+        run: |
+          set -euo pipefail
+          mkdir -p stage239-work/{prior,evidence,restored,sealed} research253
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" | jq -e '.status=="completed" and .conclusion=="success" and .path==".github/workflows/stage252-thursday-hpr-repair.yml"' >/dev/null
+          gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name stage252-thursday-hpr-repair-2026-12-10 --dir stage239-work/prior
+          jq -e '.target_exclusive=="2026-12-10" and .production_changed==false and .views.shared.through=="2026-12-09"' stage239-work/prior/checkpoint-manifest.json >/dev/null
+          jq -e --argjson r "$SOURCE_RUN" '.source_run==$r and .status=="ENCRYPTED_ACTIONS_ARTIFACT_SAVED" and .artifact_id>0' stage239-work/prior/checkpoint-receipt.json >/dev/null
+          cp stage239-work/prior/checkpoint-receipt.json stage239-work/checkpoint-input-receipt.json
+          pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2
+          python -m py_compile scripts/stage30_gap_aware_abcd.py scripts/stage38_model_dz_live.py scripts/rules_race_scope.py
+          python scripts/stage30_gap_aware_abcd.py --self-test
+          python scripts/stage38_model_dz_live.py self-test
+          python scripts/rules_race_scope.py
+          echo STATIC_BASELINE_TESTS_PASSED
+      - name: Restore pinned encrypted archive (no HPR calculation)
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          w=stage239-work
+          aid=$(jq -er '.artifact_id' "$w/checkpoint-input-receipt.json")
+          expected=$(jq -er '.artifact_digest' "$w/checkpoint-input-receipt.json" | sed 's/^sha256://')
+          source=$(jq -er '.source_run' "$w/checkpoint-input-receipt.json")
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" > "$w/artifact-meta.json"
+          jq -e --arg sha "sha256:$expected" --argjson source "$source" '.expired==false and .digest==$sha and .workflow_run.id==$source' "$w/artifact-meta.json" >/dev/null
+          curl --fail --location --show-error --progress-bar --connect-timeout 15 --retry 1 --retry-all-errors --retry-delay 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$w/sealed.zip.part" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          mv "$w/sealed.zip.part" "$w/sealed.zip"
+          echo "$expected  $w/sealed.zip" | sha256sum --check
+          unzip -q "$w/sealed.zip" -d "$w/sealed";rm "$w/sealed.zip"
+          (cd "$w/sealed" && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage248-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          cat "$w"/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$w/restored"
+          rm -rf "$w/sealed"
+      - name: Verify completed source preflight
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/48519905460" | jq -e '.conclusion=="success"' >/dev/null
+      - name: Verify pinned encrypted pilot artifacts and receipt hashes
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          export GNUPGHOME="$RUNNER_TEMP/stage258-pilots-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          mkdir -p "$RUNNER_TEMP/stage258-pilots"
+          restore() {
+            local family="$1" aid="$2" run="$3" digest="$4" archive="$5" receipt="$6"
+            local d="$RUNNER_TEMP/stage258-pilots/$family"
+            mkdir -p "$d/private"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" > "$d/meta.json"
+            jq -e --arg sha "sha256:$digest" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' "$d/meta.json" >/dev/null
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$d/artifact.zip"
+            echo "$digest  $d/artifact.zip" | sha256sum --check
+            unzip -q "$d/artifact.zip" -d "$d"
+            (cd "$d" && sha256sum --check SHA256SUMS)
+            gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$d/$archive" 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$d/private"
+            cp "$d/$receipt" "$d/verified-receipt.json"
+          }
+          restore D 16393709447 48524181268 abf9324feb731440cad2e22b6aa90b751a807679bdd614be0459b3a171af0e26 d-pilot.tar.gz.gpg pilot-receipt.json
+          restore D2 16396650307 48524853846 8dde51495566abe2172f3f1c3a7d8e7bb6d941bc4ddf94adae39ac5c91678485 pilot.tar.gz.gpg receipt.json
+          restore D2_TRENDS 16395001852 48524853846 260cddca1f846de2a50e841dc6e2aee9353a09e685a75cfd9527b0eb0692a4b6 pilot.tar.gz.gpg receipt.json
+      - name: Reconcile only missing selected SPs using existing sources
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/stage258.py" <<'PY'
+          import collections as C,csv,hashlib,json,math,os,pathlib as P,re,sqlite3
+          from fractions import Fraction
+          from scripts.stage30_gap_aware_abcd import started
+          root=P.Path("stage239-work/restored")
+          manifest=json.loads(P.Path("stage239-work/prior/checkpoint-manifest.json").read_text())
+          pilot=P.Path(os.environ["RUNNER_TEMP"])/"stage258-pilots"
+          out=P.Path("research258");out.mkdir()
+          private=P.Path("research258-private");private.mkdir()
+          def sha(p):
+              with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          def norm(s):
+              return re.sub(r"[^a-z0-9]","",re.sub(r"\s*\([A-Z]{2,3}\)\s*$","",str(s or ""),flags=re.I).lower())
+          def course(s):
+              n=norm(s)
+              return {"sandownpark":"sandown","epsomdowns":"epsom","thecurragh":"curragh","catterickbridge":"catterick","newmarketjuly":"newmarket"}.get(n,n)
+          def price(v):
+              if v is None or isinstance(v,bool):return None
+              try:
+                  s=str(v).strip().upper()
+                  x=2.0 if s in ("EVS","EVENS","EVEN") else 1+float(Fraction(s)) if "/" in s else float(s)
+                  return x if math.isfinite(x) and 1<x<=5000 else None
+              except (ValueError,TypeError,ZeroDivisionError,OverflowError):return None
+          def close(a,b):return abs(a-b)<=1e-5
+          def pos(v):
+              try:return int(v) if float(v)==int(v) and int(v)>0 else None
+              except (ValueError,TypeError,OverflowError):return None
+          def field(rows):
+              result={}
+              for h,f,sp in rows:
+                  k=norm(h)
+                  if not k or k in result:return None
+                  result[k]=(pos(f),price(sp))
+              return result if len(result)>=2 else None
+          def same(a,b):
+              return a is not None and b is not None and set(a)==set(b) and all(a[k][0]==b[k][0] for k in a)
+          def open_db(view):
+              p=root/view/"candidate.sqlite"
+              assert sha(p)==manifest["views"][view]["database_sha256"]
+              return sqlite3.connect(p.resolve().as_uri()+"?mode=ro",uri=True)
+          rows=[];seen=set()
+          for family in ("D","D2","D2_TRENDS"):
+              d=pilot/family
+              receipt=json.loads((d/"verified-receipt.json").read_text())
+              files=sorted((d/"private").glob("*.json"))
+              assert {p.name:sha(p) for p in files}==receipt["files"]
+              for p in files:
+                  z=json.loads(p.read_text());assert z["fingerprint"]==receipt["fingerprint"]
+                  if not "2026-12-01"<=z["date"]<="2026-12-09":continue
+                  for r in z["rows"]:
+                      model=r.get("model",receipt.get("model"))
+                      k=(model,str(r["race_id"]),r["rank"])
+                      assert k not in seen;seen.add(k)
+                      rows.append(dict(r,model=model))
+          assert len(rows)==6280
+          missing={(str(r["race_id"]),norm(r["horse"])) for r in rows if r["sp"] is None}
+          selected=C.defaultdict(list)
+          for r in rows:selected[str(r["race_id"])].append(r)
+          assert len(selected)==314
+          needed={rid for rid,h in missing}
+          dates=sorted({r["date"] for rid in needed for r in selected[rid]})
+          sql="""SELECT r.id,r.race_date,r.course,r.race_type,r.surface,r.distance_f,r.going,r.race_class,
+          u.horse_name_norm,u.horse_name,u.horse_country,u.horse_source_id,u.finish_pos,u.outcome,
+          u.trainer,u.jockey,u.official_rating,u.age,u.sire,u.dam,u.sp_decimal,u.draw,u.race_comment
+          FROM historical_races r JOIN historical_runs u ON u.race_id=r.id"""
+          def fetch(c,where,args):
+              g=C.defaultdict(list)
+              for x in c.execute(sql+" WHERE "+where,args):
+                  if started(x):g[str(x[0])].append(x)
+              return g
+          def dbfield(g):return field((x[9],x[12],x[20]) for x in g)
+          with open_db("shared") as cx:
+              originals={}
+              for i in range(0,len(needed),200):
+                  ids=sorted(needed)[i:i+200]
+                  originals.update(fetch(cx,"r.id IN ("+",".join("?" for _ in ids)+")",ids))
+          assert set(originals)==needed
+          base={rid:dbfield(g) for rid,g in originals.items()}
+          assert all(base.values())
+          for rid,h in missing:assert h in base[rid]
+          candidates=C.defaultdict(list)
+          def accept(source,ref,rid,f):
+              if same(base[rid],f):
+                  # Do not accept conflicting existing prices for any runner with a valid known price.
+                  if any(a[1] is not None and f[k][1] is not None and not close(a[1],f[k][1]) for k,a in base[rid].items()):
+                      return False
+                  for k in base[rid]:
+                      if (rid,k) in missing and f[k][1] is not None:
+                          candidates[rid,k].append((source,ref,f[k][1]))
+                  return True
+              return False
+          # All other immutable database views. Read settlement columns only; no HPR features.
+          view_stats={}
+          for view in sorted(manifest["views"]):
+              if view=="shared":continue
+              with open_db(view) as cx:
+                  g=fetch(cx,"r.race_date IN ("+",".join("?" for _ in dates)+")",dates)
+              idx=C.defaultdict(list)
+              for oid,rr in g.items():idx[rr[0][1],course(rr[0][2])].append((oid,dbfield(rr)))
+              count=0
+              for rid,rr in originals.items():
+                  matches=[(oid,f) for oid,f in idx[rr[0][1],course(rr[0][2])] if same(base[rid],f)]
+                  if len(matches)==1:
+                      oid,f=matches[0]
+                      count+=accept("checkpoint:"+view,oid,rid,f)
+              view_stats[view]={"races_matched":count,"source_sha256":manifest["views"][view]["database_sha256"]}
+          # Pinned final result file from the existing repository. Full field and finish parity required.
+          results_file=P.Path("data/race-results.json")
+          doc=json.loads(results_file.read_text())
+          idx=C.defaultdict(list)
+          for race in doc.get("races",[]):
+              d=str(race.get("date") or "")[:10]
+              if d not in dates or str(race.get("status","")).lower()!="final":continue
+              if not race.get("off_dt"):continue
+              rr=[]
+              for r in race.get("runners",[]):
+                  if str(r.get("status","")).lower() in ("nr","nonrunner","non-runner","withdrawn","scratched","did not start"):continue
+                  sp1=price(r.get("sp_decimal"));sp2=price(r.get("sp"))
+                  sp=None if sp1 is not None and sp2 is not None and not close(sp1,sp2) else (sp1 if sp1 is not None else sp2)
+                  rr.append((r.get("horse"),r.get("position"),sp))
+              f=field(rr)
+              if f:idx[d,course(race.get("course"))].append((race["off_dt"],f))
+          json_matches=0
+          for rid,rr in originals.items():
+              matches=[(off,f) for off,f in idx[rr[0][1],course(rr[0][2])] if same(base[rid],f)]
+              if len(matches)==1:
+                  off,f=matches[0]
+                  json_matches+=accept("pinned_repo_final_results",off,rid,f)
+          resolved={};ledger=[]
+          for rid,h in sorted(missing):
+              vals=candidates[rid,h]
+              valid=bool(vals) and all(close(v[2],vals[0][2]) for v in vals)
+              st="RECOVERED_INTERNAL" if valid else "CONFLICT" if vals else "NO_INTERNAL_PRICE"
+              if valid:resolved[rid,h]=vals[0][2]
+              rr=originals[rid]
+              ledger.append({"race_id":rid,"date":rr[0][1],"course":rr[0][2],"race_type":rr[0][3],"horse_key":h,"finish":base[rid][h][0],"status":st,"evidence":vals})
+          (private/"sp-ledger.json").write_text(json.dumps(ledger,indent=2))
+          # Preserve original rows; only missing settlement prices and associated P/L may change.
+          updated=[];before=C.Counter();after=C.Counter()
+          for r in rows:
+              k=(str(r["race_id"]),norm(r["horse"]))
+              before[r["model"],r["rank"]]+=int(r["sp"] is not None)
+              if r["sp"] is None and k in resolved:
+                  sp=resolved[k]
+                  winners=sum(x[0]==1 for x in base[k[0]].values())
+                  assert winners>=1
+                  r=dict(r,sp=sp,pnl=sp/winners-1 if r["win"] else -1,sp_recovered_internal=True)
+              after[r["model"],r["rank"]]+=int(r["sp"] is not None)
+              updated.append(r)
+          (private/"settled-pilot.json").write_text(json.dumps(updated,allow_nan=False))
+          common=set(selected)
+          for r in updated:
+              if r["sp"] is None:common.discard(str(r["race_id"]))
+          def aggregates(rr,cohort):
+              groups=C.defaultdict(list)
+              for r in rr:
+                  for dim,val in (("overall","all"),("discipline",r["discipline"]),("race_type",r["race_type"]),("going_raw",r["going"]),("region",r["region"])):
+                      groups[r["model"],r["rank"],dim,str(val or "unknown")].append(r)
+              result=[]
+              for (m,rank,dim,val),items in sorted(groups.items()):
+                  n=len(items);wins=sum(bool(r["win"]) for r in items);priced=[r for r in items if r["sp"] is not None];net=math.fsum(r["pnl"] for r in priced);pw=sum(bool(r["win"]) for r in priced)
+                  result.append(dict(cohort=cohort,model=m,rank=rank,dimension=dim,category=val,n=n,wins=wins,sr_pct=100*wins/n,priced_n=len(priced),priced_wins=pw,priced_sr_pct=100*pw/len(priced) if priced else None,net_units=net,roi_pct=100*net/len(priced) if priced else None))
+              return result
+          ag=aggregates(updated,"available")+aggregates([r for r in updated if str(r["race_id"]) in common],"common_all_models_both_ranks_priced")
+          with (out/"aggregate.csv").open("w",newline="") as f:
+              w=csv.DictWriter(f,fieldnames=list(ag[0]));w.writeheader();w.writerows(ag)
+          remaining=C.Counter((x["date"],x["course"]) for x in ledger if x["status"]!="RECOVERED_INTERNAL")
+          report={"status":"INTERNAL_SP_RECONCILIATION_COMPLETE" if not remaining else "INTERNAL_SP_RECONCILIATION_WITH_GAPS","unique_missing_before":len(missing),"unique_recovered":len(resolved),"unique_missing_after":len(missing)-len(resolved),"selection_rows_missing_before":len(rows)-sum(before.values()),"selection_rows_missing_after":len(rows)-sum(after.values()),"races_with_missing_before":len(needed),"common_fully_priced_races":len(common),"view_stats":view_stats,"result_json_sha256":sha(results_file),"final_result_full_field_matches":json_matches,"remaining_public_meeting_counts":[{"date":d,"course":c,"unique_missing":n} for (d,c),n in sorted(remaining.items())],"overall":[r for r in ag if r["dimension"]=="overall"],"limitations":["Internal final results only, no external retrieval yet; conflicting/missing prices remain unresolved.","Original pilot scoring and historical source unchanged; no form recovery.","Exact normalized complete field and finish positions matched; original SP values never overwritten."]}
+          (out/"report.json").write_text(json.dumps(report,indent=2,allow_nan=False))
+          print("STAGE258_SP_RECEIPT",json.dumps({k:v for k,v in report.items() if k!="overall"}),flush=True)
+          print("STAGE258_SP_OVERALL",json.dumps(report["overall"]),flush=True)
+          PY
+          python -m py_compile "$RUNNER_TEMP/stage258.py"
+          python -u "$RUNNER_TEMP/stage258.py"
+      - name: Encrypt settlement ledger and corrected private rows
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          export GNUPGHOME="$RUNNER_TEMP/stage258-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          tar -C research258-private -czf - . | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 --output research258/settlement.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          (cd research258 && sha256sum aggregate.csv report.json settlement.tar.gz.gpg > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage258-december-sp-reconciliation-${{ github.run_id }}
+          path: research258/
+          retention-days: 90
+          if-no-files-found: error
+      - name: Remove private data
+        if: always()
+        run: rm -rf research258-private stage239-work "$RUNNER_TEMP/stage258-pilots" "$RUNNER_TEMP/stage258-gnupg" "$RUNNER_TEMP/stage248-gnupg" "$RUNNER_TEMP/stage258-pilots-gnupg"
