@@ -1,0 +1,255 @@
+name: Stage265 - parallel Stage60 and Stage61 native historical pilot
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage265-december-parallel-trend-models.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage265-december-parallel-trend-models
+  cancel-in-progress: false
+jobs:
+  pilot:
+    name: Pilot / ${{ matrix.family }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        family: [STAGE60, STAGE61]
+    env:
+      FAMILY: ${{ matrix.family }}
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_RUN: '48500430558'
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 9aa7d3f06deaadaa66fc74fd599ddef08521e927
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Pin existing verified source and validate code prerequisites
+        run: |
+          set -euo pipefail
+          mkdir -p stage239-work/{prior,evidence,restored,sealed} research253
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" | jq -e '.status=="completed" and .conclusion=="success" and .path==".github/workflows/stage252-thursday-hpr-repair.yml"' >/dev/null
+          gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name stage252-thursday-hpr-repair-2026-12-10 --dir stage239-work/prior
+          jq -e '.target_exclusive=="2026-12-10" and .production_changed==false and .views.shared.through=="2026-12-09"' stage239-work/prior/checkpoint-manifest.json >/dev/null
+          jq -e --argjson r "$SOURCE_RUN" '.source_run==$r and .status=="ENCRYPTED_ACTIONS_ARTIFACT_SAVED" and .artifact_id>0' stage239-work/prior/checkpoint-receipt.json >/dev/null
+          cp stage239-work/prior/checkpoint-receipt.json stage239-work/checkpoint-input-receipt.json
+          pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2
+          python -m py_compile scripts/stage30_gap_aware_abcd.py scripts/stage38_model_dz_live.py scripts/stage50_model_d2_optimise.py scripts/stage51_model_d2_form_enhancements.py scripts/stage52_race_trends_d2.py
+          python scripts/stage30_gap_aware_abcd.py --self-test
+          python scripts/stage38_model_dz_live.py self-test
+          python scripts/rules_race_scope.py
+          echo STATIC_BASELINE_TESTS_PASSED
+      - name: Restore pinned encrypted archive (no HPR calculation)
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          w=stage239-work
+          aid=$(jq -er '.artifact_id' "$w/checkpoint-input-receipt.json")
+          expected=$(jq -er '.artifact_digest' "$w/checkpoint-input-receipt.json" | sed 's/^sha256://')
+          source=$(jq -er '.source_run' "$w/checkpoint-input-receipt.json")
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" > "$w/artifact-meta.json"
+          jq -e --arg sha "sha256:$expected" --argjson source "$source" '.expired==false and .digest==$sha and .workflow_run.id==$source' "$w/artifact-meta.json" >/dev/null
+          curl --fail --location --show-error --progress-bar --connect-timeout 15 --retry 1 --retry-all-errors --retry-delay 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$w/sealed.zip.part" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          mv "$w/sealed.zip.part" "$w/sealed.zip"
+          echo "$expected  $w/sealed.zip" | sha256sum --check
+          unzip -q "$w/sealed.zip" -d "$w/sealed";rm "$w/sealed.zip"
+          (cd "$w/sealed" && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage248-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          cat "$w"/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$w/restored"
+          rm -rf "$w/sealed"
+      - name: Validate exact original code and mapping
+        run: |
+          set -euo pipefail
+          test -s research/stage59_continuity_mapping.csv
+          python -m py_compile scripts/stage49_model_d_top_two.py scripts/stage60_historical_winner_profiles.py scripts/stage61_race_trend_engine.py
+          python scripts/stage49_model_d_top_two.py --self-test
+      - name: Restore previously verified frozen D pilot baseline
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          mkdir -p d-sealed d-private research265-private research265
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/48524181268/artifacts" | jq -e '.artifacts[] | select(.id==16393709447 and .digest=="sha256:abf9324feb731440cad2e22b6aa90b751a807679bdd614be0459b3a171af0e26" and .expired==false)' >/dev/null
+          gh run download 48524181268 --repo "$GITHUB_REPOSITORY" --name stage254-d-pilot-48524181268 --dir d-sealed
+          (cd d-sealed && sha256sum --check SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage265-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt d-sealed/d-pilot.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C d-private
+      - name: Exact native Stage60 or Stage61 selection pilot
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/stage265.py" <<'PY'
+          import collections as C,csv,hashlib,json,math,os,pathlib as P,runpy,sys
+          root=P.Path("stage239-work/restored")
+          db=root/"shared/candidate.sqlite"
+          ref=root/"shared/candidate-reference.csv"
+          manifest=json.loads((root/"manifest.json").read_text())
+          def sha(p):
+              with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          assert sha(db)==manifest["views"]["shared"]["database_sha256"]
+          assert sha(ref)==manifest["views"]["shared"]["reference_sha256"]
+          receipt=json.loads(P.Path("d-sealed/pilot-receipt.json").read_text())
+          assert {p.name:sha(p) for p in P.Path("d-private").glob("*.json")}==receipt["files"]
+          base=C.defaultdict(list)
+          for p in sorted(P.Path("d-private").glob("*.json")):
+              for r in json.loads(p.read_text())["rows"]:base[str(r["race_id"])].append(r)
+          assert len(base)==346 and all(len(v)==2 for v in base.values())
+          out=P.Path("research265-private");pub=P.Path("research265")
+          family=os.environ["FAMILY"]
+          mapping=P.Path("research/stage59_continuity_mapping.csv")
+          model=P.Path("scripts/stage60_historical_winner_profiles.py" if family=="STAGE60" else "scripts/stage61_race_trend_engine.py")
+          src=model.read_text()
+          def replace(s,a,b):
+              assert s.count(a)==1,a
+              return s.replace(a,b)
+          def dump(name,rows,fields):
+              with (out/name).open("w",newline="",encoding="utf-8") as f:
+                  z=csv.DictWriter(f,fieldnames=fields);z.writeheader();z.writerows(rows)
+          if family=="STAGE60":
+              baseline=[]
+              for rid,rr in base.items():
+                  a,b=sorted(rr,key=lambda r:r["rank"])
+                  baseline.append(dict(race_id=rid,date=a["date"],discipline=a["discipline"],rank1_horse=a["horse"],rank2_horse=b["horse"],rank1_sp=a["sp"],rank2_sp=b["sp"],winner_rank=1 if a["win"] else 2 if b["win"] else 3))
+              dump("baseline.csv",baseline,list(baseline[0]))
+              # Execute native Stage60 exact mapping, prior-edition profile and swap decision.
+              # Change only the output sink; do not print interim performance.
+              src=replace(src,"print(json.dumps(report,indent=2))","None")
+              sys.argv=[str(model),"--db",str(db),"--mapping",str(mapping),"--baseline",str(out/"baseline.csv"),"--out",str(out)]
+              exec(compile(src,str(model),"exec"),{"__name__":"__main__","__file__":str(model)})
+              rows=list(csv.DictReader((out/"stage60_per_race.csv").open()))
+              for r in rows:
+                  a,b=sorted(base[str(r["race_id"])],key=lambda z:z["rank"])
+                  assert (a["horse"],b["horse"])==(r["d_rank1"],r["d_rank2"])
+              # Exact native eligibility may be sparse: an unmapped race is not a scored selection.
+              selections=[]
+              for r in rows:
+                  a,b=sorted(base[str(r["race_id"])],key=lambda z:z["rank"])
+                  if int(r["swap"]):a,b=b,a
+                  for i,z in enumerate((a,b),1):
+                      selections.append(dict(z,rank=i,model="STAGE60_NATIVE_SWAP",native_swap=int(r["swap"])))
+              (out/"selections.json").write_text(json.dumps(selections,sort_keys=True,allow_nan=False))
+              checks={"eligible_races":len(rows),"native_baseline_matches":len(rows),"not_native_eligible":len(base)-len(rows)}
+              # Remove summary and profile intermediates, keep native per-race and exact selection data.
+              for p in (out/"stage60_summary.json",out/"stage60_profiles.csv",out/"baseline.csv"):p.unlink(missing_ok=True)
+          else:
+              # Preserve native mapping, score calculation, fixed alpha grid and prior-day updates.
+              src=replace(src,"WHERE r.race_date <= '2026-11-03'","WHERE r.race_date <= '2026-12-09'")
+              src=replace(src,"if date>='2025-01-01':","if str(rid) in TARGET:")
+              src=replace(src,"  trend,metrics=trend_score(hist,features,a.min_editions)\n  if str(rid) in TARGET:","  if str(rid) in TARGET:\n   trend,metrics=trend_score(hist,features,a.min_editions)")
+              src=replace(src,"     output.append(row);target+=1","     output.append(row);target+=1\n     for alpha in (0.05,0.1,0.2):\n      combined=np.asarray(dscore)+alpha*scale*np.asarray(trend)\n      ranked=np.argsort(-combined,kind='stable')\n      for rank,j in enumerate(ranked[:2],1):\n       j=int(j);z=starters[j];COLLECT(dict(model='STAGE61_ALPHA_'+str(alpha),date=date,race_id=str(rid),rank=rank,horse=z[9],horse_id=str(z[11]),score=float(combined[j]),finish=z[12],win=j==win,sp=number(z[20]),win_probability=None))")
+              start=src.index(" if not output:raise RuntimeError")
+              end=src.index("if __name__=='__main__':main()",start)
+              src=src[:start]+" DUMP(output)\n"+src[end:]
+              selections=[];native=[]
+              def collect(r):selections.append(r)
+              def save(rows):native.extend(rows)
+              sys.argv=[str(model),"--db",str(db),"--mapping",str(mapping),"--out",str(out)]
+              exec(compile(src,str(model),"exec"),{"__name__":"__main__","__file__":str(model),"TARGET":set(base),"COLLECT":collect,"DUMP":save})
+              assert native and len(selections)==6*len(native)
+              matched=0;disagreements=[]
+              for r in native:
+                  a,b=sorted(base[str(r["race_id"])],key=lambda z:z["rank"])
+                  if (a["horse"],b["horse"])==(r["d_rank1"],r["d_rank2"]):matched+=1
+                  else:disagreements.append(str(r["race_id"]))
+              for r in selections:
+                  p=next(x for x in native if str(x["race_id"])==r["race_id"])
+                  k="a"+r["model"].split("_")[-1].replace(".","")
+                  assert r["horse"]==p[k+"_rank"+str(r["rank"])]
+              (out/"selections.json").write_text(json.dumps(selections,sort_keys=True,allow_nan=False))
+              (out/"native.json").write_text(json.dumps(native,sort_keys=True,allow_nan=False))
+              (out/"baseline_disagreements.json").write_text(json.dumps(disagreements))
+              checks={"eligible_races":len(native),"native_baseline_matches":matched,"baseline_disagreements":len(disagreements),"not_native_eligible":len(base)-len(native)}
+          files={p.name:sha(p) for p in sorted(out.iterdir())}
+          result={"status":"NATIVE_PILOT_RECORDED","family":family,"target_races":len(base),"checks":checks,"model_sha256":sha(model),"mapping_sha256":sha(mapping),"adapter_sha256":sha(P.Path(__file__)),"files":files,"limitations":["Original Stage59 mapping candidate status preserved; native exclusions not replaced by fallback selections.","Selection pilot only; historical parity and durable resume still required before full expansion.","No SP recovery, probability calibration or NAP/NB; no live changes."]}
+          (pub/"receipt.json").write_text(json.dumps(result,indent=2))
+          print("STAGE265_NATIVE_PILOT_RECEIPT",json.dumps(result),flush=True)
+          PY
+          python -m py_compile "$RUNNER_TEMP/stage265.py"
+          python -u "$RUNNER_TEMP/stage265.py"
+      - name: Encrypt and preserve pilot output
+        if: always()
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test -s research265/receipt.json
+          export GNUPGHOME="$RUNNER_TEMP/stage265-gnupg"
+          tar -C research265-private -czf - . | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 --output research265/pilot.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          (cd research265 && sha256sum receipt.json pilot.tar.gz.gpg > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage265-${{ matrix.family }}-${{ github.run_id }}
+          path: research265/
+          retention-days: 90
+          if-no-files-found: error
+      - name: Clean private files
+        if: always()
+        run: rm -rf stage239-work d-private d-sealed research265-private "$RUNNER_TEMP/stage265-gnupg" "$RUNNER_TEMP/stage248-gnupg"
+  specialist_preflight:
+    name: Specialist and Stage144 dependency preflight
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9aa7d3f06deaadaa66fc74fd599ddef08521e927
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Audit immutable specialist and non-HPR trend sources
+        run: |
+          set -euo pipefail
+          mkdir -p research265-specialists
+          python - <<'PY'
+          import ast,hashlib,json,pathlib as P,re
+          paths=["stage137_frozen_d_race_type_walkforward","stage143_frozen_d_specialist_weights_2026","stage144_named_race_trends_2026"]
+          root=P.Path("scripts");files={p.stem:p for p in root.glob("*.py")}
+          records=[]
+          for name in paths:
+              visited=set();markers=[];errors=[]
+              def visit(p):
+                  if p in visited:return
+                  visited.add(p)
+                  try:
+                      src=p.read_text();tree=ast.parse(src);compile(tree,str(p),"exec")
+                  except Exception as e:
+                      errors.append({"file":str(p),"error":repr(e)});return
+                  for node in ast.walk(tree):
+                      if isinstance(node,ast.Import):names=[x.name for x in node.names]
+                      elif isinstance(node,ast.ImportFrom):names=[node.module or ""]
+                      else:continue
+                      for item in names:
+                          if item.rsplit(".",1)[-1] in files:visit(files[item.rsplit(".",1)[-1]])
+                  for i,line in enumerate(src.splitlines(),1):
+                      if re.search(r"\bhpr\b|hpr_|_hpr",line,re.I):markers.append({"file":str(p),"line":i,"text":line.strip()[:200]})
+              visit(files[name])
+              records.append({"model":name,"files":[{"path":str(p),"sha256":hashlib.sha256(p.read_bytes()).hexdigest()} for p in sorted(visited)],"hpr_markers":markers,"compile_errors":errors,"eligibility":"REVIEW_REQUIRED"})
+          P.Path("research265-specialists/dependencies.json").write_text(json.dumps(records,indent=2))
+          print("STAGE265_SPECIALIST_PREFLIGHT",[(x["model"],len(x["files"]),len(x["hpr_markers"]),len(x["compile_errors"])) for x in records])
+          PY
+          for run in 43756586012 43840922734 43782077626; do
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts" | jq '{artifacts:[.artifacts[]|{id,name,expired,digest}]}' > "research265-specialists/artifacts-$run.json"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage265-specialist-preflight-${{ github.run_id }}
+          path: research265-specialists/
+          retention-days: 90
