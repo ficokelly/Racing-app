@@ -1,0 +1,124 @@
+name: Stage282 - Exact C co-favourite SP repair
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage282-raw-sp-cofavourites.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage282-raw-sp-cofavourites
+  cancel-in-progress: false
+jobs:
+  reconcile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 7112ea2319ce6852f7c6a2413b12352ff1082ebb
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore previously extracted raw SP observations (no dataset download)
+        run: |
+          set -euo pipefail
+          mkdir -p stage282-sealed stage282-input stage282-private stage282-output
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16468355952" | jq -e '.expired==false and .digest=="sha256:4457550a7e77606bd20c66285640769bd77789c3f4336d02a80374d88b180be5" and .workflow_run.id==48672421290' >/dev/null
+          gh run download 48672421290 --repo "$GITHUB_REPOSITORY" --name stage281-raw-sp-notation-48672421290 --dir stage282-sealed
+          (cd stage282-sealed && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage282-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt stage282-sealed/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage282-input
+      - name: Inspect literal values and normalize documented single-letter co-favourite suffix
+        run: |
+          set -euo pipefail
+          PYTHONPATH=. python - <<'PY'
+          import collections as C,hashlib,json,math,pathlib as P,re,unicodedata
+          from import_historical_ukie import odds,normname
+          inp=P.Path("stage282-input");out=P.Path("stage282-output");private=P.Path("stage282-private")
+          def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
+          receipt=json.loads(P.Path("stage282-sealed/report.json").read_text())
+          assert {p.name:sha(p) for p in inp.iterdir()}==receipt["files"]
+          rows=json.loads((inp/"external-remaining.json").read_text());settlement=json.loads((inp/"settlement-map.json").read_text())
+          assert len(rows)==93
+          def parse(raw):
+              s=unicodedata.normalize("NFKC",str(raw or "")).strip().upper()
+              # Racing Post publishes single C (co-favourite), e.g. 4/1C.
+              # Restrict to a valid-looking complete price with this exact marker.
+              m=re.fullmatch(r"(\d+(?:\.\d+)?/\d+(?:\.\d+)?|EVS|EVENS|EVEN|\d+(?:\.\d+)?)\s*C",s)
+              v=odds(m.group(1)) if m else None
+              return v if v is not None and math.isfinite(v) and 1<v<=5000 else None
+          for raw,v in [("5/2C",3.5),("4/1 C",5),("EvsC",2)]:
+              assert parse(raw)==v
+          for raw in ("C","5/2XYZ","1/0C","NR","0C","SP","5/2","5/2JC"):
+              assert parse(raw) is None
+          counts=C.Counter();suffix=C.Counter();remaining=[];recovered={};cross=C.Counter()
+          for r in rows:
+              vals=[];raws=[]
+              for z in r["raw_evidence"]:
+                  for col,raw in z["raw"].items():
+                      if col!=z["native_column"]:continue
+                      counts[raw]+=1;raws.append(raw)
+                      suffix[re.sub(r"[0-9./\s]+","",str(raw).upper())]+=1
+                      sp=parse(raw)
+                      if sp is not None:vals.append(sp)
+              k=(r["race_id"],normname(r["horse"]))
+              if vals and all(abs(v-vals[0])<1e-8 for v in vals) and len(vals)==len(raws):
+                  sp=vals[0];recovered[k]=sp
+                  r.update(sp_decimal=sp,reason="RAW_SINGLE_C_SUFFIX_RECOVERED")
+                  ext=r.get("external_candidates",[])
+                  if ext:cross["agrees" if all(abs(x["sp"]-sp)<1e-5 for x in ext) else "conflicts_reverify"]+=1
+              else:remaining.append(r)
+          assert len(recovered)+len(remaining)==93
+          updated=[]
+          for r in settlement:
+              k=(r["race_id"],normname(r["horse"]))
+              if k in recovered:
+                  assert r["sp"] is None
+                  r={**r,"sp":recovered[k],"source":"retained_kaggle_v135_exact_C_suffix"}
+              updated.append(r)
+          assert sum(x["sp"] is not None for x in updated)-sum(x["sp"] is not None for x in settlement)==len(recovered)
+          for n,z in (("settlement-map.json",updated),("raw-ledger.json",rows),("external-remaining.json",remaining)):
+              (private/n).write_text(json.dumps(z,allow_nan=False))
+          report={"status":"RAW_NOTATION_AUDIT_COMPLETE","raw_distinct_values":dict(counts),"suffix_counts":dict(suffix),"recovered":len(recovered),"remaining":len(remaining),"external_candidates_crosscheck":dict(cross),"coverage_pct":100*sum(x["sp"] is not None for x in updated)/len(updated),"source_changed":False,"files":{p.name:sha(p) for p in private.iterdir()}}
+          (out/"report.json").write_text(json.dumps(report,indent=2))
+          print("STAGE282_RECEIPT",json.dumps(report),flush=True)
+          for r in remaining:print("STAGE282_EXTERNAL_REMAINING",json.dumps({k:r[k] for k in ("race_id","date","course","horse","finish","reason")}),flush=True)
+          PY
+      - name: Seal verified research settlement
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage282-gnupg"
+          tar -C stage282-private -czf - . | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 --output stage282-output/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          (cd stage282-output && sha256sum report.json state.tar.gz.gpg > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage282-raw-sp-cofavourites-${{ github.run_id }}
+          path: stage282-output/
+          retention-days: 90
+      - name: Verify durable output
+        run: |
+          set -euo pipefail
+          mkdir -p stage282-check stage282-restored
+          for delay in 0 3 6 12 24 48; do
+            sleep "$delay"
+            if gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "stage282-raw-sp-cofavourites-$GITHUB_RUN_ID" --dir stage282-check; then break; fi
+          done
+          (cd stage282-check && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage282-gnupg"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt stage282-check/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage282-restored
+          python - <<'PY'
+          import hashlib,json,pathlib as P
+          r=json.loads(P.Path("stage282-check/report.json").read_text())
+          assert {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in P.Path("stage282-restored").iterdir()}==r["files"]
+          print("STAGE282_DURABLE_READBACK_PASS",flush=True)
+          PY
+      - name: Clean private files
+        if: always()
+        run: rm -rf stage282-input stage282-private stage282-restored "$RUNNER_TEMP/stage282-gnupg"
