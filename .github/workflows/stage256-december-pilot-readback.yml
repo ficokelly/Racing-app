@@ -1,0 +1,115 @@
+name: Stage256 - December pilot readback and aggregate settlement
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage256-december-pilot-readback.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage256-december-pilot-readback
+  cancel-in-progress: false
+jobs:
+  readback:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - name: Verify pinned encrypted pilot artifacts and receipt hashes
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          export GNUPGHOME="$RUNNER_TEMP/stage256-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          mkdir -p "$RUNNER_TEMP/stage256"
+          restore() {
+            local family="$1" aid="$2" run="$3" digest="$4" archive="$5" receipt="$6"
+            local d="$RUNNER_TEMP/stage256/$family"
+            mkdir -p "$d/private"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" > "$d/meta.json"
+            jq -e --arg sha "sha256:$digest" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' "$d/meta.json" >/dev/null
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$d/artifact.zip"
+            echo "$digest  $d/artifact.zip" | sha256sum --check
+            unzip -q "$d/artifact.zip" -d "$d"
+            (cd "$d" && sha256sum --check SHA256SUMS)
+            gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$d/$archive" 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$d/private"
+            cp "$d/$receipt" "$d/verified-receipt.json"
+          }
+          restore D 16393709447 48524181268 abf9324feb731440cad2e22b6aa90b751a807679bdd614be0459b3a171af0e26 d-pilot.tar.gz.gpg pilot-receipt.json
+          restore D2 16396650307 48524853846 8dde51495566abe2172f3f1c3a7d8e7bb6d941bc4ddf94adae39ac5c91678485 pilot.tar.gz.gpg receipt.json
+          restore D2_TRENDS 16395001852 48524853846 260cddca1f846de2a50e841dc6e2aee9353a09e685a75cfd9527b0eb0692a4b6 pilot.tar.gz.gpg receipt.json
+      - name: Reconcile race coverage and produce aggregate pilot results
+        run: |
+          set -euo pipefail
+          mkdir -p research256
+          python - <<'PY'
+          import collections as C, csv, hashlib, json, math, os, pathlib as P
+          root=P.Path(os.environ["RUNNER_TEMP"])/"stage256"
+          out=P.Path("research256")
+          allrows=[]; coverage={}; seen=set()
+          for family in ("D","D2","D2_TRENDS"):
+              d=root/family
+              receipt=json.loads((d/"verified-receipt.json").read_text())
+              files=sorted((d/"private").glob("*.json"))
+              assert {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in files}==receipt["files"]
+              totals=C.Counter(); errors=0
+              for p in files:
+                  z=json.loads(p.read_text())
+                  assert z["fingerprint"]==receipt["fingerprint"] and p.stem==z["date"]
+                  errors+=len(z["errors"])
+                  for r in z["rows"]:
+                      assert r["date"]==z["date"] and r["rank"] in (1,2)
+                      model=r.get("model",receipt.get("model"))
+                      key=(model,str(r["race_id"]),r["date"],r["rank"])
+                      assert model and key not in seen;seen.add(key)
+                      totals[model]+=1
+                      if not "2026-12-01"<=r["date"]<="2026-12-09":continue
+                      assert r["win_probability"] is None
+                      sp=r["sp"];pnl=r["pnl"]
+                      assert (sp is None)==(pnl is None)
+                      if sp is not None:
+                          assert math.isfinite(sp) and sp>1 and math.isfinite(pnl)
+                          if not r["win"]:assert pnl==-1
+                      allrows.append(dict(r,model=model))
+              assert sum(totals.values())==2*(receipt["counts"]["scored"] if family=="D" else receipt["model_races"])
+              coverage[family]={"receipt":receipt,"verified_rows":dict(totals),"errors":errors}
+          bymodel=C.defaultdict(set); ranks=C.defaultdict(set); outcomes={}
+          for r in allrows:
+              race=(r["date"],str(r["race_id"]))
+              bymodel[r["model"]].add(race);ranks[r["model"],race].add(r["rank"])
+              key=(race,str(r["horse_id"]))
+              value=(r["win"],r["sp"],r["pnl"])
+              if key in outcomes:assert outcomes[key]==value
+              outcomes[key]=value
+          assert all(x=={1,2} for x in ranks.values())
+          assert len(bymodel)==10
+          matched=set.intersection(*bymodel.values())
+          def aggregate(rows,cohort):
+              groups=C.defaultdict(list)
+              for r in rows:
+                  for dim,val in (("overall","all"),("discipline",r["discipline"]),("race_type",r["race_type"]),("going_raw",r["going"]),("region",r["region"]),("discipline_race_type_going"," / ".join(str(r[k] or "unknown") for k in ("discipline","race_type","going")))):
+                      groups[r["model"],r["rank"],dim,str(val or "unknown")].append(r)
+              result=[]
+              for (model,rank,dim,val),rr in sorted(groups.items()):
+                  n=len(rr);wins=sum(bool(r["win"]) for r in rr);priced=[r for r in rr if r["sp"] is not None];net=math.fsum(r["pnl"] for r in priced)
+                  result.append(dict(cohort=cohort,model=model,rank=rank,dimension=dim,category=val,n=n,wins=wins,sr_pct=100*wins/n,priced_n=len(priced),net_units=net,roi_pct=100*net/len(priced) if priced else None))
+              return result
+          result=aggregate(allrows,"available")+aggregate([r for r in allrows if (r["date"],str(r["race_id"])) in matched],"matched")
+          with (out/"aggregate.csv").open("w",newline="") as f:
+              w=csv.DictWriter(f,fieldnames=list(result[0]));w.writeheader();w.writerows(result)
+          report={"status":"PILOT_READBACK_ONLY_NOT_CERTIFIED","period":"2026-12-01 through 2026-12-09 (partial)","matched_races":len(matched),"coverage_by_model":{m:len(s) for m,s in sorted(bymodel.items())},"verified_families":coverage,"overall":[r for r in result if r["dimension"]=="overall"],"limitations":["Official SP and outcome values checked for consistency against saved pilot receipts, not an independent source audit.","Frozen models; no probability calibration, NAP/NB, independent dead-heat coverage audit, full-field parity, or hard interruption/resume certification.","Ten candidate variants, exact semantic deduplication pending. No runner rows exported."]}
+          (out/"report.json").write_text(json.dumps(report,indent=2,allow_nan=False))
+          print("STAGE256_PILOT_AGGREGATE",json.dumps({k:v for k,v in report.items() if k!="verified_families"},allow_nan=False))
+          PY
+          (cd research256 && sha256sum aggregate.csv report.json > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage256-december-pilot-aggregate-${{ github.run_id }}
+          path: research256/
+          retention-days: 90
+          if-no-files-found: error
+      - name: Remove decrypted pilot inputs
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/stage256" "$RUNNER_TEMP/stage256-gnupg"
