@@ -1,0 +1,54 @@
+name: Stage266 - completed D2 artifact readback
+on:
+  push:
+    paths:
+      - '.github/workflows/stage266-d2-readback.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  d2_readback:
+    name: Verify existing D2 artifact without rescoring
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - name: Verify original archive identity and encrypted daily contents
+        run: |
+          set -euo pipefail
+          mkdir -p sealed private report
+          aid=16430656700
+          source=48597588593
+          digest=dab859841881117a5703b2ecb112b57a572a5946312f70adb6e4490eeb958b60
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$source/artifacts" | jq -e --arg digest "sha256:$digest" --argjson aid "$aid" '.artifacts[] | select(.id==$aid and .digest==$digest and .expired==false)' >/dev/null
+          if gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > sealed/archive.zip && echo "$digest  sealed/archive.zip" | sha256sum --check; then
+            unzip -q sealed/archive.zip -d sealed
+          else
+            rm -f sealed/archive.zip
+            gh run download "$source" --repo "$GITHUB_REPOSITORY" --name stage264-D2-48597588593 --dir sealed
+          fi
+          (cd sealed && sha256sum --check SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage264-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt sealed/pilot.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C private
+          python - <<'PY'
+          import hashlib,json,pathlib as P,collections as C
+          r=json.loads(P.Path("sealed/receipt.json").read_text())
+          assert r["family"]=="D2" and r["scope_targets"]==2600
+          assert {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in P.Path("private").glob("*.json")}==r["files"]
+          missing=json.loads(P.Path("private/unscored.json").read_text())
+          assert len(missing)==r["unscored_model_races"]
+          assert len({(x["race_id"],x["model"]) for x in missing})==len(missing)
+          summary={"status":"DURABLE_READBACK_PASS_WITH_RECORDED_GAPS" if missing else "DURABLE_READBACK_PASS","source_run":48597588593,"artifact":16430656700,"verified_files":len(r["files"]),"missing_model_races":len(missing),"missing_unique_races":len({x["race_id"] for x in missing}),"fingerprint":r["fingerprint"]}
+          P.Path("report/readback.json").write_text(json.dumps(summary,indent=2))
+          print("STAGE266_D2_READBACK",json.dumps(summary),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage266-d2-readback-${{ github.run_id }}
+          path: report/
+          retention-days: 90
+      - name: Remove private data
+        if: always()
+        run: rm -rf private sealed "$RUNNER_TEMP/stage264-gnupg"
