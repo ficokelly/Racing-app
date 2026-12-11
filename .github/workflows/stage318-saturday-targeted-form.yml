@@ -1,0 +1,231 @@
+name: Stage318 - Saturday targeted retained-source form recovery
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage318-saturday-targeted-form.yml']
+permissions:
+  contents: write # read retained private draft release; no repository write steps
+  actions: read
+concurrency:
+  group: stage318-e-nh-frozen-replay
+  cancel-in-progress: false
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_RUN: '48500430558'
+      TARGET_DAY: '2026-12-12'
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 1420e61f8c2c0ebd9ebf3e92197cf50438cbfe1a
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Compile scoring adapter before any large archive restoration
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/stage318.py" <<'PY'
+          import collections as C,hashlib,json,pathlib as P,sqlite3,shutil
+          from scripts import stage248_form_hpr as R
+          from scripts import stage250_career_import as Career
+          from scripts import stage250_individual_import as Individual
+          import stage116_verified_form_live as V
+          T=R.T
+          def sha(p):
+              with P.Path(p).open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          def read(p):return json.loads(P.Path(p).read_text())
+          def save(p,z):P.Path(p).write_text(json.dumps(z,indent=2,allow_nan=False,default=str))
+          out=P.Path("stage318-private");pub=P.Path("stage318-output")
+          root=P.Path("stage239-work/restored")
+          manifest=read(root/"manifest.json");assert manifest==read("stage239-work/prior/checkpoint-manifest.json")
+          assert R.DB.resolve()==root.resolve()
+          assert manifest["target_exclusive"]=="2026-12-10" and not manifest["production_changed"]
+          for v in T.VIEWS:
+              assert sha(root/v/"candidate.sqlite")==manifest["views"][v]["database_sha256"]
+              assert sha(root/v/"candidate-reference.csv")==manifest["views"][v]["reference_sha256"]
+          for label in ("gaps","prior","comparison"):
+              p=P.Path("stage318-"+label);r=read(p/("receipt.json" if (p/"receipt.json").exists() else "report.json"))
+              assert {q.name:sha(q) for q in (p/"private").iterdir()}==r["files"]
+          gaps=read("stage318-gaps/private/form-gap-worklist.json")
+          ids={x["horse_id"] for x in gaps};assert len(ids)==29
+          cards=read("data/racecards.json")["runners"]
+          active=[z for z in cards if z.get("date")==R.TARGET and str(z.get("horse_id")) in ids and T.active_runner(z)]
+          assert len(active)==29 and {z["horse_id"] for z in active}==ids
+          R.OUT.mkdir(parents=True,exist_ok=True)
+          ev=R.evidence()
+          before=R.reviews(active,{},ev)
+          # Reuse existing local cross-view mirror before going to retained v135.
+          actions=[]
+          for v in T.VIEWS:
+              for o in T.VIEWS:
+                  if v==o:continue
+                  actions+=T.mirror(root/o/"candidate.sqlite",root/o/"candidate-reference.csv",root/v/"candidate.sqlite",root/v/"candidate-reference.csv",[x for x in before[v] if R.gap(x)],active)
+          actions+=R.recent_archive_recovery(active,R.reviews(active,{},ev))
+          normalization=Individual.canonicalize_verified_runs(R,active)
+          src=R.retained_kaggle_source()
+          assert (R.W/"retained-kaggle"/"verified").read_text().endswith("/135")
+          idx=R.Monthly.source_index(T,src,active,R.PREV,135,R.DB/"stage318-monthly-index.json")
+          monthly=R.monthly_compare(active,idx)
+          if idx["events"]:
+              monthly,career=Career.run(R,active,src,idx)
+              monthly,individual=Individual.run(R,active,idx)
+          else:
+              career={"status":"NO_EXACT_V135_MATCHES"};individual={"status":"NOT_REQUIRED"}
+          normalization+=Individual.canonicalize_verified_runs(R,active)
+          monthly=R.monthly_compare(active,idx)
+          reviews=R.monthly_gate(R.reviews(active,{},ev),monthly)
+          shutil.rmtree(R.W/"retained-kaggle",ignore_errors=True)
+          # Preserve source scopes. A P2P-only history does not prove a licensed-rules start.
+          db=root/"shared/candidate.sqlite"
+          aliases,alias_audit=V.resolve_verified(db,active,R.TARGET)
+          byid={str(x["horse_id"]):x for x in active}
+          verified=[];held=[]
+          for h in gaps:
+              z=byid[h["horse_id"]];k=(V.canonical(z["horse"]),str(z["horse_id"]).strip())
+              a=aliases.get(k)
+              shared=[x for x in reviews["shared"] if str(x["horse_id"])==h["horse_id"]]
+              record={**h,"alias":a,"review":shared}
+              if a and shared and not any(R.gap(x) for x in shared):verified.append(record)
+              else:held.append(record)
+              print("STAGE318_HORSE",json.dumps({"horse":h["horse"],"horse_id":h["horse_id"],"race_id":h["race_id"],"status":"VERIFIED" if record in verified else "HELD","shared_review":shared},default=str),flush=True)
+          # Exact missing route fallback: select the pre-existing matched discipline leader.
+          # Do not present fallback as a race-type winner.
+          leaders=read("stage318-comparison/private/matched-cohort-leaders.json")
+          discipline={x["category"]:x["sr_order"][0] for x in leaders if x["period"]=="all" and x["dimension"]=="canonical_discipline" and x["sr_order"]}
+          picks=read("stage318-prior/private/race-selections.json")
+          rankings=read("stage318-prior/private/rankings.json")
+          fallback=[]
+          for p in picks:
+              if p["model"] is not None:continue
+              broad="AW" if p["category"].startswith("AW_") else "JUMPS"
+              leader=discipline.get(broad);rr=rankings.get(p["race_id"],{}).get(leader["model"]) if leader else None
+              r={**p,"fallback_model":leader["model"] if leader else None,"fallback_backtest":leader,"fallback_rank1":rr[0] if rr else None,"fallback_rank2":rr[1] if rr else None,"status":"DISCIPLINE_FALLBACK_PAPER_ONLY" if rr else "FALLBACK_NOT_YET_SCORED"}
+              fallback.append(r);print("STAGE318_FALLBACK",json.dumps(r,default=str),flush=True)
+          save(out/"verified-form-identities.json",verified);save(out/"external-validation-worklist.json",held);save(out/"monthly-audit.json",monthly);save(out/"discipline-fallback.json",fallback);save(out/"recovery-receipts.json",{"career":career,"individual":individual,"mirror_actions":actions,"normalization":normalization,"alias_audit":alias_audit})
+          # Only the repaired shared candidate database/reference are needed for the
+          # next targeted scorer; retain an explicit fingerprint, never replace production.
+          with sqlite3.connect(db) as cx:
+              assert cx.execute("pragma quick_check").fetchone()==("ok",) and not cx.execute("pragma foreign_key_check").fetchone()
+              last=cx.execute("select max(race_date) from historical_races").fetchone()[0];assert last<R.TARGET
+          ref=root/"shared/candidate-reference.csv"
+          shutil.move(str(db),str(out/"candidate.sqlite"));shutil.move(str(ref),str(out/"candidate-reference.csv"))
+          report={"status":"TARGETED_FORM_RECOVERY_READBACK","target":R.TARGET,"target_horses":29,"verified_horses":len(verified),"held_horses":len(held),"form_ready_previously_blocked_races":len({x["race_id"] for x in gaps}-{x["race_id"] for x in held}),"fallback_routes":len(fallback),"fallback_selections":sum(x["fallback_rank1"] is not None for x in fallback),"history_through":last,"production_changed":False,"note":"Retained v135 source only; prior scoring untouched. Source cutoff is not full day reconciliation. A remaining unresolved race may require external evidence. Repaired candidate is private research only.","files":{p.name:sha(p) for p in out.iterdir()}}
+          save(pub/"receipt.json",report);print("STAGE318_RECEIPT",json.dumps(report),flush=True)
+          PY
+          python -m py_compile "$RUNNER_TEMP/stage318.py"
+          echo STAGE318_ADAPTER_COMPILE_PASS
+      - name: Pin existing verified source and validate code prerequisites
+        run: |
+          set -euo pipefail
+          mkdir -p stage239-work/{prior,evidence,restored,sealed} research253
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" | jq -e '.status=="completed" and .conclusion=="success" and .path==".github/workflows/stage252-thursday-hpr-repair.yml"' >/dev/null
+          gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name stage252-thursday-hpr-repair-2026-12-10 --dir stage239-work/prior
+          jq -e '.target_exclusive=="2026-12-10" and .production_changed==false and .views.shared.through=="2026-12-09"' stage239-work/prior/checkpoint-manifest.json >/dev/null
+          jq -e --argjson r "$SOURCE_RUN" '.source_run==$r and .status=="ENCRYPTED_ACTIONS_ARTIFACT_SAVED" and .artifact_id>0' stage239-work/prior/checkpoint-receipt.json >/dev/null
+          cp stage239-work/prior/checkpoint-receipt.json stage239-work/checkpoint-input-receipt.json
+          pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7' 'beautifulsoup4>=4.12,<5'
+          python -m py_compile scripts/stage30_gap_aware_abcd.py scripts/stage38_model_dz_live.py scripts/rules_race_scope.py
+          python scripts/stage30_gap_aware_abcd.py --self-test
+          python scripts/stage38_model_dz_live.py self-test
+          python scripts/rules_race_scope.py
+          echo STATIC_BASELINE_TESTS_PASSED
+      - name: Restore pinned encrypted archive (no HPR calculation)
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          w=stage239-work
+          aid=$(jq -er '.artifact_id' "$w/checkpoint-input-receipt.json")
+          expected=$(jq -er '.artifact_digest' "$w/checkpoint-input-receipt.json" | sed 's/^sha256://')
+          source=$(jq -er '.source_run' "$w/checkpoint-input-receipt.json")
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" > "$w/artifact-meta.json"
+          jq -e --arg sha "sha256:$expected" --argjson source "$source" '.expired==false and .digest==$sha and .workflow_run.id==$source' "$w/artifact-meta.json" >/dev/null
+          curl --fail --location --show-error --progress-bar --connect-timeout 15 --retry 1 --retry-all-errors --retry-delay 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$w/sealed.zip.part" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          mv "$w/sealed.zip.part" "$w/sealed.zip"
+          echo "$expected  $w/sealed.zip" | sha256sum --check
+          unzip -q "$w/sealed.zip" -d "$w/sealed";rm "$w/sealed.zip"
+          (cd "$w/sealed" && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage248-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          cat "$w"/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$w/restored"
+          rm -rf "$w/sealed"
+      - name: Verify completed source preflight
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/48519905460" | jq -e '.conclusion=="success"' >/dev/null
+      - name: Restore pinned December performance, threshold and profile evidence
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage248-gnupg"
+          restore() {
+            local label="$1" aid="$2" run="$3" sha="$4" d="stage318-$1"
+            mkdir -p "$d/private"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$d/archive.zip"
+            echo "$sha  $d/archive.zip" | sha256sum --check
+            unzip -q "$d/archive.zip" -d "$d"
+            rm "$d/archive.zip"
+            (cd "$d" && sha256sum --check --strict SHA256SUMS)
+            gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$d/state.tar.gz.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$d/private"
+          }
+          restore gaps 16564516929 48863944826 53684dbaca79e09dc9af58bfe793ccfef8342828e8fae996fbcae6de6d744bed
+          restore prior 16563408668 48864008672 7074e5ddc0cfbd61b5bd60c1296f264886a56cac0c39b763b55eb4628c8babe8
+          restore comparison 16555789931 48847841779 92a6301bb450c471001c05279b000d4c46f3e3bd9ebb5b9c0ac6fe5ec3f0757c
+      - name: Recover only the 29 blocked horse careers and read discipline fallback
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          mkdir -p stage318-private stage318-output
+          python -u "$RUNNER_TEMP/stage318.py"
+      - name: Seal research outputs
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage318-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          tar -C stage318-private -cf - . | gzip -1 | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 --compress-algo none 3<<<"$HISTORY_BACKUP_PASSPHRASE" | split -b 900M -d -a 3 - stage318-output/state.tar.gz.gpg.part-
+          (cd stage318-output && sha256sum receipt.json state.tar.gz.gpg.part-* > SHA256SUMS)
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage318-saturday-form-${{ github.run_id }}
+          path: stage318-output/
+          retention-days: 90
+      - name: Read back verified archive
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          mkdir -p stage318-check stage318-restored
+          for delay in 0 3 6 12 24 48; do
+            sleep "$delay"
+            if gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "stage318-saturday-paper-$GITHUB_RUN_ID" --dir stage318-check; then break; fi
+          done
+          (cd stage318-check && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage318-gnupg"
+          cat stage318-check/state.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage318-restored
+          python - <<'PY'
+          import hashlib,json,pathlib as P
+          r=json.loads(P.Path("stage318-check/receipt.json").read_text())
+          def sha(p):
+              with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          assert {p.name:sha(p) for p in P.Path("stage318-restored").iterdir()}==r["files"]
+          print("STAGE318_DURABLE_READBACK_PASS",flush=True)
+          PY
+      - name: Cleanup private source
+        if: always()
+        run: rm -rf stage239-work stage318-private stage318-restored stage318-clf stage318-integration "$RUNNER_TEMP/stage248-gnupg" "$RUNNER_TEMP/stage318-gnupg"
