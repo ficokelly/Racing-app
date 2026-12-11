@@ -1,0 +1,246 @@
+name: Stage311 - All variant December probability and threshold research
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage311-december-probability-coverage.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage311-december-parallel-completion
+  cancel-in-progress: false
+jobs:
+  research:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        task: [PROBABILITY_COVERAGE]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      TASK: ${{ matrix.task }}
+      PYTHONPATH: .:scripts
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: d55bdbcb34988340d66f99b971b05e09767920f0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore only the required saved research outputs
+        run: |
+          set -euo pipefail
+          mkdir -p stage311-input stage311-private stage311-output
+          export GNUPGHOME="$RUNNER_TEMP/stage311-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          restore() {
+            local label="$1" aid="$2" run="$3" sha="$4" d="stage311-input/$1"
+            mkdir -p "$d/private"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$d/archive.zip"
+            echo "$sha  $d/archive.zip" | sha256sum --check
+            unzip -q "$d/archive.zip" -d "$d"
+            rm "$d/archive.zip"
+            (cd "$d" && sha256sum --check --strict SHA256SUMS)
+            gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$d/state.tar.gz.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$d/private"
+          }
+          restore settlement 16555248236 48846207276 0c83bb0e07feba68dbf6df543fd448ebd583d2ccc83604a85db06bb537e575af
+          restore sp 16469371377 48673793325 0a3452ebccfc37dd46146b73c6e228b4f58ca2c59772e79df63b60baa1597144
+          restore calibration 16544007269 48822084735 3552cb60a97e3857216311b8496827c01e5eeabf8c325b1f688f0d60c51d97f3
+          restore dc 16554495055 48839027132 f3542d4e6dac3373daa18292edc5ae4339bab3f375501e6bf8d5b2186bdb46b7
+          pip install --disable-pip-version-check numpy==2.2.6 scipy==1.15.3 scikit-learn==1.6.1
+      - name: Execute independent research task
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import collections as C,csv,hashlib,json,math,pathlib as P
+          import numpy as np
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.preprocessing import StandardScaler
+          from sklearn.pipeline import make_pipeline
+          root=P.Path("stage311-input");inp=root/"settlement/private";out=P.Path("stage311-private");pub=P.Path("stage311-output")
+          def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
+          def read(p):return json.loads(P.Path(p).read_text())
+          def save(p,z):P.Path(p).write_text(json.dumps(z,allow_nan=False))
+          from import_historical_ukie import normname
+          for d in root.iterdir():
+              receipt=read(d/("report.json" if (d/"report.json").is_file() else "receipt.json"))
+              assert {p.name:sha(p) for p in (d/"private").iterdir()}==receipt["files"],d
+          starters=read(root/"sp/private/settlement-map.json");assert len(starters)==27662
+          sizes=C.Counter(r["race_id"] for r in starters);winners=C.Counter(r["race_id"] for r in starters if r["finish"]==1)
+          rows=read(inp/"settled-selections.json");assert len(rows)==383486
+          prior=read(root/"calibration/private/horse-probability-calibration.json");assert len(prior)==121718
+          prior_map={(r["model"],r["race_id"]):r for r in prior};assert len(prior_map)==len(prior)
+          dc=read(root/"dc/private/dc-full-field-calibration.json")
+          dc_map={(r["model"],r["race_id"]):r for r in dc};assert len(dc_map)==2914
+          native_full=read(inp/"legacy-full-field.json")
+          native_groups=C.defaultdict(list)
+          for r in native_full:native_groups[r["model"],r["race_id"]].append(r)
+          native_map={}
+          for k,rr in native_groups.items():
+              rr.sort(key=lambda r:r["rank"])
+              if len(rr)!=sizes[k[1]] or [r["rank"] for r in rr]!=list(range(1,len(rr)+1)):continue
+              values=[r.get("win_probability") for r in rr]
+              if any(v is None or not math.isfinite(float(v)) or not 0<=float(v)<=1 for v in values):continue
+              if abs(sum(values)-1)>1e-5:continue
+              native_map[k]=(rr[0],rr[1],values[:2])
+          pairs=C.defaultdict(dict)
+          for r in rows:
+              k=(r["model"],r["race_id"]);assert r["rank"] not in pairs[k];pairs[k][r["rank"]]=r
+          def num(x):
+              try:v=float(x);return v if math.isfinite(v) else None
+              except (ValueError,TypeError):return None
+          def feature(a,b,n):
+              s,t=num(a.get("score")),num(b.get("score"))
+              if s is None or t is None or s<t-1e-6:return None
+              return [s,t,max(0,s-t),max(0,s-t)/max(abs(s),abs(t),.01),math.log(n)]
+          by=C.defaultdict(lambda:C.defaultdict(list));audit=C.Counter()
+          for (model,rid),p in pairs.items():
+              assert set(p)=={1,2}
+              a,b=p[1],p[2];n=sizes[rid];assert n>=2 and a["date"]==b["date"]
+              x=feature(a,b,n)
+              # Three mutually exclusive outcomes: rank 1, rank 2, other.
+              # Dead heats are not used in categorical model fitting/validation.
+              y=(0 if a["win"] else 1 if b["win"] else 2) if winners[rid]==1 else None
+              by[model][a["date"]].append((rid,a,b,n,x,y))
+          def fit(rr):
+              X=np.asarray([r[4] for r in rr]);y=np.asarray([r[5] for r in rr])
+              if len(set(y))!=3 or min(C.Counter(y).values())<5:return None
+              return make_pipeline(StandardScaler(),LogisticRegression(C=.25,max_iter=400,random_state=0)).fit(X,y)
+          def predict(f,rr):
+              a=f.predict_proba(np.asarray([r[4] for r in rr]))
+              # Preserve model rank ordering, not a new selection engine.
+              inv=a[:,0]<a[:,1];a[inv,:2]=a[inv,:2].mean(axis=1)[:,None]
+              # A two-runner field cannot have an "other" winner.
+              for i,r in enumerate(rr):
+                  if r[3]==2:a[i,:2]/=a[i,:2].sum();a[i,2]=0
+              assert np.isfinite(a).all() and np.all(a>=0) and np.allclose(a.sum(axis=1),1) and np.all(a[:,0]>=a[:,1]-1e-10)
+              return a
+          def baseline(train,rr):
+              c=np.bincount([r[5] for r in train],minlength=3)+1
+              p=np.tile(c/c.sum(),(len(rr),1))
+              if p[0,0]<p[0,1]:p[:,:2]=p[:,:2].mean(axis=1)[:,None]
+              for i,r in enumerate(rr):
+                  if r[3]==2:p[i,:2]/=p[i,:2].sum();p[i,2]=0
+              return p
+          def loss(p,rr):
+              y=np.array([r[5] for r in rr])
+              return float(-np.log(np.clip(p[np.arange(len(y)),y],1e-12,1)).mean())
+          cal=[];fit_audit=[];bands=C.defaultdict(lambda:[0,0,0.,0.]);qualified=C.defaultdict(list);coverage=C.Counter()
+          for model,days in sorted(by.items()):
+              train=[]
+              needs_fit=any((model,r[0]) not in prior_map and (model,r[0]) not in dc_map and (model,r[0]) not in native_map for rr in days.values() for r in rr)
+              for day,rr in sorted(days.items()):
+                  assert all(r[1]["date"]<day for r in train)
+                  # The last 20% of prior dates form the validation set, never today.
+                  pd=sorted({r[1]["date"] for r in train})
+                  cut=pd[max(1,int(.8*len(pd)))] if len(pd)>=5 else None
+                  tr=[r for r in train if cut and r[1]["date"]<cut];va=[r for r in train if cut and r[1]["date"]>=cut]
+                  f=None;vl=bl=None
+                  if needs_fit and len(tr)>=60 and len(va)>=30:
+                      q=fit(tr)
+                      if q is not None:
+                          vl=loss(predict(q,va),va);bl=loss(baseline(tr,va),va)
+                          if vl<bl-1e-6:f=fit(train)
+                  supported=[r for r in rr if r[4] is not None]
+                  predictions={r[0]:p for r,p in zip(supported,predict(f,supported))} if f is not None and supported else {}
+                  fit_audit.append({"model":model,"date":day,"prior_n":len(train),"prior_last":pd[-1] if pd else None,"validation_n":len(va),"validation_log_loss":vl,"baseline_log_loss":bl,"accepted":f is not None})
+                  for rid,a,b,n,x,y in rr:
+                      p=predictions.get(rid);reason="SCORE_SPECIFIC_PRIOR_HOLDOUT_PASS" if p is not None else "MISSING_NATIVE_SCORE" if x is None else "NO_PRIOR_HOLDOUT_IMPROVEMENT_OR_SAMPLE"
+                      p1,p2,other=(map(float,p) if p is not None else (None,None,None))
+                      k=(model,rid);basis="PRIOR_SCORE_RESEARCH"
+                      if k in prior_map:
+                          old=prior_map[k];assert normname(old["rank1"])==a["horse_key"] and normname(old["rank2"])==b["horse_key"]
+                          p1,p2,other=(old["p1"],old["p2"],old["p_other"]);reason=old["status"];basis="PRIOR_SCORE_RESEARCH_REUSED"
+                      if k in dc_map:
+                          old=dc_map[k];r1,r2=old["runners"][:2];assert normname(r1["horse"])==a["horse_key"] and normname(r2["horse"])==b["horse_key"]
+                          p1,p2=r1["probability"],r2["probability"];other=max(0.,1-p1-p2) if p1 is not None and p2 is not None else None
+                          reason=old["status"];basis="PRIOR_FULL_FIELD_RESEARCH_REUSED"
+                      if k in native_map:
+                          r1,r2,values=native_map[k]
+                          assert normname(r1["horse"])==a["horse_key"] and normname(r2["horse"])==b["horse_key"]
+                          p1,p2=map(float,values);other=max(0.,1-p1-p2);reason="NATIVE_FULL_FIELD_RETAINED_NOT_RECALIBRATED";basis="NATIVE_PROBABILITY"
+                      if p1 is None or p2 is None:
+                          p1=p2=other=None
+                      else:
+                          assert 0<=p1<=1 and 0<=p2<=1 and abs(p1+p2+other-1)<1e-5
+                      coverage[model,basis,reason]+=1
+                      rel=(p1-p2)/p2 if p1 is not None and p2>0 else None
+                      z={"model":model,"date":day,"race_id":rid,"field_size":n,"discipline":a.get("discipline"),"race_type":a.get("race_type"),"course":a.get("course"),"rank1":a["horse"],"rank2":b["horse"],"p1":p1,"p2":p2,"p_other":other,"relative_probability_advantage":rel,"probability_gap":p1-p2 if p1 is not None else None,"score_relative_gap":x[3] if x is not None else None,"prior_n":len(train),"status":reason,"probability_basis":basis,"rank1_win":a["win"],"rank2_win":b["win"],"rank1_pnl":a["pnl"],"rank2_pnl":b["pnl"],"rank1_sp":a["sp"],"rank2_sp":b["sp"]}
+                      cal.append(z);audit[reason]+=1
+                      if p1 is not None:
+                          for rank,pr,horse in ((1,p1,a),(2,p2,b)):
+                              band=min(7,int(pr*10));v=bands[model,basis,rank,band]
+                              v[0]+=1;v[1]+=int(horse["win"]);v[2]+=horse["pnl"];v[3]+=pr
+                          if rel is not None and n>=5:qualified[model,basis,day].append(z)
+                  # Commit outcomes only after EVERY race on the day was scored.
+                  train.extend(r for r in rr if r[4] is not None and r[5] is not None)
+              print("STAGE292_MODEL_CALIBRATED",model,len(train),flush=True)
+          assert len(cal)==len(pairs)
+          save(out/"horse-probability-calibration.json",cal);save(out/"daily-fit-audit.json",fit_audit)
+          with (out/"probability-bands.csv").open("w",newline="") as f:
+              w=csv.writer(f);w.writerow(["model","probability_basis","rank","probability_band","races","wins","sr_pct","roi_pct","mean_probability_pct"])
+              for (m,basis,r,b),(n,win,pnl,pr) in sorted(bands.items()):w.writerow([m,basis,r,">=70%" if b==7 else f"{b*10}-{(b+1)*10}%",n,win,100*win/n,100*pnl/n,100*pr/n])
+          # Research threshold sweep, not native NAP/NB rules or prospectively
+          # chosen thresholds. Daily top two by probability, then relative gap;
+          # withhold tied positions rather than fabricate missing off times.
+          sweeps=C.defaultdict(lambda:[0,0,0.,0,0,0.])
+          for (m,basis,d),rr in qualified.items():
+              rr=sorted(rr,key=lambda z:(-z["p1"],-z["relative_probability_advantage"]))
+              for p in range(10,91,5):
+                  pp=[z for z in rr if z["p1"]>=p/100]
+                  for g in range(0,151,5):
+                      eligible=[z for z in pp if z["relative_probability_advantage"]>=g/100]
+                      if not eligible:continue
+                      key=lambda z:(z["p1"],z["relative_probability_advantage"])
+                      v=sweeps[m,basis,p,g]
+                      for idx in (0,1):
+                          if len(eligible)<=idx:break
+                          if (idx>0 and key(eligible[idx])==key(eligible[idx-1])) or (len(eligible)>idx+1 and key(eligible[idx])==key(eligible[idx+1])):break
+                          r=eligible[idx];j=idx*3;v[j]+=1;v[j+1]+=int(r["rank1_win"]);v[j+2]+=r["rank1_pnl"]
+          with (out/"nap-nb-threshold-research.csv").open("w",newline="") as f:
+              w=csv.writer(f);w.writerow(["model","probability_basis","min_probability_pct","min_relative_advantage_pct","nap_n","nap_wins","nap_sr_pct","nap_roi_pct","nb_n","nb_wins","nb_sr_pct","nb_roi_pct"])
+              for (m,basis,p,g),(n,nw,npnl,b,bw,bpnl) in sorted(sweeps.items()):w.writerow([m,basis,p,g,n,nw,100*nw/n if n else None,100*npnl/n if n else None,b,bw,100*bw/b if b else None,100*bpnl/b if b else None])
+          save(out/"probability-coverage.json",[{"model":m,"basis":basis,"status":reason,"races":n} for (m,basis,reason),n in sorted(coverage.items())])
+          assert len(by)==77 and len(cal)==191743
+          report={"status":"ALL_VARIANT_PROBABILITY_RESEARCH","source_run":48846207276,"races_model_pairs":len(cal),"coverage_counts":dict(audit),"native_model_races":sum(r["probability_basis"]=="NATIVE_PROBABILITY" for r in cal),"available_probability_model_races":sum(r["p1"] is not None for r in cal),"threshold_cells":len(sweeps),"models":len(by),"limitations":["Existing Stage292 probability research and Stage304 D(c) full-field calibration reused, plus native full-field probabilities retained separately. Additional score-based top-two vs rest calibration only passes earlier-date validation against rank-only baseline. Not equivalent to native full-field win probabilities; missing unsupported values remain null. Native probabilities retained, not recalibrated. Daily NAP/NB threshold grids are retrospective research, NOT certification of original NAP/NB rules; exact archived qualification and tie resolution are not established. Model development overlap remains. No production changes."],"files":{p.name:sha(p) for p in out.iterdir()}}
+          save(pub/"receipt.json",report);print("STAGE311_RECEIPT",json.dumps(report),flush=True)
+          PY
+      - name: Encrypt and preserve provisional analysis
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage311-gnupg"
+          tar -C stage311-private -czf - . | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 --output stage311-output/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          (cd stage311-output && sha256sum receipt.json state.tar.gz.gpg > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage311-${{ matrix.task }}-${{ github.run_id }}
+          path: stage311-output/
+          retention-days: 90
+      - name: Verify durable analysis
+        run: |
+          set -euo pipefail
+          mkdir -p stage311-check stage311-restored
+          for delay in 0 3 6 12 24 48; do
+            sleep "$delay"
+            if gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "stage311-${{ matrix.task }}-$GITHUB_RUN_ID" --dir stage311-check; then break; fi
+          done
+          (cd stage311-check && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage311-gnupg"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt stage311-check/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage311-restored
+          python - <<'PY'
+          import hashlib,json,pathlib as P
+          r=json.loads(P.Path("stage311-check/receipt.json").read_text())
+          assert {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in P.Path("stage311-restored").iterdir()}==r["files"]
+          print("STAGE311_DURABLE_READBACK_PASS",flush=True)
+          PY
+      - name: Clean private files
+        if: always()
+        run: rm -rf stage311-input stage311-sealed stage311-private stage311-restored "$RUNNER_TEMP/stage311-gnupg"
