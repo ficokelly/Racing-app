@@ -1,0 +1,224 @@
+name: Stage296 - Parallel December completion tasks
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage296-december-parallel-completion.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage296-december-parallel-completion
+  cancel-in-progress: false
+jobs:
+  research:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        task: [LEGACY_C_SETTLEMENT, THRESHOLD_HOLDOUT, CERTIFICATION_AUDIT]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      TASK: ${{ matrix.task }}
+      PYTHONPATH: .:scripts
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: d55bdbcb34988340d66f99b971b05e09767920f0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore only the required saved research outputs
+        run: |
+          set -euo pipefail
+          mkdir -p stage296-input stage296-private stage296-output
+          export GNUPGHOME="$RUNNER_TEMP/stage296-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          restore() {
+            local label="$1" aid="$2" run="$3" sha="$4" d="stage296-input/$1"
+            mkdir -p "$d/private"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$d/archive.zip"
+            echo "$sha  $d/archive.zip" | sha256sum --check
+            unzip -q "$d/archive.zip" -d "$d"
+            rm "$d/archive.zip"
+            (cd "$d" && sha256sum --check --strict SHA256SUMS)
+            gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$d/state.tar.gz.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$d/private"
+          }
+          case "$TASK" in
+            LEGACY_C_SETTLEMENT)
+              restore legacy_c 16544348382 48822727513 c1add0088c5d178c11cdca733c970f2e6a743c2eae9de7be92cbbd8e676e9ab1
+              restore sp 16469371377 48673793325 0a3452ebccfc37dd46146b73c6e228b4f58ca2c59772e79df63b60baa1597144
+              restore taxonomy 16543067855 48822389261 2899ad0da3a1810ec0d3eca41763a64028d546ecf2cb895887811dcd7768d750
+              ;;
+            THRESHOLD_HOLDOUT)
+              restore calibration 16544007269 48822084735 3552cb60a97e3857216311b8496827c01e5eeabf8c325b1f688f0d60c51d97f3
+              restore taxonomy 16543067855 48822389261 2899ad0da3a1810ec0d3eca41763a64028d546ecf2cb895887811dcd7768d750
+              ;;
+            CERTIFICATION_AUDIT)
+              restore settlement 16469342397 48675251673 9b27771a5d481a318820e0d1836343982b8dbaf5379593a6520fcb90ba6ee3eb
+              ;;
+            *) exit 1 ;;
+          esac
+      - name: Execute independent research task
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import ast,collections as C,csv,hashlib,itertools,json,math,os,pathlib as P,re,subprocess
+          from import_historical_ukie import normname
+          task=os.environ["TASK"];inp=P.Path("stage296-input");out=P.Path("stage296-private");pub=P.Path("stage296-output")
+          def sha(p):
+              with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          def read(p):return json.loads(P.Path(p).read_text())
+          def save(p,z):P.Path(p).write_text(json.dumps(z,indent=2,allow_nan=False))
+          for d in inp.iterdir():
+              r=read(d/("report.json" if (d/"report.json").is_file() else "receipt.json"))
+              assert {p.name:sha(p) for p in (d/"private").iterdir()}==r["files"],d
+          details={}
+          if task=="LEGACY_C_SETTLEMENT":
+              s=read(inp/"sp/private/settlement-map.json");assert len(s)==27662 and all(r["sp"] is not None for r in s)
+              def key(r):return r["race_id"],normname(r["horse"])
+              sp={key(r):r for r in s};assert len(sp)==len(s)
+              fields=C.defaultdict(set);wins=C.Counter()
+              for r in s:
+                  fields[r["race_id"]].add(key(r)[1]);wins[r["race_id"]]+=int(r["finish"]==1)
+              tax=read(inp/"taxonomy/private/canonical-race-types.json")
+              groups=C.defaultdict(list)
+              for f in sorted((inp/"legacy_c/private").glob("202?-12-??.json")):
+                  for r in read(f):groups[r["race_id"]].append(r)
+              assert len(groups)==2594
+              accepted=[];full=[];issues=[]
+              for rid,rr in groups.items():
+                  rr.sort(key=lambda r:r["rank"])
+                  assert [r["rank"] for r in rr]==list(range(1,len(rr)+1))
+                  assert abs(sum(r["win_probability"] for r in rr)-1)<1e-5
+                  if {key(r)[1] for r in rr}!=fields[rid]:
+                      issues.append({"race_id":rid,"reason":"NATIVE_STARTER_FIELD_DIFFERS_FROM_SP_MAP"});continue
+                  validated=[]
+                  for r in rr:
+                      x=sp[key(r)]
+                      if bool(r["win"])!=(x["finish"]==1) or r["date"]!=x["date"] or (r["sp"] is not None and abs(float(r["sp"])-x["sp"])>1e-5):
+                          issues.append({"race_id":rid,"reason":"IDENTITY_RESULT_OR_SP_CONFLICT"});break
+                      validated.append({**r,"sp":x["sp"],"sp_source":x["source"],"finish":x["finish"],"horse":x["horse"],"horse_key":key(r)[1],"pnl":x["sp"]/wins[rid]-1 if x["finish"]==1 else -1,**{k:tax[rid][k] for k in ("canonical_discipline","canonical_type")}})
+                  if len(validated)!=len(rr):continue
+                  full.extend(validated);accepted.extend(validated[:2])
+              save(out/"legacy-c-settled-top-two.json",accepted)
+              save(out/"legacy-c-settled-full-field.json",full)
+              save(out/"legacy-c-settlement-exceptions.json",issues)
+              details={"model_races":len(accepted)//2,"held_races":len(issues),"rows":len(accepted),"full_field_rows":len(full),"pending_extension":314,"note":"2023 discovery / 2024 confirmation / 2025 holdout; no legacy C 2026 or final model certification yet"}
+          elif task=="THRESHOLD_HOLDOUT":
+              rr=read(inp/"calibration/private/horse-probability-calibration.json")
+              assert len(rr)==121718
+              tax=read(inp/"taxonomy/private/canonical-race-types.json")
+              # Freeze thresholds using only earlier years with available calibrated
+              # probabilities; evaluate the following year without any retuning.
+              groups=C.defaultdict(lambda:C.defaultdict(list))
+              for r in rr:
+                  if r["p1"] is not None and r["relative_probability_advantage"] is not None and r["field_size"]>=5:
+                      groups[r["model"]][r["date"]].append(r)
+              policies=[(p,g) for p in range(10,91,5) for g in range(0,151,5)]
+              def eval_policy(days,p,g):
+                  stats=[[0,0,0.],[0,0,0.]]
+                  for rows in days:
+                      z=sorted([r for r in rows if r["p1"]>=p/100 and r["relative_probability_advantage"]>=g/100],key=lambda r:(-r["p1"],-r["relative_probability_advantage"]))
+                      key=lambda r:(r["p1"],r["relative_probability_advantage"])
+                      for i in (0,1):
+                          if i>=len(z):break
+                          if (i and key(z[i])==key(z[i-1])) or (i+1<len(z) and key(z[i])==key(z[i+1])):break
+                          stats[i][0]+=1;stats[i][1]+=int(z[i]["rank1_win"]);stats[i][2]+=z[i]["rank1_pnl"]
+                  return stats
+              report=[]
+              for model,days in sorted(groups.items()):
+                  for year in ("2024","2025","2026"):
+                      train=[v for d,v in days.items() if d[:4]<year];test=[v for d,v in days.items() if d[:4]==year]
+                      if not train or not test:continue
+                      # Separate SR/ROI objectives and role; require >=30 prior
+                      # actual qualified selections. No tuning on test outcomes.
+                      scores=[(p,g,eval_policy(train,p,g)) for p,g in policies]
+                      for idx in (0,1):
+                          valid=[z for z in scores if z[2][idx][0]>=30]
+                          if not valid:
+                              report.append({"model":model,"year":year,"role":["NAP","NB"][idx],"status":"INSUFFICIENT_PRIOR_QUALIFIERS"});continue
+                          for objective in ("SR","ROI"):
+                              def objective_key(z):
+                                  n,w,pnl=z[2][idx]
+                                  return (w/n,pnl/n,n,-z[0],-z[1]) if objective=="SR" else (pnl/n,w/n,n,-z[0],-z[1])
+                              p,g,prior=max(valid,key=objective_key)
+                              n,w,pnl=eval_policy(test,p,g)[idx]
+                              pn,pw,pp=prior[idx]
+                              report.append({"model":model,"year":year,"role":["NAP","NB"][idx],"objective":objective,"min_probability_pct":p,"min_relative_advantage_pct":g,"prior_n":pn,"prior_sr_pct":100*pw/pn,"prior_roi_pct":100*pp/pn,"test_n":n,"test_sr_pct":100*w/n if n else None,"test_roi_pct":100*pnl/n if n else None,"status":"PRIOR_YEAR_THRESHOLD_RESEARCH"})
+              save(out/"nap-nb-prior-year-threshold-holdouts.json",report)
+              details={"records":len(report),"status_counts":dict(C.Counter(r["status"] for r in report)),"minimum_prior_selections":30,"note":"Independent per-role threshold experiments, not exact native NAP/NB rules; model-development overlap and short 2026 window remain."}
+          else:
+              # Check actual historical run/job evidence; no blanket promotion
+              # from an overall successful status to independent model parity.
+              inventory=read(inp/"settlement/private/artifact-inventory.json")
+              runs=[48519905460,48542183116,48597588593,48590574590,48628650825,48639762500,48636204466,48640254684,48643802620,48656702204,48656722299,48666893162,48675251673,48822727513]
+              evidence=[]
+              for rid in runs:
+                  j=json.loads(subprocess.check_output(["gh","api",f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{rid}/jobs?per_page=100"],text=True))
+                  for job in j["jobs"]:
+                      x={"run":rid,"job":job["id"],"name":job["name"],"conclusion":job["conclusion"],"markers":[]}
+                      if job["conclusion"]=="success":
+                          # gh run view is read-only. Only actual emitted marker
+                          # lines, never echoed script source, count as evidence.
+                          p=subprocess.run(["gh","run","view",str(rid),"--repo",os.environ["GITHUB_REPOSITORY"],"--job",str(job["id"]),"--log"],capture_output=True,text=True,timeout=90)
+                          if p.returncode==0:
+                              for line in p.stdout.splitlines():
+                                  m=re.search(r"Z (\w*(?:PARITY_PASS|RESUME_PASS|READBACK_PASS|SELF_TEST_PASS|PILOT_RECEIPT|STATIC_BASELINE_TESTS_PASSED)\w*)(?:\s|$)",line)
+                                  if m:x["markers"].append(m.group(1))
+                          else:x["log_status"]="UNAVAILABLE"
+                      x["markers"]=sorted(set(x["markers"]));evidence.append(x)
+              save(out/"certification-evidence.json",evidence)
+              save(out/"settled-model-artifact-inventory.json",inventory)
+              # Capture independent original source candidates and dependency
+              # signals for manual exact-adapter review. Static grep is not proof.
+              candidates=[]
+              for p in sorted(P.Path("scripts").glob("*.py")):
+                  if not re.search(r"model|stage(30|34|35|38|49|50|51|52|60|61|65|68|83|95|101|102|103|104|106|137|138|143|144|146)",p.name,re.I):continue
+                  src=p.read_text();tree=ast.parse(src)
+                  imports=[]
+                  for n in ast.walk(tree):
+                      if isinstance(n,ast.Import):imports.extend(a.name for a in n.names)
+                      elif isinstance(n,ast.ImportFrom):imports.append(n.module or "")
+                  candidates.append({"path":str(p),"sha256":sha(p),"imports":sorted(set(imports)),"hpr_text_present":bool(re.search(r"\bhpr\b|\bhpr_",src,re.I)),"price_text_present":bool(re.search(r"pre.?off.*(?:odds|price)|timestamp.*(?:odds|price)",src,re.I))})
+              save(out/"candidate-model-source-inventory.json",candidates)
+              details={"jobs_checked":len(evidence),"successful_jobs":sum(r["conclusion"]=="success" for r in evidence),"jobs_with_actual_markers":sum(bool(r["markers"]) for r in evidence),"source_candidates":len(candidates),"note":"Evidence collection only; unresolved exact parity/resume/model eligibility must be reviewed, not automatically certified."}
+          report={"status":"INDEPENDENT_RESEARCH_TASK_COMPLETE","task":task,**details,"production_changed":False,"files":{p.name:sha(p) for p in out.iterdir()}}
+          save(pub/"receipt.json",report);print("STAGE296_RECEIPT",json.dumps(report),flush=True)
+          PY
+      - name: Encrypt and preserve provisional analysis
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage296-gnupg"
+          tar -C stage296-private -czf - . | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 --output stage296-output/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          (cd stage296-output && sha256sum receipt.json state.tar.gz.gpg > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage296-${{ matrix.task }}-${{ github.run_id }}
+          path: stage296-output/
+          retention-days: 90
+      - name: Verify durable analysis
+        run: |
+          set -euo pipefail
+          mkdir -p stage296-check stage296-restored
+          for delay in 0 3 6 12 24 48; do
+            sleep "$delay"
+            if gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "stage296-${{ matrix.task }}-$GITHUB_RUN_ID" --dir stage296-check; then break; fi
+          done
+          (cd stage296-check && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage296-gnupg"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt stage296-check/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage296-restored
+          python - <<'PY'
+          import hashlib,json,pathlib as P
+          r=json.loads(P.Path("stage296-check/receipt.json").read_text())
+          assert {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in P.Path("stage296-restored").iterdir()}==r["files"]
+          print("STAGE296_DURABLE_READBACK_PASS",flush=True)
+          PY
+      - name: Clean private files
+        if: always()
+        run: rm -rf stage296-input stage296-sealed stage296-private stage296-restored "$RUNNER_TEMP/stage296-gnupg"
