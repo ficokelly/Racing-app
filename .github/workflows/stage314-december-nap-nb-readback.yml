@@ -1,0 +1,129 @@
+name: Stage314 - December NAP NB performance readback
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage314-december-nap-nb-readback.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage314-december-parallel-completion
+  cancel-in-progress: false
+jobs:
+  research:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        task: [NAP_NB_READBACK]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      TASK: ${{ matrix.task }}
+      PYTHONPATH: .:scripts
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: d55bdbcb34988340d66f99b971b05e09767920f0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore only the required saved research outputs
+        run: |
+          set -euo pipefail
+          mkdir -p stage314-input stage314-private stage314-output
+          export GNUPGHOME="$RUNNER_TEMP/stage314-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          restore() {
+            local label="$1" aid="$2" run="$3" sha="$4" d="stage314-input/$1"
+            mkdir -p "$d/private"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$d/archive.zip"
+            echo "$sha  $d/archive.zip" | sha256sum --check
+            unzip -q "$d/archive.zip" -d "$d"
+            rm "$d/archive.zip"
+            (cd "$d" && sha256sum --check --strict SHA256SUMS)
+            gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$d/state.tar.gz.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$d/private"
+          }
+          restore closeout 16560376817 48854095607 0481f37e46d0e5b846f9ad149b397dd03692fb661c02b646ee1e08a62b00cea9
+      - name: Execute independent research task
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import collections as C,csv,hashlib,json,math,pathlib as P
+          root=P.Path("stage314-input");out=P.Path("stage314-private");pub=P.Path("stage314-output")
+          def sha(p):
+              with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          def read(p):return json.loads(P.Path(p).read_text())
+          def save(p,z):p.write_text(json.dumps(z,indent=2,allow_nan=False))
+          for d in root.iterdir():
+              r=read(d/"receipt.json")
+              assert {p.name:sha(p) for p in (d/"private").iterdir()}==r["files"]
+          close=root/"closeout/private"
+          hold=read(close/"nap-nb-prior-year-threshold-holdouts.json");assert len(hold)==600
+          valid=[r for r in hold if r["status"]=="PRIOR_YEAR_RETROSPECTIVE_POLICY"];assert len(valid)==440
+          # Separate each model and probability basis, and SR/ROI fitting objective.
+          # Never add duplicate observations from alternative policy objectives.
+          groups=C.defaultdict(list)
+          for r in valid:
+              groups[r["model"],r["probability_basis"],r["role"],r["objective"]].append(r)
+          summary=[]
+          for (model,basis,role,objective),rr in sorted(groups.items()):
+              for period,subset in [("all",rr)]+[(r["year"],[r]) for r in rr]:
+                  n=sum(r["test_n"] for r in subset)
+                  if not n:continue
+                  wins=sum(round(r["test_n"]*r["test_sr_pct"]/100) for r in subset if r["test_n"])
+                  pnl=math.fsum(r["test_n"]*r["test_roi_pct"]/100 for r in subset if r["test_n"])
+                  summary.append({"model":model,"basis":basis,"role":role,"objective":objective,"period":period,"n":n,"wins":wins,"sr_pct":100*wins/n,"roi_pct":100*pnl/n,"years":[r["year"] for r in subset]})
+          save(out/"nap-nb-holdout-summary.json",summary)
+          with (out/"nap-nb-holdout-performance.csv").open("w",newline="") as f:
+              fields=list(summary[0]);w=csv.DictWriter(f,fieldnames=fields);w.writeheader();w.writerows(summary)
+          for period in ("all","2024","2025","2026"):
+              for role in ("NAP","NB"):
+                  for objective in ("SR","ROI"):
+                      rr=[r for r in summary if r["period"]==period and r["role"]==role and r["objective"]==objective]
+                      # Minimum test sample 30 across pooled years, 10 for year-level display.
+                      eligible=[r for r in rr if r["n"]>=(30 if period=="all" else 10)]
+                      if eligible:
+                          best_sr=sorted(eligible,key=lambda z:(-z["sr_pct"],-z["roi_pct"],-z["n"],z["model"]))[:3]
+                          best_roi=sorted(eligible,key=lambda z:(-z["roi_pct"],-z["sr_pct"],-z["n"],z["model"]))[:3]
+                      else:best_sr=[];best_roi=[]
+                      print("STAGE314_HOLDOUT",json.dumps({"period":period,"role":role,"objective":objective,"eligible":len(eligible),"best_sr":best_sr,"best_roi":best_roi}),flush=True)
+          report={"status":"DECEMBER_NAP_NB_READBACK_COMPLETE","records":len(summary),"source_holdouts":len(hold),"qualified_holdouts":len(valid),"note":"Prior-year-selected threshold policies tested on subsequent December periods. Different models may qualify different days; pooled results are per model/basis/role/objective and are not matched across models. Minimum sample thresholds are display filters. Not native NAP/NB rules or prospective certification.","files":{p.name:sha(p) for p in out.iterdir()},"production_changed":False}
+          save(pub/"receipt.json",report);print("STAGE314_RECEIPT",json.dumps(report),flush=True)
+          PY
+      - name: Encrypt and preserve provisional analysis
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage314-gnupg"
+          tar -C stage314-private -czf - . | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 --output stage314-output/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          (cd stage314-output && sha256sum receipt.json state.tar.gz.gpg > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage314-${{ matrix.task }}-${{ github.run_id }}
+          path: stage314-output/
+          retention-days: 90
+      - name: Verify durable analysis
+        run: |
+          set -euo pipefail
+          mkdir -p stage314-check stage314-restored
+          for delay in 0 3 6 12 24 48; do
+            sleep "$delay"
+            if gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "stage314-${{ matrix.task }}-$GITHUB_RUN_ID" --dir stage314-check; then break; fi
+          done
+          (cd stage314-check && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage314-gnupg"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt stage314-check/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage314-restored
+          python - <<'PY'
+          import hashlib,json,pathlib as P
+          r=json.loads(P.Path("stage314-check/receipt.json").read_text())
+          assert {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in P.Path("stage314-restored").iterdir()}==r["files"]
+          print("STAGE314_DURABLE_READBACK_PASS",flush=True)
+          PY
+      - name: Clean private files
+        if: always()
+        run: rm -rf stage314-input stage314-sealed stage314-private stage314-restored "$RUNNER_TEMP/stage314-gnupg"
