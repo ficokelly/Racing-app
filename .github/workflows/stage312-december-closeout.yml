@@ -1,0 +1,183 @@
+name: Stage312 - December closeout and eligibility register
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage312-december-closeout.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage312-december-parallel-completion
+  cancel-in-progress: false
+jobs:
+  research:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        task: [CLOSEOUT]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      TASK: ${{ matrix.task }}
+      PYTHONPATH: .:scripts
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: d55bdbcb34988340d66f99b971b05e09767920f0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore only the required saved research outputs
+        run: |
+          set -euo pipefail
+          mkdir -p stage312-input stage312-private stage312-output
+          export GNUPGHOME="$RUNNER_TEMP/stage312-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          restore() {
+            local label="$1" aid="$2" run="$3" sha="$4" d="stage312-input/$1"
+            mkdir -p "$d/private"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$d/archive.zip"
+            echo "$sha  $d/archive.zip" | sha256sum --check
+            unzip -q "$d/archive.zip" -d "$d"
+            rm "$d/archive.zip"
+            (cd "$d" && sha256sum --check --strict SHA256SUMS)
+            gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$d/state.tar.gz.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$d/private"
+          }
+          restore settlement 16555248236 48846207276 0c83bb0e07feba68dbf6df543fd448ebd583d2ccc83604a85db06bb537e575af
+          restore taxonomy 16543067855 48822389261 2899ad0da3a1810ec0d3eca41763a64028d546ecf2cb895887811dcd7768d750
+          restore comparison 16555789931 48847841779 92a6301bb450c471001c05279b000d4c46f3e3bd9ebb5b9c0ac6fe5ec3f0757c
+          restore probability 16558263349 48850928386 18e22e309383539aa3a2e27e023be5e8423ef8137caf58ee22afc221386e0b49
+      - name: Execute independent research task
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import collections as C,csv,hashlib,json,math,pathlib as P
+          from import_historical_ukie import normname
+          inp=P.Path("stage312-input");out=P.Path("stage312-private");pub=P.Path("stage312-output")
+          def sha(p):
+              with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          def read(p):return json.loads(P.Path(p).read_text())
+          def save(p,z):p.write_text(json.dumps(z,indent=2,allow_nan=False))
+          receipts={}
+          for d in inp.iterdir():
+              r=read(d/("report.json" if (d/"report.json").is_file() else "receipt.json"))
+              assert {p.name:sha(p) for p in (d/"private").iterdir()}==r["files"],d
+              receipts[d.name]=r
+          base=inp/"settlement/private";cmp=inp/"comparison/private";prob=inp/"probability/private"
+          rows=read(base/"settled-selections.json");assert len(rows)==383486
+          tax=read(inp/"taxonomy/private/canonical-race-types.json");assert len(tax)==2914
+          eq=read(base/"ranking-equivalence.json");assert len(eq)==75 and sum(map(len,eq))==77
+          assert not read(base/"settlement-exceptions.json")
+          cal=read(prob/"horse-probability-calibration.json");assert len(cal)==191743
+          leaders=read(cmp/"matched-cohort-leaders.json");assert len(leaders)==360
+          folds=read(cmp/"prior-year-routing-holdouts.json");assert len(folds)==295
+          models=C.defaultdict(dict)
+          for r in rows:
+              assert r["race_id"] in tax and r["sp"]>1 and math.isfinite(r["pnl"])
+              p=models[r["model"]].setdefault(r["race_id"],{})
+              assert r["rank"] not in p;p[r["rank"]]=r
+          assert len(models)==77
+          assert all(set(p)=={1,2} for g in models.values() for p in g.values())
+          assert set(models)=={m for group in eq for m in group}
+          covered=C.Counter();native=C.Counter();statuses=C.defaultdict(C.Counter);seen=set();days=C.defaultdict(lambda:C.defaultdict(list))
+          for r in cal:
+              m,rid=r["model"],r["race_id"];k=(m,rid)
+              assert k not in seen;seen.add(k)
+              a,b=models[m][rid][1],models[m][rid][2]
+              assert normname(r["rank1"])==a["horse_key"] and normname(r["rank2"])==b["horse_key"]
+              statuses[m][r["status"]]+=1
+              if r["p1"] is not None:
+                  assert r["p2"] is not None and 0<=r["p1"]<=1 and 0<=r["p2"]<=1
+                  covered[m]+=1
+                  native[m]+=int(r["probability_basis"]=="NATIVE_PROBABILITY")
+                  if r["field_size"]>=5 and r["relative_probability_advantage"] is not None:
+                      days[m,r["probability_basis"]][r["date"]].append(r)
+          assert len(seen)==sum(map(len,models.values()))==191743
+          assert sum(covered.values())==157336 and sum(native.values())==8215
+          representative={m:min(g) for g in eq for m in g}
+          audit=[]
+          for m,g in sorted(models.items()):
+              n=len(g);scope=C.Counter(tax[r]["canonical_discipline"] for r in g)
+              year=C.Counter(tax[r]["date"][:4] for r in g)
+              audit.append({"model":m,"ranking_representative":representative[m],"duplicate_observed_rankings":m!=representative[m],"settled_races":n,"scope":dict(scope),"years":dict(year),"available_probability_races":covered[m],"native_probability_races":native[m],"probability_status_counts":dict(statuses[m]),"historical_comparison_status":"SETTLED_RETROSPECTIVE_ONLY","live_certification":"NOT_CERTIFIED","native_nap_nb_certification":"NOT_CERTIFIED"})
+          save(out/"model-eligibility-register.json",audit)
+          save(out/"ranking-equivalence.json",eq)
+          # Reuse the supported probability records. For each basis, learn thresholds on
+          # earlier years only; this is a retrospective policy experiment, not native rules.
+          policies=[(p,g) for p in range(10,91,5) for g in range(0,151,5)]
+          def results_by_year(ds):
+              buckets=C.defaultdict(lambda:[0,0,0.,0,0,0.])
+              for day,rr in ds.items():
+                  rr=sorted(rr,key=lambda r:(-r["p1"],-r["relative_probability_advantage"]))
+                  for p in range(10,91,5):
+                      pp=[r for r in rr if r["p1"]>=p/100]
+                      if not pp:break
+                      for g in range(0,151,5):
+                          z=[r for r in pp if r["relative_probability_advantage"]>=g/100]
+                          if not z:break
+                          key=lambda r:(r["p1"],r["relative_probability_advantage"])
+                          v=buckets[day[:4],p,g]
+                          for i in range(min(2,len(z))):
+                              if (i and key(z[i])==key(z[i-1])) or (i+1<len(z) and key(z[i])==key(z[i+1])):break
+                              j=i*3;v[j]+=1;v[j+1]+=int(z[i]["rank1_win"]);v[j+2]+=z[i]["rank1_pnl"]
+              return buckets
+          hold=[]
+          for (m,basis),ds in sorted(days.items()):
+              years=sorted({d[:4] for d in ds})
+              if len(years)<2:continue
+              scores=results_by_year(ds)
+              for year in years[1:]:
+                  earlier=[y for y in years if y<year]
+                  for i,role in ((0,"NAP"),(3,"NB")):
+                      options=[]
+                      for p,g in policies:
+                          n,w,pnl=[sum(scores[y,p,g][i+j] for y in earlier) for j in range(3)]
+                          if n>=30:options.append((p,g,n,w,pnl))
+                      if not options:
+                          hold.append({"model":m,"probability_basis":basis,"year":year,"role":role,"status":"INSUFFICIENT_PRIOR_QUALIFIERS"});continue
+                      for objective in ("SR","ROI"):
+                          p,g,n,w,pnl=max(options,key=lambda z:(z[3]/z[2],z[4]/z[2],z[2],-z[0],-z[1]) if objective=="SR" else (z[4]/z[2],z[3]/z[2],z[2],-z[0],-z[1]))
+                          tn,tw,tp=scores[year,p,g][i:i+3]
+                          hold.append({"model":m,"probability_basis":basis,"year":year,"role":role,"objective":objective,"minimum_probability_pct":p,"minimum_relative_advantage_pct":g,"prior_n":n,"prior_sr_pct":100*w/n,"prior_roi_pct":100*pnl/n,"test_n":tn,"test_sr_pct":100*tw/tn if tn else None,"test_roi_pct":100*tp/tn if tn else None,"status":"PRIOR_YEAR_RETROSPECTIVE_POLICY"})
+          save(out/"nap-nb-prior-year-threshold-holdouts.json",hold)
+          save(out/"closeout.json",{"status":"DECEMBER_RETROSPECTIVE_COMPARISON_COMPLETE_WITH_LIMITATIONS","models":77,"distinct_profiles":75,"settled_selections":len(rows),"sp_coverage_pct":100,"model_races":len(cal),"supported_probabilities":sum(covered.values()),"unavailable_probabilities":len(cal)-sum(covered.values()),"native_probability_races":sum(native.values()),"matched_comparison_rows":receipts["comparison"]["comparison_rows"],"cohorts":len(leaders),"routing_holdouts":len(folds),"threshold_holdouts":len(hold),"threshold_holdout_status_counts":dict(C.Counter(r["status"] for r in hold)),"native_nap_nb_certified_models":0,"live_certified_models":0,"limitations":["Scope is historical December AW and jumps, not prospective evidence; some frozen configurations were selected after earlier test periods.","Duplicate groups represent identical observed rank1/rank2 selections, not identical underlying code.","Earlier verified input and artifact evidence is retained; not a claim of archived pre-off parity or interruption parity for all models.","Native probability and prior-score research are separated. Missing or unsupported probabilities remain null.","NAP/NB threshold experiments are not original native qualification rules. Original daily rule and tie-break evidence was not established. No production changes."]})
+          report={**read(out/"closeout.json"),"production_changed":False,"files":{p.name:sha(p) for p in out.iterdir()}}
+          save(pub/"receipt.json",report);print("STAGE312_RECEIPT",json.dumps(report),flush=True)
+          PY
+      - name: Encrypt and preserve provisional analysis
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage312-gnupg"
+          tar -C stage312-private -czf - . | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 --output stage312-output/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          (cd stage312-output && sha256sum receipt.json state.tar.gz.gpg > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage312-${{ matrix.task }}-${{ github.run_id }}
+          path: stage312-output/
+          retention-days: 90
+      - name: Verify durable analysis
+        run: |
+          set -euo pipefail
+          mkdir -p stage312-check stage312-restored
+          for delay in 0 3 6 12 24 48; do
+            sleep "$delay"
+            if gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "stage312-${{ matrix.task }}-$GITHUB_RUN_ID" --dir stage312-check; then break; fi
+          done
+          (cd stage312-check && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage312-gnupg"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt stage312-check/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage312-restored
+          python - <<'PY'
+          import hashlib,json,pathlib as P
+          r=json.loads(P.Path("stage312-check/receipt.json").read_text())
+          assert {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in P.Path("stage312-restored").iterdir()}==r["files"]
+          print("STAGE312_DURABLE_READBACK_PASS",flush=True)
+          PY
+      - name: Clean private files
+        if: always()
+        run: rm -rf stage312-input stage312-sealed stage312-private stage312-restored "$RUNNER_TEMP/stage312-gnupg"
