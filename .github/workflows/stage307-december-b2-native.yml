@@ -1,0 +1,199 @@
+name: Stage307 - December B2 original smoothed feature replay
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage307-december-b2-native.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage307-december-native-ab
+  cancel-in-progress: false
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        model: [B2]
+    env:
+      MODEL: ${{ matrix.model }}
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_RUN: '48500430558'
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 0d9dd1246fee0cd8288b166f51c141dc8be6daab
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Pin existing verified source and validate code prerequisites
+        run: |
+          set -euo pipefail
+          mkdir -p stage239-work/{prior,evidence,restored,sealed} research253
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" | jq -e '.status=="completed" and .conclusion=="success" and .path==".github/workflows/stage252-thursday-hpr-repair.yml"' >/dev/null
+          gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name stage252-thursday-hpr-repair-2026-12-10 --dir stage239-work/prior
+          jq -e '.target_exclusive=="2026-12-10" and .production_changed==false and .views.shared.through=="2026-12-09"' stage239-work/prior/checkpoint-manifest.json >/dev/null
+          jq -e --argjson r "$SOURCE_RUN" '.source_run==$r and .status=="ENCRYPTED_ACTIONS_ARTIFACT_SAVED" and .artifact_id>0' stage239-work/prior/checkpoint-receipt.json >/dev/null
+          cp stage239-work/prior/checkpoint-receipt.json stage239-work/checkpoint-input-receipt.json
+          pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2
+          python -m py_compile scripts/stage30_gap_aware_abcd.py scripts/stage38_model_dz_live.py scripts/rules_race_scope.py
+          python scripts/stage30_gap_aware_abcd.py --self-test
+          python scripts/stage38_model_dz_live.py self-test
+          python scripts/rules_race_scope.py
+          echo STATIC_BASELINE_TESTS_PASSED
+      - name: Restore pinned encrypted archive (no HPR calculation)
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          w=stage239-work
+          aid=$(jq -er '.artifact_id' "$w/checkpoint-input-receipt.json")
+          expected=$(jq -er '.artifact_digest' "$w/checkpoint-input-receipt.json" | sed 's/^sha256://')
+          source=$(jq -er '.source_run' "$w/checkpoint-input-receipt.json")
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" > "$w/artifact-meta.json"
+          jq -e --arg sha "sha256:$expected" --argjson source "$source" '.expired==false and .digest==$sha and .workflow_run.id==$source' "$w/artifact-meta.json" >/dev/null
+          curl --fail --location --show-error --progress-bar --connect-timeout 15 --retry 1 --retry-all-errors --retry-delay 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$w/sealed.zip.part" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          mv "$w/sealed.zip.part" "$w/sealed.zip"
+          echo "$expected  $w/sealed.zip" | sha256sum --check
+          unzip -q "$w/sealed.zip" -d "$w/sealed";rm "$w/sealed.zip"
+          (cd "$w/sealed" && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage248-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          cat "$w"/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$w/restored"
+          rm -rf "$w/sealed"
+      - name: Verify completed source preflight
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/48519905460" | jq -e '.conclusion=="success"' >/dev/null
+      - name: Restore exact historical A and B engines
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import stage101_all_models_compare as S
+          S.install_engines()
+          PY
+      - name: Replay original smoothed historical A features and frozen B2 score
+        run: |
+          set -euo pipefail
+          mkdir -p stage307-private stage307-output
+          cat > "$RUNNER_TEMP/stage307.py" <<'PY'
+          import base64,collections as K,csv,gzip,hashlib,json,math,pathlib as P,re
+          import stage16_history_model as A
+          import stage148_daily_ab as B2
+          from scripts.rules_race_scope import classify,RULES
+          def sha(p):
+              with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          def save(p,z):
+              tmp=p.with_suffix(p.suffix+".tmp");tmp.write_text(json.dumps(z,allow_nan=False));tmp.replace(p)
+          source=P.Path(".github/workflows/stage13-strategy-learning.yml").read_text()
+          line=next(x for x in source.splitlines() if x.endswith("> scripts/stage16_score.py"))
+          live=gzip.decompress(base64.b64decode(re.search(r"printf '%s' '([^']+)'",line).group(1))).decode()
+          mapping={"trainer_historical_rate":"trainer_win_rate","trainer_course_historical_rate":"trainer_course_win_rate","course_prior_wins_rate":"horse_course_win_rate","prior_distance_wins_rate":"horse_distance_win_rate"}
+          for k,v in mapping.items():assert f"'{k}':round(z['{v}'],4)" in live
+          assert "'prior_starts':int(round(math.expm1(z['horse_starts'])))" in live
+          def features(state,row,field):
+              # Mask all target outcomes and odds before invoking native historical feature engine.
+              clean=tuple(row[:14])+(None,"declared",None)
+              z=state.make(clean,field)
+              return {**{k:round(z[v],4) for k,v in mapping.items()},"prior_starts":int(round(math.expm1(z["horse_starts"])))}
+          root=P.Path("stage239-work/restored");db=root/"shared/candidate.sqlite";ref=root/"shared/candidate-reference.csv"
+          manifest=json.loads((root/"manifest.json").read_text());assert sha(db)==manifest["views"]["shared"]["database_sha256"] and sha(ref)==manifest["views"]["shared"]["reference_sha256"]
+          target={}
+          with ref.open(encoding="utf-8-sig",newline="") as f:
+              for r in csv.DictReader(f):
+                  day=r["date"]
+                  if not "2023-12-09"<=day<="2026-12-09" or day[5:7]!="12":continue
+                  if classify(r["race_type"],r["race_name"],r["region_scope"])!=RULES:continue
+                  rid=str(r["stage2_race_id"]);v=(day,r["race_name"],r["race_type"],r["region_scope"])
+                  if rid in target:assert target[rid]==v
+                  target[rid]=v
+          assert len(target)==2914
+          state=A.State();out=P.Path("stage307-private");pub=P.Path("stage307-output");by=K.defaultdict(list);missing={};scored=set()
+          def num(v):
+              try:f=float(v);return f if math.isfinite(f) and f>1 else None
+              except (ValueError,TypeError):return None
+          def score(g):
+              rid=str(g[0][0]);date=str(g[0][1])
+              if rid not in target:return
+              try:
+                  live=[r for r in g if A.started(r[:17])]
+                  if len(live)<2 or sum(r[14]==1 for r in live)!=1:missing[rid]="NATIVE_FIELD_ELIGIBILITY";return
+                  names=[B2.normalize(r[6]) for r in live]
+                  if len(set(names))!=len(names) or not all(names):missing[rid]="AMBIGUOUS_HORSE_NAME";return
+                  fs=[features(state,r,len(live)) for r in live]
+                  values=[B2.b2_score(f) for f in fs]
+                  order=sorted(range(len(live)),key=lambda i:(-values[i],-fs[i]["prior_starts"],names[i]))
+                  for rank,i in enumerate(order,1):
+                      by[date].append({"model":"STAGE148_B2_NATIVE_A_FEATURE_REPLAY","race_id":rid,"date":date,"rank":rank,"horse":live[i][6],"course":str(g[0][2]),"race_type":target[rid][2],"race_name":target[rid][1],"region":target[rid][3],"score":values[i],"win_probability":None,"features":fs[i],"sp":num(live[i][16]),"win":bool(live[i][14]==1),"finish":live[i][14],"sample_role":"RETROSPECTIVE_FROZEN_B2"})
+                  scored.add(rid)
+              except Exception as e:
+                  missing[rid]="ERROR:"+repr(e);print("STAGE307_RACE_ERROR",rid,repr(e),flush=True)
+          def finish(day,pending):
+              if day is None:return
+              for g in pending:score(g)
+              if day in by:save(out/(day+".json"),by[day])
+              for g in pending:
+                  for row in g:state.update(row[:17])
+              if day.startswith("2026-12"):print("STAGE307_DAY",day,len(by.get(day,[])),flush=True)
+          pending=[];previous=None
+          for i,g in enumerate(A.iter_races(db,"2026-12-10"),1):
+              day=str(g[0][1])
+              if previous is not None and day!=previous:finish(previous,pending);pending=[]
+              pending.append(g);previous=day
+              if i%50000==0:print("STAGE307_WARMUP",i,day,flush=True)
+          finish(previous,pending)
+          for rid in set(target)-scored-set(missing):missing[rid]="SOURCE_RACE_NOT_FOUND"
+          assert scored and len(scored)+len(missing)==len(target)
+          save(out/"unscored.json",missing)
+          save(out/"native-source-fingerprints.json",{str(p):sha(p) for p in (P.Path(A.__file__),P.Path(B2.__file__),P.Path(".github/workflows/stage13-strategy-learning.yml"))})
+          report={"status":"B2_NATIVE_FEATURE_REPLAY_PROVISIONAL","target":len(target),"scored":len(scored),"excluded":len(missing),"exclusion_counts":dict(K.Counter(missing.values())),"full_field_rows":sum(map(len,by.values())),"source_database_sha256":manifest["views"]["shared"]["database_sha256"],"limitations":["Uses original Stage148 score and original Stage16 source mapping including smoothed rates rounded to four decimals and recovered prior starts. Native historical state is advanced only after each day. Current source archive, not original archived daily pre-off inputs; independent archived live feature/identity parity and settlement pending. Scores are not probabilities. No HPR."],"files":{p.name:sha(p) for p in out.iterdir()}}
+          save(pub/"receipt.json",report);print("STAGE307_RECEIPT",json.dumps(report),flush=True)
+          PY
+          python -m py_compile "$RUNNER_TEMP/stage307.py"
+          python -u "$RUNNER_TEMP/stage307.py"
+      - name: Seal research outputs
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage307-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          tar -C stage307-private -czf - . | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 --output stage307-output/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          (cd stage307-output && sha256sum receipt.json state.tar.gz.gpg > SHA256SUMS)
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage307-${{ matrix.model }}-${{ github.run_id }}
+          path: stage307-output/
+          retention-days: 90
+      - name: Read back verified archive
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          mkdir -p stage307-check stage307-restored
+          for delay in 0 3 6 12 24 48; do
+            sleep "$delay"
+            if gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "stage307-${{ matrix.model }}-$GITHUB_RUN_ID" --dir stage307-check; then break; fi
+          done
+          (cd stage307-check && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage307-gnupg"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt stage307-check/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage307-restored
+          python - <<'PY'
+          import hashlib,json,pathlib as P
+          r=json.loads(P.Path("stage307-check/receipt.json").read_text())
+          assert {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in P.Path("stage307-restored").iterdir()}==r["files"]
+          print("STAGE307_DURABLE_READBACK_PASS",flush=True)
+          PY
+      - name: Cleanup private source
+        if: always()
+        run: rm -rf stage239-work stage307-private stage307-restored "$RUNNER_TEMP/stage248-gnupg" "$RUNNER_TEMP/stage307-gnupg"
