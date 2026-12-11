@@ -1,0 +1,183 @@
+name: Stage313 - January non-HPR source and scope preflight
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage313-january-research-preflight.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage313-december-research-preflight
+  cancel-in-progress: false
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_RUN: '48500430558'
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Pin existing verified source and validate code prerequisites
+        run: |
+          set -euo pipefail
+          mkdir -p stage239-work/{prior,evidence,restored,sealed} research313
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16560376817" | jq -e '.expired==false and .digest=="sha256:0481f37e46d0e5b846f9ad149b397dd03692fb661c02b646ee1e08a62b00cea9" and .workflow_run.id==48854095607' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" | jq -e '.status=="completed" and .conclusion=="success" and .path==".github/workflows/stage252-thursday-hpr-repair.yml"' >/dev/null
+          gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name stage252-thursday-hpr-repair-2026-12-10 --dir stage239-work/prior
+          jq -e '.target_exclusive=="2026-12-10" and .production_changed==false and .views.shared.through=="2026-12-09"' stage239-work/prior/checkpoint-manifest.json >/dev/null
+          jq -e --argjson r "$SOURCE_RUN" '.source_run==$r and .status=="ENCRYPTED_ACTIONS_ARTIFACT_SAVED" and .artifact_id>0' stage239-work/prior/checkpoint-receipt.json >/dev/null
+          cp stage239-work/prior/checkpoint-receipt.json stage239-work/checkpoint-input-receipt.json
+          pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2
+          python -m py_compile scripts/stage30_gap_aware_abcd.py scripts/stage38_model_dz_live.py scripts/stage49_model_d_top_two.py scripts/stage50_model_d2_optimise.py scripts/stage51_model_d2_form_enhancements.py scripts/stage52_race_trends_d2.py scripts/stage60_historical_winner_profiles.py scripts/stage61_race_trend_engine.py scripts/stage137_frozen_d_race_type_walkforward.py scripts/stage143_frozen_d_specialist_weights_2026.py scripts/stage144_named_race_trends_2026.py
+          python scripts/stage30_gap_aware_abcd.py --self-test
+          python scripts/stage38_model_dz_live.py self-test
+          python scripts/rules_race_scope.py
+          echo STATIC_BASELINE_TESTS_PASSED
+      - name: Restore pinned encrypted archive (no HPR calculation)
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          w=stage239-work
+          aid=$(jq -er '.artifact_id' "$w/checkpoint-input-receipt.json")
+          expected=$(jq -er '.artifact_digest' "$w/checkpoint-input-receipt.json" | sed 's/^sha256://')
+          source=$(jq -er '.source_run' "$w/checkpoint-input-receipt.json")
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" > "$w/artifact-meta.json"
+          jq -e --arg sha "sha256:$expected" --argjson source "$source" '.expired==false and .digest==$sha and .workflow_run.id==$source' "$w/artifact-meta.json" >/dev/null
+          curl --fail --location --show-error --progress-bar --connect-timeout 15 --retry 1 --retry-all-errors --retry-delay 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$w/sealed.zip.part" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          mv "$w/sealed.zip.part" "$w/sealed.zip"
+          echo "$expected  $w/sealed.zip" | sha256sum --check
+          unzip -q "$w/sealed.zip" -d "$w/sealed";rm "$w/sealed.zip"
+          (cd "$w/sealed" && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage248-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          cat "$w"/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$w/restored"
+          rm -rf "$w/sealed"
+      - name: Read-only source census and model dependency inventory
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import ast,collections as C,csv,hashlib,json,pathlib as P,sqlite3,time
+          from scripts.rules_race_scope import classify,RULES
+          t=time.monotonic();root=P.Path("stage239-work/restored")
+          manifest=json.loads((P.Path("stage239-work/prior")/"checkpoint-manifest.json").read_text())
+          assert json.loads((root/"manifest.json").read_text())==manifest
+          db=root/"shared/candidate.sqlite";ref=root/"shared/candidate-reference.csv"
+          def sha(p):
+              with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          assert sha(db)==manifest["views"]["shared"]["database_sha256"]
+          assert sha(ref)==manifest["views"]["shared"]["reference_sha256"]
+          scope={}
+          with ref.open(encoding="utf-8-sig",newline="") as f:
+              rows=csv.DictReader(f);assert {"stage2_race_id","date","region_scope","race_type","race_name"}<=set(rows.fieldnames)
+              for r in rows:
+                  if "2023-12-09"<=r["date"]<="2026-12-09":
+                      key=r["stage2_race_id"]; val=(r["date"],r["region_scope"],classify(r["race_type"],r["race_name"],r["region_scope"]))
+                      if key in scope and scope[key]!=val:scope[key]=("","","CONFLICT")
+                      else:scope[key]=val
+          counts=C.Counter();january_scope={};january_starters=C.Counter();january_missing_sp=C.Counter()
+          with sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True) as c:
+              assert c.execute("PRAGMA quick_check").fetchone()==("ok",)
+              bounds=c.execute("SELECT MIN(race_date),MAX(race_date),COUNT(*) FROM historical_races").fetchone()
+              assert bounds[1]==manifest["views"]["shared"]["through"]=="2026-12-09"
+              assert bounds[2]==manifest["views"]["shared"]["races"]
+              for rid,d in c.execute("SELECT id,race_date FROM historical_races WHERE race_date BETWEEN ? AND ?",("2023-12-09","2026-12-09")):
+                  r=scope.get(str(rid));status=r[2] if r and r[0]==d else "UNMATCHED_REFERENCE"
+                  counts[(d[:7],status)]+=1
+                  if d[5:7]=="01" and status==RULES:january_scope[str(rid)]=d
+              assert january_scope and {d[:4] for d in january_scope.values()}=={"2024","2025","2026"}
+              for rid,d,finish,outcome,sp in c.execute("SELECT r.id,r.race_date,u.finish_pos,u.outcome,u.sp_decimal FROM historical_races r JOIN historical_runs u ON r.id=u.race_id WHERE r.race_date BETWEEN ? AND ? AND substr(r.race_date,6,2)='01'",("2024-01-01","2026-01-31")):
+                  if str(rid) not in january_scope:continue
+                  # Raw runner counts only; native starter validation follows.
+                  january_starters[d[:7]]+=1
+                  if sp is None or not isinstance(sp,(int,float)) or sp<=1:january_missing_sp[d[:7]]+=1
+              cols={r[1] for r in c.execute("PRAGMA table_info(historical_runs)")}
+              assert {"horse_name","horse_source_id","finish_pos","outcome","sp_decimal","race_comment","official_rating","weight_lbs"}<=cols
+          inventory=[]
+          for p in sorted(P.Path("scripts").glob("*.py")):
+              if not any(x in p.name for x in ("stage30_","stage38_model","stage49_","stage50_","stage51_","stage52_","stage60_","stage61_","stage101_","stage137_","stage143_frozen","stage144_")):continue
+              tree=ast.parse(p.read_text());imports=[]
+              for n in ast.walk(tree):
+                  if isinstance(n,ast.Import):imports.extend(x.name for x in n.names)
+                  elif isinstance(n,ast.ImportFrom):imports.append(n.module or "")
+              inventory.append({"file":str(p),"sha256":sha(p),"imports":sorted(set(imports)),"direct_hpr_import_markers":[v for v in imports if "hpr" in v.lower()],"status":"STATIC_INVENTORY_NOT_PARITY_CERTIFIED"})
+          result={"status":"SOURCE_PINNED_STATIC_PREFLIGHT","date_window":["2023-12-09","2026-12-09"],"database_sha256":manifest["views"]["shared"]["database_sha256"],"reference_sha256":manifest["views"]["shared"]["reference_sha256"],"source_run":48500430558,"archive_bounds":bounds,"month_scope_counts":[{"month":m,"scope":s,"races":n} for (m,s),n in sorted(counts.items())],"january_races":len(january_scope),"january_raw_runner_counts":dict(january_starters),"january_raw_missing_sp_counts":dict(january_missing_sp),"inventory":inventory,"elapsed_seconds":round(time.monotonic()-t,2),"note":"Race census only; no exhaustive horse form audit, no HPR calculation, no scoring or live changes."}
+          P.Path("research313/source-preflight.json").write_text(json.dumps(result,indent=2))
+          print("JANUARY_CENSUS",json.dumps([r for r in result["month_scope_counts"] if r["month"].endswith("-01")]),flush=True)
+          print("SOURCE_PREFLIGHT",json.dumps({k:v for k,v in result.items() if k not in ("month_scope_counts","inventory")}),flush=True)
+          PY
+      - name: Checkpoint fault isolation synthetic smoke test
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib,json,pathlib as P,tempfile
+          def canonical(x):return json.dumps(x,sort_keys=True,separators=(",",":")).encode()
+          def digest(x):return hashlib.sha256(x).hexdigest()
+          def save(p,payload):
+              b=canonical(payload);tmp=p.with_suffix(".tmp");tmp.write_bytes(b);tmp.replace(p)
+              assert p.read_bytes()==b
+              return digest(b)
+          with tempfile.TemporaryDirectory() as t:
+              root=P.Path(t);receipts={}
+              def step(i,inject=False):
+                  p=root/f"race-{i}.json"
+                  if p.exists():
+                      raw=p.read_bytes()
+                      if digest(raw)==receipts.get(i) and json.loads(raw)["race"]==i:return "REUSED"
+                  if inject:raise ValueError("isolated synthetic race error")
+                  receipts[i]=save(p,{"race":i,"model":"synthetic","score":i*2})
+                  return "SAVED"
+              assert step(1)=="SAVED"
+              try:step(2,True)
+              except ValueError:pass
+              assert step(3)=="SAVED"
+              before=(root/"race-1.json").read_bytes()
+              assert step(1)=="REUSED" and step(2)=="SAVED" and step(3)=="REUSED"
+              assert (root/"race-1.json").read_bytes()==before
+              (root/"race-2.json").write_text("corrupt")
+              assert step(2)=="SAVED"
+              assert len(list(root.glob("race-*.json")))==3
+              assert all(digest((root/f"race-{i}.json").read_bytes())==receipts[i] for i in (1,2,3))
+          P.Path("research313/checkpoint-smoke.json").write_text(json.dumps({"status":"SYNTHETIC_LOCAL_PASS","tests":["isolated race error","resume missing race","skip valid outputs","repair corrupt chunk"],"note":"Local smoke only, durable upload/readback and model parity still required."},indent=2))
+          print("CHECKPOINT_LOCAL_SMOKE_PASS",flush=True)
+          PY
+          (cd research313 && sha256sum *.json > SHA256SUMS)
+      - name: Save research preflight (aggregate metadata only)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage313-january-source-preflight-${{ github.run_id }}
+          path: research313/
+          retention-days: 90
+          if-no-files-found: warn
+      - name: Remove private restored history
+        if: always()
+        run: rm -rf stage239-work "$RUNNER_TEMP/stage248-gnupg"
+  readback:
+    needs: preflight
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: stage313-january-source-preflight-${{ github.run_id }}
+          path: research313
+      - name: Verify durable report from separate runner
+        run: |
+          set -euo pipefail
+          cd research313
+          sha256sum --check SHA256SUMS
+          jq -e '.status=="SOURCE_PINNED_STATIC_PREFLIGHT"' source-preflight.json >/dev/null
+          jq -e '.status=="SYNTHETIC_LOCAL_PASS"' checkpoint-smoke.json >/dev/null
+          echo JANUARY_PREFLIGHT_DURABLE_READBACK_PASS
