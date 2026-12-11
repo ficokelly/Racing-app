@@ -1,0 +1,160 @@
+name: Stage303 - Native legacy probability holdout assessment
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage303-native-probability-holdout.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage303-december-parallel-completion
+  cancel-in-progress: false
+jobs:
+  research:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        task: [NATIVE_PROBABILITY_HOLDOUT]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      TASK: ${{ matrix.task }}
+      PYTHONPATH: .:scripts
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: d55bdbcb34988340d66f99b971b05e09767920f0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore only the required saved research outputs
+        run: |
+          set -euo pipefail
+          mkdir -p stage303-input stage303-private stage303-output
+          export GNUPGHOME="$RUNNER_TEMP/stage303-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          restore() {
+            local label="$1" aid="$2" run="$3" sha="$4" d="stage303-input/$1"
+            mkdir -p "$d/private"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$d/archive.zip"
+            echo "$sha  $d/archive.zip" | sha256sum --check
+            unzip -q "$d/archive.zip" -d "$d"
+            rm "$d/archive.zip"
+            (cd "$d" && sha256sum --check --strict SHA256SUMS)
+            gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$d/state.tar.gz.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$d/private"
+          }
+          restore settlement 16550030839 48832003858 2a04e890ce6ea76269af9ca87d31beafe9a7393ef6974cf8081e1ef9fd99e007
+      - name: Execute independent research task
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import ast,collections as C,csv,hashlib,itertools,json,math,os,pathlib as P,re,subprocess
+          from import_historical_ukie import normname
+          task=os.environ["TASK"];inp=P.Path("stage303-input");out=P.Path("stage303-private");pub=P.Path("stage303-output")
+          def sha(p):
+              with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          def read(p):return json.loads(P.Path(p).read_text())
+          def save(p,z):P.Path(p).write_text(json.dumps(z,indent=2,allow_nan=False))
+          for d in inp.iterdir():
+              r=read(d/("report.json" if (d/"report.json").is_file() else "receipt.json"))
+              assert {p.name:sha(p) for p in (d/"private").iterdir()}==r["files"],d
+          rows=read(inp/"settlement/private/legacy-full-field.json")
+          groups=C.defaultdict(list)
+          for r in rows:groups[r["model"],r["race_id"]].append(r)
+          assert len(groups)==8215
+          by=C.defaultdict(lambda:C.defaultdict(list))
+          for (model,rid),rr in groups.items():
+              rr.sort(key=lambda r:r["rank"])
+              assert [r["rank"] for r in rr]==list(range(1,len(rr)+1))
+              assert len({r["date"] for r in rr})==1
+              p=[r["win_probability"] for r in rr]
+              assert all(math.isfinite(x) and 0<=x<=1 for x in p) and abs(sum(p)-1)<1e-5
+              win=[i for i,r in enumerate(rr) if r["win"]]
+              y=win[0] if len(win)==1 else None
+              by[model][rr[0]["date"]].append((rid,rr,p,y))
+          temps=[.5,.65,.8,.9,1.,1.1,1.25,1.5,1.75,2.,2.5,3.]
+          def prob(p,t):
+              if t==1.:return [x/sum(p) for x in p]
+              z=[math.log(max(x,1e-15))/t for x in p];v=[math.exp(x-max(z)) for x in z];s=sum(v)
+              return [x/s for x in v]
+          def loss(z,t):
+              p,y=z[2],z[3]
+              assert y is not None
+              return -math.log(max(1e-15,prob(p,t)[y]))
+          # Native probabilities already fitted before the 2025 holdout.
+          # Recalibration must not use discovery/confirmation outcomes from 2023/24.
+          # Evaluate only 2026 using earlier December 2025/26 outcomes.
+          outputs=[];audit=[];metrics=C.defaultdict(lambda:[0,0.,0.,0.,0.]);accepted=0
+          for m,days in sorted(by.items()):
+              prior=[]
+              for day,rr in sorted(days.items()):
+                  fit_temp=None
+                  if day>="2026-01-01":
+                      dates=sorted({z[1][0]["date"] for z in prior})
+                      split=dates[max(1,int(len(dates)*.8))] if len(dates)>=5 else None
+                      tr=[z for z in prior if split and z[1][0]["date"]<split]
+                      va=[z for z in prior if split and z[1][0]["date"]>=split]
+                      t=None;valid_loss=None;native_loss=None
+                      if len(tr)>=60 and len(va)>=30:
+                          t=min(temps,key=lambda t:(math.fsum(loss(z,t) for z in tr),abs(t-1)))
+                          valid_loss=math.fsum(loss(z,t) for z in va)/len(va)
+                          native_loss=math.fsum(loss(z,1.) for z in va)/len(va)
+                          if valid_loss<native_loss-1e-6:fit_temp=t
+                      audit.append({"model":m,"date":day,"prior_n":len(prior),"prior_last":dates[-1] if dates else None,"training_n":len(tr),"validation_n":len(va),"trial_temperature":t,"accepted_temperature":fit_temp,"validation_logloss":valid_loss,"native_validation_logloss":native_loss})
+                  for rid,field,p,y in rr:
+                      q=prob(p,fit_temp) if fit_temp is not None else None
+                      assert q is None or abs(sum(q)-1)<1e-9
+                      status="PRIOR_HOLDOUT_TEMPERATURE_ACCEPTED" if q is not None else "NATIVE_ONLY_NO_PRIOR_IMPROVEMENT" if day>="2026-01-01" else "NATIVE_DISCOVERY_CONFIRMATION_OR_2025_HOLDOUT"
+                      outputs.append({"model":m,"race_id":rid,"date":day,"field_size":len(field),"status":status,"temperature":fit_temp,"runners":[{"horse":r["horse"],"rank":r["rank"],"native_probability":r["win_probability"],"recalibrated_probability":q[i] if q is not None else None} for i,r in enumerate(field)]})
+                      accepted+=int(q is not None)
+                      if y is not None:
+                          v=metrics[m,day[:4]]
+                          v[0]+=1;v[1]+=loss((rid,field,p,y),1.);v[2]+=math.log(len(p))
+                          if q is not None:v[3]+=-math.log(max(q[y],1e-15));v[4]+=1
+                  if day>="2025-01-01":prior.extend(z for z in rr if z[3] is not None)
+          assert len(outputs)==len(groups)
+          save(out/"native-and-recalibrated-full-field.json",outputs)
+          save(out/"prior-date-temperature-validation.json",audit)
+          summary=[{"model":m,"year":yr,"races":n,"native_logloss":native/n,"uniform_logloss":uniform/n,"recalibrated_races":int(recal_n),"recalibrated_logloss_on_accepted_races":recal/recal_n if recal_n else None} for (m,yr),(n,native,uniform,recal,recal_n) in sorted(metrics.items())]
+          save(out/"native-probability-diagnostics.json",summary)
+          details={"native_full_field_model_races":len(outputs),"native_full_field_runner_rows":len(rows),"accepted_recalibration_races":accepted,"models":len(by),"note":"Prior-only recalibration on 2026 races, using 2025 and earlier 2026 December dates. 2023/24 development periods not used for recalibration. Unsupported recalibration null; original native probabilities retained separately. No rank or settlement changes. Not a new native NAP/NB certification."}
+          report={"status":"INDEPENDENT_RESEARCH_TASK_COMPLETE","task":task,**details,"production_changed":False,"files":{p.name:sha(p) for p in out.iterdir()}}
+          save(pub/"receipt.json",report);print("STAGE303_RECEIPT",json.dumps(report),flush=True)
+          PY
+      - name: Encrypt and preserve provisional analysis
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage303-gnupg"
+          tar -C stage303-private -czf - . | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 --output stage303-output/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          (cd stage303-output && sha256sum receipt.json state.tar.gz.gpg > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage303-${{ matrix.task }}-${{ github.run_id }}
+          path: stage303-output/
+          retention-days: 90
+      - name: Verify durable analysis
+        run: |
+          set -euo pipefail
+          mkdir -p stage303-check stage303-restored
+          for delay in 0 3 6 12 24 48; do
+            sleep "$delay"
+            if gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "stage303-${{ matrix.task }}-$GITHUB_RUN_ID" --dir stage303-check; then break; fi
+          done
+          (cd stage303-check && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage303-gnupg"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt stage303-check/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage303-restored
+          python - <<'PY'
+          import hashlib,json,pathlib as P
+          r=json.loads(P.Path("stage303-check/receipt.json").read_text())
+          assert {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in P.Path("stage303-restored").iterdir()}==r["files"]
+          print("STAGE303_DURABLE_READBACK_PASS",flush=True)
+          PY
+      - name: Clean private files
+        if: always()
+        run: rm -rf stage303-input stage303-sealed stage303-private stage303-restored "$RUNNER_TEMP/stage303-gnupg"
