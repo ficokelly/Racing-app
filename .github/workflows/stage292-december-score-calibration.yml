@@ -1,0 +1,211 @@
+name: Stage292 - December horse-specific prior-only calibration and NAP NB research
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage292-december-score-calibration.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage292-december-calibration
+  cancel-in-progress: false
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: f79181e156df605aa6f02efe477e313ca911944e
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore verified settled selections only
+        run: |
+          set -euo pipefail
+          mkdir -p stage292-sealed stage292-input stage292-private stage292-output
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16469342397" | jq -e '.expired==false and .digest=="sha256:9b27771a5d481a318820e0d1836343982b8dbaf5379593a6520fcb90ba6ee3eb" and .workflow_run.id==48675251673' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16469342397/zip" > stage292-sealed/archive.zip
+          echo "9b27771a5d481a318820e0d1836343982b8dbaf5379593a6520fcb90ba6ee3eb  stage292-sealed/archive.zip" | sha256sum --check
+          unzip -q stage292-sealed/archive.zip -d stage292-sealed
+          rm stage292-sealed/archive.zip
+          (cd stage292-sealed && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage292-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt stage292-sealed/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage292-input
+      - name: Restore final verified starter map and install calibration dependencies
+        run: |
+          set -euo pipefail
+          mkdir -p stage292-sp-sealed stage292-sp
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16469371377" | jq -e '.expired==false and .digest=="sha256:0a3452ebccfc37dd46146b73c6e228b4f58ca2c59772e79df63b60baa1597144" and .workflow_run.id==48673793325' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16469371377/zip" > stage292-sp-sealed/archive.zip
+          echo "0a3452ebccfc37dd46146b73c6e228b4f58ca2c59772e79df63b60baa1597144  stage292-sp-sealed/archive.zip" | sha256sum --check
+          unzip -q stage292-sp-sealed/archive.zip -d stage292-sp-sealed
+          rm stage292-sp-sealed/archive.zip
+          (cd stage292-sp-sealed && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage292-gnupg"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt stage292-sp-sealed/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage292-sp
+          pip install --disable-pip-version-check numpy==2.2.6 scipy==1.15.3 scikit-learn==1.6.1
+      - name: Horse-specific calibration using only earlier December dates, then threshold research
+        env:
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import collections as C,csv,hashlib,json,math,pathlib as P
+          import numpy as np
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.preprocessing import StandardScaler
+          from sklearn.pipeline import make_pipeline
+          inp=P.Path("stage292-input");out=P.Path("stage292-private");pub=P.Path("stage292-output")
+          def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
+          def read(p):return json.loads(P.Path(p).read_text())
+          def save(p,z):P.Path(p).write_text(json.dumps(z,allow_nan=False))
+          receipt=read("stage292-sealed/receipt.json")
+          assert {p.name:sha(p) for p in inp.iterdir()}==receipt["files"]
+          sr=read("stage292-sp-sealed/report.json")
+          assert sr["coverage_pct"]==100 and sr["starters"]==27662
+          assert {p.name:sha(p) for p in P.Path("stage292-sp").iterdir()}==sr["files"]
+          starters=read("stage292-sp/settlement-map.json")
+          sizes=C.Counter(r["race_id"] for r in starters);winners=C.Counter(r["race_id"] for r in starters if r["finish"]==1)
+          rows=read(inp/"settled-selections.json")
+          assert len(rows)==243436
+          pairs=C.defaultdict(dict)
+          for r in rows:
+              k=(r["model"],r["race_id"]);assert r["rank"] not in pairs[k];pairs[k][r["rank"]]=r
+          def num(x):
+              try:v=float(x);return v if math.isfinite(v) else None
+              except (ValueError,TypeError):return None
+          def feature(a,b,n):
+              s,t=num(a.get("score")),num(b.get("score"))
+              if s is None or t is None or s<t-1e-6:return None
+              return [s,t,max(0,s-t),max(0,s-t)/max(abs(s),abs(t),.01),math.log(n)]
+          by=C.defaultdict(lambda:C.defaultdict(list));audit=C.Counter()
+          for (model,rid),p in pairs.items():
+              assert set(p)=={1,2}
+              a,b=p[1],p[2];n=sizes[rid];assert n>=2 and a["date"]==b["date"]
+              x=feature(a,b,n)
+              # Three mutually exclusive outcomes: rank 1, rank 2, other.
+              # Dead heats are not used in categorical model fitting/validation.
+              y=(0 if a["win"] else 1 if b["win"] else 2) if winners[rid]==1 else None
+              by[model][a["date"]].append((rid,a,b,n,x,y))
+          def fit(rr):
+              X=np.asarray([r[4] for r in rr]);y=np.asarray([r[5] for r in rr])
+              if len(set(y))!=3 or min(C.Counter(y).values())<5:return None
+              return make_pipeline(StandardScaler(),LogisticRegression(C=.25,max_iter=400,random_state=0)).fit(X,y)
+          def predict(f,rr):
+              a=f.predict_proba(np.asarray([r[4] for r in rr]))
+              # Preserve model rank ordering, not a new selection engine.
+              inv=a[:,0]<a[:,1];a[inv,:2]=a[inv,:2].mean(axis=1)[:,None]
+              # A two-runner field cannot have an "other" winner.
+              for i,r in enumerate(rr):
+                  if r[3]==2:a[i,:2]/=a[i,:2].sum();a[i,2]=0
+              assert np.isfinite(a).all() and np.all(a>=0) and np.allclose(a.sum(axis=1),1) and np.all(a[:,0]>=a[:,1]-1e-10)
+              return a
+          def baseline(train,rr):
+              c=np.bincount([r[5] for r in train],minlength=3)+1
+              p=np.tile(c/c.sum(),(len(rr),1))
+              if p[0,0]<p[0,1]:p[:,:2]=p[:,:2].mean(axis=1)[:,None]
+              for i,r in enumerate(rr):
+                  if r[3]==2:p[i,:2]/=p[i,:2].sum();p[i,2]=0
+              return p
+          def loss(p,rr):
+              y=np.array([r[5] for r in rr])
+              return float(-np.log(np.clip(p[np.arange(len(y)),y],1e-12,1)).mean())
+          cal=[];fit_audit=[];bands=C.defaultdict(lambda:[0,0,0.,0.]);qualified=C.defaultdict(list)
+          for model,days in sorted(by.items()):
+              train=[]
+              for day,rr in sorted(days.items()):
+                  assert all(r[1]["date"]<day for r in train)
+                  # The last 20% of prior dates form the validation set, never today.
+                  pd=sorted({r[1]["date"] for r in train})
+                  cut=pd[max(1,int(.8*len(pd)))] if len(pd)>=5 else None
+                  tr=[r for r in train if cut and r[1]["date"]<cut];va=[r for r in train if cut and r[1]["date"]>=cut]
+                  f=None;vl=bl=None
+                  if len(tr)>=60 and len(va)>=30:
+                      q=fit(tr)
+                      if q is not None:
+                          vl=loss(predict(q,va),va);bl=loss(baseline(tr,va),va)
+                          if vl<bl-1e-6:f=fit(train)
+                  supported=[r for r in rr if r[4] is not None]
+                  predictions={r[0]:p for r,p in zip(supported,predict(f,supported))} if f is not None and supported else {}
+                  fit_audit.append({"model":model,"date":day,"prior_n":len(train),"prior_last":pd[-1] if pd else None,"validation_n":len(va),"validation_log_loss":vl,"baseline_log_loss":bl,"accepted":f is not None})
+                  for rid,a,b,n,x,y in rr:
+                      p=predictions.get(rid);reason="SCORE_SPECIFIC_PRIOR_HOLDOUT_PASS" if p is not None else "MISSING_NATIVE_SCORE" if x is None else "NO_PRIOR_HOLDOUT_IMPROVEMENT_OR_SAMPLE"
+                      p1,p2,other=(map(float,p) if p is not None else (None,None,None))
+                      rel=(p1-p2)/p2 if p1 is not None and p2>0 else None
+                      z={"model":model,"date":day,"race_id":rid,"field_size":n,"discipline":a.get("discipline"),"race_type":a.get("race_type"),"course":a.get("course"),"rank1":a["horse"],"rank2":b["horse"],"p1":p1,"p2":p2,"p_other":other,"relative_probability_advantage":rel,"probability_gap":p1-p2 if p1 is not None else None,"score_relative_gap":x[3] if x is not None else None,"prior_n":len(train),"status":reason,"rank1_win":a["win"],"rank2_win":b["win"],"rank1_pnl":a["pnl"],"rank2_pnl":b["pnl"],"rank1_sp":a["sp"],"rank2_sp":b["sp"]}
+                      cal.append(z);audit[reason]+=1
+                      if p1 is not None:
+                          for rank,pr,horse in ((1,p1,a),(2,p2,b)):
+                              band=min(7,int(pr*10));v=bands[model,rank,band]
+                              v[0]+=1;v[1]+=int(horse["win"]);v[2]+=horse["pnl"];v[3]+=pr
+                          if rel is not None and n>=5:qualified[model,day].append(z)
+                  # Commit outcomes only after EVERY race on the day was scored.
+                  train.extend(r for r in rr if r[4] is not None and r[5] is not None)
+              print("STAGE292_MODEL_CALIBRATED",model,len(train),flush=True)
+          assert len(cal)==len(pairs)
+          save(out/"horse-probability-calibration.json",cal);save(out/"daily-fit-audit.json",fit_audit)
+          with (out/"probability-bands.csv").open("w",newline="") as f:
+              w=csv.writer(f);w.writerow(["model","rank","probability_band","races","wins","sr_pct","roi_pct","mean_probability_pct"])
+              for (m,r,b),(n,win,pnl,pr) in sorted(bands.items()):w.writerow([m,r,">=70%" if b==7 else f"{b*10}-{(b+1)*10}%",n,win,100*win/n,100*pnl/n,100*pr/n])
+          # Research threshold sweep, not native NAP/NB rules or prospectively
+          # chosen thresholds. Daily top two by probability, then relative gap;
+          # withhold tied positions rather than fabricate missing off times.
+          sweeps=C.defaultdict(lambda:[0,0,0.,0,0,0.])
+          for (m,d),rr in qualified.items():
+              rr=sorted(rr,key=lambda z:(-z["p1"],-z["relative_probability_advantage"]))
+              for p in range(10,91,5):
+                  pp=[z for z in rr if z["p1"]>=p/100]
+                  for g in range(0,151,5):
+                      eligible=[z for z in pp if z["relative_probability_advantage"]>=g/100]
+                      if not eligible:continue
+                      key=lambda z:(z["p1"],z["relative_probability_advantage"])
+                      v=sweeps[m,p,g]
+                      for idx in (0,1):
+                          if len(eligible)<=idx:break
+                          if (idx>0 and key(eligible[idx])==key(eligible[idx-1])) or (len(eligible)>idx+1 and key(eligible[idx])==key(eligible[idx+1])):break
+                          r=eligible[idx];j=idx*3;v[j]+=1;v[j+1]+=int(r["rank1_win"]);v[j+2]+=r["rank1_pnl"]
+          with (out/"nap-nb-threshold-research.csv").open("w",newline="") as f:
+              w=csv.writer(f);w.writerow(["model","min_probability_pct","min_relative_advantage_pct","nap_n","nap_wins","nap_sr_pct","nap_roi_pct","nb_n","nb_wins","nb_sr_pct","nb_roi_pct"])
+              for (m,p,g),(n,nw,npnl,b,bw,bpnl) in sorted(sweeps.items()):w.writerow([m,p,g,n,nw,100*nw/n if n else None,100*npnl/n if n else None,b,bw,100*bw/b if b else None,100*bpnl/b if b else None])
+          report={"status":"HORSE_SPECIFIC_TOP_TWO_CALIBRATION_RESEARCH","source_run":48675251673,"races_model_pairs":len(cal),"coverage_counts":dict(audit),"threshold_cells":len(sweeps),"models":len(by),"limitations":["Top-two versus rest categorical calibration, not a full-field native probability distribution. Validates against rank-only baseline on strictly earlier December dates; no claims of calibration for unsupported days. 60 training and 30 validation races are research defaults. Dead heat labels excluded from categorical fitting, not selections. NAP/NB grid is retrospective probability-threshold experiment with minimum five runners, not certified original per-model NAP/NB logic; exact native daily race-time tie resolution unavailable. No selections changed. Additional native model inventory and validation remain outstanding."],"files":{p.name:sha(p) for p in out.iterdir()}}
+          save(pub/"receipt.json",report);print("STAGE292_RECEIPT",json.dumps(report),flush=True)
+          PY
+      - name: Encrypt and preserve provisional analysis
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage292-gnupg"
+          tar -C stage292-private -czf - . | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 --output stage292-output/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          (cd stage292-output && sha256sum receipt.json state.tar.gz.gpg > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage292-calibration-${{ github.run_id }}
+          path: stage292-output/
+          retention-days: 90
+      - name: Verify durable analysis
+        run: |
+          set -euo pipefail
+          mkdir -p stage292-check stage292-restored
+          for delay in 0 3 6 12 24 48; do
+            sleep "$delay"
+            if gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "stage292-calibration-$GITHUB_RUN_ID" --dir stage292-check; then break; fi
+          done
+          (cd stage292-check && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage292-gnupg"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt stage292-check/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage292-restored
+          python - <<'PY'
+          import hashlib,json,pathlib as P
+          r=json.loads(P.Path("stage292-check/receipt.json").read_text())
+          assert {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in P.Path("stage292-restored").iterdir()}==r["files"]
+          print("STAGE292_DURABLE_READBACK_PASS",flush=True)
+          PY
+      - name: Clean private files
+        if: always()
+        run: rm -rf stage292-input stage292-sealed stage292-private stage292-restored stage292-sp stage292-sp-sealed "$RUNNER_TEMP/stage292-gnupg"
