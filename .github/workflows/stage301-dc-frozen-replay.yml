@@ -1,0 +1,260 @@
+name: Stage301 - Frozen Stage83 D(c) December retrospective
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage301-dc-frozen-replay.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage301-dc-frozen-replay
+  cancel-in-progress: false
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_RUN: '48500430558'
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 0d9dd1246fee0cd8288b166f51c141dc8be6daab
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Pin existing verified source and validate code prerequisites
+        run: |
+          set -euo pipefail
+          mkdir -p stage239-work/{prior,evidence,restored,sealed} research253
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" | jq -e '.status=="completed" and .conclusion=="success" and .path==".github/workflows/stage252-thursday-hpr-repair.yml"' >/dev/null
+          gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name stage252-thursday-hpr-repair-2026-12-10 --dir stage239-work/prior
+          jq -e '.target_exclusive=="2026-12-10" and .production_changed==false and .views.shared.through=="2026-12-09"' stage239-work/prior/checkpoint-manifest.json >/dev/null
+          jq -e --argjson r "$SOURCE_RUN" '.source_run==$r and .status=="ENCRYPTED_ACTIONS_ARTIFACT_SAVED" and .artifact_id>0' stage239-work/prior/checkpoint-receipt.json >/dev/null
+          cp stage239-work/prior/checkpoint-receipt.json stage239-work/checkpoint-input-receipt.json
+          pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2
+          python -m py_compile scripts/stage30_gap_aware_abcd.py scripts/stage38_model_dz_live.py scripts/rules_race_scope.py
+          python scripts/stage30_gap_aware_abcd.py --self-test
+          python scripts/stage38_model_dz_live.py self-test
+          python scripts/rules_race_scope.py
+          echo STATIC_BASELINE_TESTS_PASSED
+      - name: Restore pinned encrypted archive (no HPR calculation)
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          w=stage239-work
+          aid=$(jq -er '.artifact_id' "$w/checkpoint-input-receipt.json")
+          expected=$(jq -er '.artifact_digest' "$w/checkpoint-input-receipt.json" | sed 's/^sha256://')
+          source=$(jq -er '.source_run' "$w/checkpoint-input-receipt.json")
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" > "$w/artifact-meta.json"
+          jq -e --arg sha "sha256:$expected" --argjson source "$source" '.expired==false and .digest==$sha and .workflow_run.id==$source' "$w/artifact-meta.json" >/dev/null
+          curl --fail --location --show-error --progress-bar --connect-timeout 15 --retry 1 --retry-all-errors --retry-delay 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$w/sealed.zip.part" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          mv "$w/sealed.zip.part" "$w/sealed.zip"
+          echo "$expected  $w/sealed.zip" | sha256sum --check
+          unzip -q "$w/sealed.zip" -d "$w/sealed";rm "$w/sealed.zip"
+          (cd "$w/sealed" && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage248-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          cat "$w"/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$w/restored"
+          rm -rf "$w/sealed"
+      - name: Verify completed source preflight
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/48519905460" | jq -e '.conclusion=="success"' >/dev/null
+      - name: Restore exact recovered Stage83 classifier
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          mkdir -p stage301-clf stage301-clf/private
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16546218222" | jq -e '.expired==false and .digest=="sha256:1926519ea50763c5b2469375911651d3b743e56e6d695ad3e2febd4eb91ae589" and .workflow_run.id==48828748947' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16546218222/zip" > stage301-clf/archive.zip
+          echo "1926519ea50763c5b2469375911651d3b743e56e6d695ad3e2febd4eb91ae589  stage301-clf/archive.zip" | sha256sum --check
+          unzip -q stage301-clf/archive.zip -d stage301-clf
+          rm stage301-clf/archive.zip
+          (cd stage301-clf && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage248-gnupg"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt stage301-clf/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage301-clf/private
+          echo "2533e629c3fa46a50e3edce240f379e1fcb98ef8d3ee15e51284b12e72c50e10  stage301-clf/private/frozen-stage83-classifier.joblib" | sha256sum --check
+      - name: Reconcile historical type metadata in disposable restored copy and score original D(c) formula
+        run: |
+          set -euo pipefail
+          mkdir -p stage301-private stage301-output
+          cat > "$RUNNER_TEMP/stage301.py" <<'PY'
+          import collections as K,csv,hashlib,json,math,pathlib as P,sqlite3
+          import numpy as np,joblib
+          import stage65p_race_type_c_only as C
+          import rhp_stage83_dc_integrated as S
+          import stage30_gap_aware_abcd as D
+          import stage38_model_dz_live as L
+          from scripts.rules_race_scope import classify,RULES
+          def sha(p):
+              with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          def read(p):return json.loads(P.Path(p).read_text())
+          def save(p,z):
+              tmp=p.with_suffix(p.suffix+".tmp");tmp.write_text(json.dumps(z,allow_nan=False));tmp.replace(p)
+          root=P.Path("stage239-work/restored");db=root/"shared/candidate.sqlite";ref=root/"shared/candidate-reference.csv"
+          manifest=read(root/"manifest.json")
+          assert sha(db)==manifest["views"]["shared"]["database_sha256"] and sha(ref)==manifest["views"]["shared"]["reference_sha256"]
+          z=joblib.load("stage301-clf/private/frozen-stage83-classifier.joblib")
+          assert z["format"]==S.VERSION and z["features"]==list(C.FEATURES) and z["training_year"]==2024
+          scaler,clf=z["scaler"],z["model"]
+          cfg=read("reports/stage30/stage30-summary.json")["model_results"]["D"]
+          assert cfg["chosen_combination"]=="D-064-gap14" and abs(cfg["selection_margin"]-.14)<1e-9
+          weights=[float(cfg["weights_pct"][k])/100 for k in D.METRICS]
+          # Current Kaggle-v135 historical state is separate from original cached
+          # v129 training state. Keep classifier unchanged and mark this extension.
+          target={};titles={};conflicts=set()
+          with ref.open(encoding="utf-8-sig",newline="") as f:
+              for r in csv.DictReader(f):
+                  rid=str(r["stage2_race_id"]);day=r["date"];title=r["race_name"]
+                  if rid and title and r["region_scope"] in ("GB","IRELAND"):
+                      v=(day,title)
+                      if rid in titles and titles[rid]!=v:conflicts.add(rid)
+                      else:titles[rid]=v
+                  if not "2023-12-09"<=day<="2026-12-09" or day[5:7]!="12":continue
+                  if classify(r["race_type"],title,r["region_scope"])!=RULES:continue
+                  v=(day,title,r["race_type"],r["region_scope"])
+                  if rid in target:assert target[rid]==v
+                  target[rid]=v
+          assert len(target)==2914
+          for rid in conflicts:titles.pop(rid,None)
+          # Only the temporary restored DB may change; original pinned artifact
+          # remains immutable. Retain all native source titles where present.
+          with sqlite3.connect(db) as cx:
+              tables={r[0] for r in cx.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+              had_details="stage65p_race_details" in tables
+              if not had_details:
+                  cx.execute("CREATE TABLE stage65p_race_details (race_id TEXT PRIMARY KEY,race_name TEXT,pattern TEXT,rating_band TEXT,age_band TEXT,sex_rest TEXT,source_file TEXT)")
+              exact=[]
+              for rid,day in cx.execute("SELECT id,race_date FROM historical_races WHERE race_date>='2021-01-01'"):
+                  if rid in titles and titles[rid][0]==day:exact.append((rid,titles[rid][1],"verified_stage2_reference_exact_id"))
+              cx.executemany("INSERT OR IGNORE INTO stage65p_race_details(race_id,race_name,source_file) VALUES (?,?,?)",exact)
+              cx.commit()
+              n=cx.execute("SELECT count(*) FROM stage65p_race_details WHERE race_name IS NOT NULL").fetchone()[0]
+          assert n>10000
+          audit=S.integrate(db,P.Path("data/rhp-stage81-ukie-2021plus-hashes.csv.gz"),P.Path("stage301-integration"))
+          print("STAGE301_TYPE_SOURCE",json.dumps({"had_native_detail_table":had_details,"reference_exact_rows":len(exact),"detail_rows":n,"reference_conflicts":len(conflicts),"integration":audit["counts"]}),flush=True)
+          sql="""SELECT r.id,r.race_date,r.course,r.race_type,r.surface,r.distance_f,r.going,r.race_class,
+          u.horse_name_norm,u.horse_name,u.horse_country,u.horse_source_id,u.finish_pos,u.outcome,
+          u.trainer,u.jockey,u.official_rating,u.age,u.sire,u.dam,u.sp_decimal,u.draw,u.race_comment,
+          COALESCE(z.model_race_type,d.race_name,r.race_type),u.weight_lbs,u.beaten,u.rpr
+          FROM historical_races r JOIN historical_runs u ON r.id=u.race_id
+          LEFT JOIN stage65p_race_details d ON d.race_id=r.id
+          LEFT JOIN stage83_dc_verified_types z ON z.race_id=r.id
+          WHERE r.race_date < ? ORDER BY r.race_date,r.id"""
+          history=L.LivePast({});form=C.Form()
+          out=P.Path("stage301-private");pub=P.Path("stage301-output")
+          by=K.defaultdict(list);missing={};scored=set();parity=0
+          def c_row(x,title=None):
+              return {"date":x[1],"race_id":x[0],"course":x[2],"race_type":x[23] if title is None else title,"surface":x[4],"race_class":x[7],"horse":x[9],"country":x[10],"trainer":x[14],"jockey":x[15],"or":x[16],"weight":x[24],"finish":x[12],"beaten":x[25],"rpr":x[26]}
+          def mean(v):
+              a=[C.num(x) for x in v];a=[x for x in a if x is not None];return sum(a)/len(a) if a else None
+          def score(g):
+              nonlocal parity
+              rid=str(g[0][0]);date=g[0][1]
+              if rid not in target:return
+              try:
+                  starters=[x for x in g if D.started(x[:23])]
+                  if len(starters)<2 or not any(x[12]==1 for x in starters):missing[rid]="NATIVE_FIELD_ELIGIBILITY";return
+                  cards=[tuple(list(x[:12])+[None,"declared"]+list(x[14:20])+[None,x[21],None]) for x in starters]
+                  race=history.score(cards,live=True)
+                  assert race is not None and race["winning_index"] is None and race["horse"]==[x[9] for x in starters]
+                  ds,order,gap=L.prediction_rows(race,weights)
+                  # C.live_features uses the target's race title and current
+                  # ratings/weights, never the final outcome or target RPR.
+                  v=[]
+                  ao=mean(x[16] for x in starters);aw=mean(x[24] for x in starters)
+                  for x in starters:
+                      r=c_row(x,target[rid][1])
+                      for k in ("finish","beaten","rpr"):r.pop(k,None)
+                      vv,_=form.vector(r,ao,aw);v.append(vv)
+                  matrix=np.asarray(v,dtype=float);assert np.isfinite(matrix).all()
+                  learned=clf.predict_proba(scaler.transform(matrix))[:,1]
+                  combined=.75*(ds-ds.mean())/(ds.std()+1e-8)+.25*(learned-learned.mean())/(learned.std()+1e-8)
+                  ranks=sorted(range(len(starters)),key=lambda i:(-float(combined[i]),i))
+                  gate=bool(ranks[0]==int(order[0]) and gap>=.14)
+                  # Independent original D historical-vs-masked parity for
+                  # single winner fields; C feature input is explicitly allowlisted.
+                  if sum(x[12]==1 for x in starters)==1:
+                      native=history.score([x[:23] for x in g],live=True)
+                      assert np.array_equal(native["x"],race["x"]);parity+=1
+                  rows=[]
+                  for rank,i in enumerate(ranks,1):
+                      x=starters[i];sp=D.number(x[20]);sp=sp if sp is not None and math.isfinite(sp) and sp>1 else None
+                      rows.append({"model":"STAGE83_DC_FROZEN_CLASSIFIER_V135_REPLAY","race_id":rid,"date":date,"rank":rank,"horse":x[9],"horse_id":str(x[11]),"course":x[2],"race_type":target[rid][2],"race_name":target[rid][1],"region":target[rid][3],"discipline":race["kind"],"score":float(combined[i]),"win_probability":None,"original_d_score":float(ds[i]),"c_score":float(learned[i]),"gate_qualified":gate,"sp":sp,"finish":x[12],"win":bool(x[12]==1),"sample_role":"BEFORE_TRAINING" if date[:4]=="2023" else "TRAINING" if date[:4]=="2024" else "VALIDATION" if date[:4]=="2025" else "RETROSPECTIVE_2026"})
+                  by[date].extend(rows);scored.add(rid)
+              except Exception as e:missing[rid]="ERROR:"+repr(e);print("STAGE301_RACE_ERROR",rid,repr(e),flush=True)
+          def finish(day,pending):
+              if day is None:return
+              for g in pending:score(g)
+              if day in by:save(out/(day+".json"),by[day])
+              for g in pending:
+                  if D.track(g[0][2]) in D.TRACKS:history.update([x[:23] for x in g])
+                  if day>="2021-01-01":
+                      for x in g:
+                          r=c_row(x);r["field_size"]=len(g);form.update(r)
+              if day.startswith("2026-12"):print("STAGE301_DAY",day,len(by.get(day,[])),flush=True)
+          with sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True) as cx:
+              pending=[];group=[];day=None;rid=None
+              for i,x in enumerate(cx.execute(sql,("2026-12-10",)),1):
+                  if day is not None and x[1]!=day:
+                      if group:pending.append(group)
+                      finish(day,pending);group=[];pending=[];rid=None
+                  if group and x[0]!=rid:pending.append(group);group=[]
+                  group.append(x);rid=x[0];day=x[1]
+                  if i%1000000==0:print("STAGE301_WARMUP",i,day,flush=True)
+              if group:pending.append(group)
+              finish(day,pending)
+          for rid in set(target)-scored-set(missing):missing[rid]="SOURCE_RACE_NOT_FOUND"
+          assert scored and len(scored)+len(missing)==len(target)
+          save(out/"unscored.json",missing);save(out/"type-integration-audit.json",audit)
+          report={"status":"STAGE83_DC_FROZEN_CLASSIFIER_V135_PROVISIONAL","model":"STAGE83_DC_FROZEN_CLASSIFIER_V135_REPLAY","target":len(target),"scored":len(scored),"excluded":len(missing),"exclusion_counts":dict(K.Counter(missing.values())),"full_field_rows":sum(map(len,by.values())),"d_blinded_parity_races":parity,"classifier_retrained":False,"source_database_sha256":manifest["views"]["shared"]["database_sha256"],"limitations":["Exact recovered Stage83 classifier, original 75/25 formula and agreement/gap rule. Historical state rebuilt from verified current v135 source, with exact-reference title enrichment and original Stage81 integration on a disposable DB. This is not parity certification against archived v129 live input fields. 2023 precedes classifier training, 2024 training and 2025 validation; no prospective claim. Historical starter fields; native pre-off archive parity and actual interruption tests still needed. No probability inferred from C component alone."],"files":{p.name:sha(p) for p in out.iterdir()}}
+          save(pub/"receipt.json",report);print("STAGE301_RECEIPT",json.dumps(report),flush=True)
+          PY
+          python -m py_compile "$RUNNER_TEMP/stage301.py"
+          python -u "$RUNNER_TEMP/stage301.py"
+      - name: Seal research outputs
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage301-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          tar -C stage301-private -czf - . | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 --output stage301-output/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          (cd stage301-output && sha256sum receipt.json state.tar.gz.gpg > SHA256SUMS)
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage301-dc-${{ github.run_id }}
+          path: stage301-output/
+          retention-days: 90
+      - name: Read back verified archive
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          mkdir -p stage301-check stage301-restored
+          for delay in 0 3 6 12 24 48; do
+            sleep "$delay"
+            if gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "stage301-dc-$GITHUB_RUN_ID" --dir stage301-check; then break; fi
+          done
+          (cd stage301-check && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage301-gnupg"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt stage301-check/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage301-restored
+          python - <<'PY'
+          import hashlib,json,pathlib as P
+          r=json.loads(P.Path("stage301-check/receipt.json").read_text())
+          assert {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in P.Path("stage301-restored").iterdir()}==r["files"]
+          print("STAGE301_DURABLE_READBACK_PASS",flush=True)
+          PY
+      - name: Cleanup private source
+        if: always()
+        run: rm -rf stage239-work stage301-private stage301-restored stage301-clf stage301-integration "$RUNNER_TEMP/stage248-gnupg" "$RUNNER_TEMP/stage301-gnupg"
