@@ -1,0 +1,121 @@
+name: Stage321 - Saturday trainer jockey 14-day refresh and coverage audit
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage321-saturday-people-audit.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage321-december-parallel-completion
+  cancel-in-progress: false
+jobs:
+  research:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        task: [PEOPLE_AUDIT]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      TASK: ${{ matrix.task }}
+      PYTHONPATH: .:scripts
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 0a9f2e4509f1302dcc0245c42d5834f1296f53f6
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore only the required saved research outputs
+        run: |
+          set -euo pipefail
+          mkdir -p stage321-input stage321-private stage321-output
+          export GNUPGHOME="$RUNNER_TEMP/stage321-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          restore() {
+            local label="$1" aid="$2" run="$3" sha="$4" d="stage321-input/$1"
+            mkdir -p "$d/private"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$d/archive.zip"
+            echo "$sha  $d/archive.zip" | sha256sum --check
+            unzip -q "$d/archive.zip" -d "$d"
+            rm "$d/archive.zip"
+            (cd "$d" && sha256sum --check --strict SHA256SUMS)
+            gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$d/state.tar.gz.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$d/private"
+          }
+
+      - name: Execute independent research task
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import collections as C,datetime as D,hashlib,json,pathlib as P,sys
+          from scripts import stage32_form_rebuild as F
+          from rhp_runner_eligibility import active_runner
+          out=P.Path("stage321-private");pub=P.Path("stage321-output")
+          def sha(p):
+              with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          def save(p,z):p.write_text(json.dumps(z,indent=2,allow_nan=False,default=str))
+          day="2026-12-12";prev="2026-12-11"
+          cards=json.loads(P.Path("data/racecards.json").read_text())
+          active=[h for h in cards["runners"] if h.get("date")==day and active_runner(h)]
+          assert active
+          # Existing audited, deduplicated form rebuild in an isolated checkout.
+          sys.argv=["stage32_form_rebuild.py","--as-of",prev,"--no-wrapper"]
+          F.main()
+          z=json.loads(F.OUTPUT_FILE.read_text());a=json.loads(F.AUDIT_FILE.read_text())
+          assert z["as_of"]==prev
+          period=z["periods"]["14"];people={};missing=[]
+          for role,plural in (("trainer","trainers"),("jockey","jockeys")):
+              wanted={F.person_key(h[role]):h[role] for h in active if h.get(role)}
+              agg=C.defaultdict(list)
+              for k,v in period[plural].items():agg[F.person_key(v["name"])].append(v)
+              people[role]={}
+              for key,name in sorted(wanted.items()):
+                  vv=agg.get(key,[])
+                  if len(vv)==1:people[role][key]=vv[0]
+                  else:
+                      missing.append({"role":role,"name":name,"reason":"NO_EXACT_AGGREGATE" if not vv else "AMBIGUOUS_AGGREGATE"})
+              print("STAGE321_PEOPLE",json.dumps({"role":role,"required":len(wanted),"matched":len(people[role]),"held":len(wanted)-len(people[role])}),flush=True)
+          for x in missing:print("STAGE321_PERSON_GAP",json.dumps(x),flush=True)
+          save(out/"strike-rates.json",z);save(out/"form-rebuild-audit.json",a);save(out/"target-person-rates.json",people);save(out/"person-gaps.json",missing)
+          report={"status":"PROVISIONAL_PEOPLE_REFRESH_AND_COVERAGE_AUDIT","target":day,"as_of":prev,"active_runners":len(active),"dates_available":period["dates_available"],"identity_gaps":period["identity_gaps"],"coverage_complete":period.get("coverage_complete"),"coverage_guard":a.get("coverage_guard"),"matched_people":{k:len(v) for k,v in people.items()},"unmatched_people":len(missing),"note":"Read-only repository audit; no publication. Missing people not assumed inactive. Native model features require separately reconciled prior-day historical state. Existing raw result coverage must pass before final certification.","production_changed":False,"files":{p.name:sha(p) for p in out.iterdir()}}
+          save(pub/"receipt.json",report);print("STAGE321_RECEIPT",json.dumps({k:v for k,v in report.items() if k not in ("coverage_guard","files")}),flush=True)
+          print("STAGE321_COVERAGE_GAPS",json.dumps({k:v for k,v in (a.get("coverage_guard") or {}).items() if k!="expected_races"},default=str)[:10000],flush=True)
+          PY
+      - name: Encrypt and preserve provisional analysis
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage321-gnupg"
+          tar -C stage321-private -czf - . | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 --output stage321-output/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          (cd stage321-output && sha256sum receipt.json state.tar.gz.gpg > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage321-${{ matrix.task }}-${{ github.run_id }}
+          path: stage321-output/
+          retention-days: 90
+      - name: Verify durable analysis
+        run: |
+          set -euo pipefail
+          mkdir -p stage321-check stage321-restored
+          for delay in 0 3 6 12 24 48; do
+            sleep "$delay"
+            if gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "stage321-${{ matrix.task }}-$GITHUB_RUN_ID" --dir stage321-check; then break; fi
+          done
+          (cd stage321-check && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage321-gnupg"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt stage321-check/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage321-restored
+          python - <<'PY'
+          import hashlib,json,pathlib as P
+          r=json.loads(P.Path("stage321-check/receipt.json").read_text())
+          assert {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in P.Path("stage321-restored").iterdir()}==r["files"]
+          print("STAGE321_DURABLE_READBACK_PASS",flush=True)
+          PY
+      - name: Clean private files
+        if: always()
+        run: rm -rf stage321-input stage321-sealed stage321-private stage321-restored "$RUNNER_TEMP/stage321-gnupg"
