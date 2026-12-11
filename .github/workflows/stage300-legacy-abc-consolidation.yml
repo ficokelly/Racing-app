@@ -1,0 +1,166 @@
+name: Stage300 - Consolidate December legacy A B C settlement
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage300-legacy-abc-consolidation.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage300-december-parallel-completion
+  cancel-in-progress: false
+jobs:
+  research:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        task: [ABC_CONSOLIDATION]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      TASK: ${{ matrix.task }}
+      PYTHONPATH: .:scripts
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: d55bdbcb34988340d66f99b971b05e09767920f0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore only the required saved research outputs
+        run: |
+          set -euo pipefail
+          mkdir -p stage300-input stage300-private stage300-output
+          export GNUPGHOME="$RUNNER_TEMP/stage300-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          restore() {
+            local label="$1" aid="$2" run="$3" sha="$4" d="stage300-input/$1"
+            mkdir -p "$d/private"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$d/archive.zip"
+            echo "$sha  $d/archive.zip" | sha256sum --check
+            unzip -q "$d/archive.zip" -d "$d"
+            rm "$d/archive.zip"
+            (cd "$d" && sha256sum --check --strict SHA256SUMS)
+            gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$d/state.tar.gz.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$d/private"
+          }
+          restore legacy_a 16545888879 48828527103 386adef4ccf72fe4c735741f41c8f03d6ae3881bdadc8fdfd9ceee7fe06f49b0
+          restore legacy_b 16546113972 48828527103 74299358572e5e92dd308841c0b6ff39d829e6359960103b7d80634b51a69aba
+          restore legacy_c 16545952505 48828640092 b79e02ec51a158d59cd348335616582833c8e9f6715fb53bdbdbd5a84f281fc0
+          restore sp 16469371377 48673793325 0a3452ebccfc37dd46146b73c6e228b4f58ca2c59772e79df63b60baa1597144
+          restore taxonomy 16543067855 48822389261 2899ad0da3a1810ec0d3eca41763a64028d546ecf2cb895887811dcd7768d750
+          restore settlement 16469342397 48675251673 9b27771a5d481a318820e0d1836343982b8dbaf5379593a6520fcb90ba6ee3eb
+      - name: Execute independent research task
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import ast,collections as C,csv,hashlib,itertools,json,math,os,pathlib as P,re,subprocess
+          from import_historical_ukie import normname
+          task=os.environ["TASK"];inp=P.Path("stage300-input");out=P.Path("stage300-private");pub=P.Path("stage300-output")
+          def sha(p):
+              with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          def read(p):return json.loads(P.Path(p).read_text())
+          def save(p,z):P.Path(p).write_text(json.dumps(z,indent=2,allow_nan=False))
+          for d in inp.iterdir():
+              r=read(d/("report.json" if (d/"report.json").is_file() else "receipt.json"))
+              assert {p.name:sha(p) for p in (d/"private").iterdir()}==r["files"],d
+          s=read(inp/"sp/private/settlement-map.json");assert len(s)==27662 and all(r["sp"] is not None for r in s)
+          tax=read(inp/"taxonomy/private/canonical-race-types.json")
+          def key(r):return r["race_id"],normname(r["horse"])
+          sp={key(r):r for r in s};assert len(sp)==len(s)
+          fields=C.defaultdict(set);wins=C.Counter()
+          for r in s:fields[r["race_id"]].add(key(r)[1]);wins[r["race_id"]]+=int(r["finish"]==1)
+          allrows=read(inp/"settlement/private/settled-selections.json");assert len(allrows)==243436
+          issues=[];counts={};full_legacy=[]
+          c=read(inp/"legacy_c/private/legacy-c-settled-top-two.json")
+          assert len(c)==5816
+          full_legacy.extend(read(inp/"legacy_c/private/legacy-c-settled-full-field.json"))
+          allrows.extend(c);counts["C"]=2908
+          for m,n in (("a",2908),("b",2399)):
+              groups=C.defaultdict(list)
+              for f in sorted((inp/("legacy_"+m)/"private").glob("202?-12-??.json")):
+                  for r in read(f):groups[r["race_id"]].append(r)
+              assert len(groups)==n
+              accepted=0
+              for rid,rr in groups.items():
+                  rr.sort(key=lambda r:r["rank"])
+                  assert [r["rank"] for r in rr]==list(range(1,len(rr)+1))
+                  assert abs(sum(r["win_probability"] for r in rr)-1)<1e-5
+                  if {key(r)[1] for r in rr}!=fields[rid] or len(rr)!=len(fields[rid]):
+                      issues.append({"model":m,"race_id":rid,"reason":"NATIVE_STARTER_FIELD_DIFFERS_FROM_SP_MAP"});continue
+                  validated=[]
+                  for r in rr:
+                      x=sp[key(r)]
+                      if bool(r["win"])!=(x["finish"]==1) or r["date"]!=x["date"] or (r["sp"] is not None and abs(float(r["sp"])-x["sp"])>1e-5):
+                          issues.append({"model":m,"race_id":rid,"reason":"IDENTITY_RESULT_OR_SP_CONFLICT"});break
+                      validated.append({**r,"sp":x["sp"],"sp_source":x["source"],"finish":x["finish"],"horse":x["horse"],"horse_key":key(r)[1],"pnl":x["sp"]/wins[rid]-1 if x["finish"]==1 else -1})
+                  if len(validated)!=len(rr):continue
+                  full_legacy.extend(validated);allrows.extend(validated[:2]);accepted+=1
+              counts[m.upper()]=accepted
+          grouped=C.defaultdict(dict)
+          for r in allrows:
+              t=tax[r["race_id"]]
+              r.update({k:t[k] for k in ("canonical_discipline","canonical_type")})
+              k=r["model"],r["race_id"];assert r["rank"] not in grouped[k];grouped[k][r["rank"]]=r
+          assert all(set(p)=={1,2} for p in grouped.values())
+          models=C.defaultdict(dict)
+          for (m,rid),p in grouped.items():models[m][rid]=p
+          assert len(models)==55
+          equivalent=C.defaultdict(list)
+          for m,g in models.items():
+              sig=hashlib.sha256(json.dumps([(rid,p[1]["horse_key"],p[2]["horse_key"]) for rid,p in sorted(g.items())],separators=(",",":")).encode()).hexdigest()
+              equivalent[sig].append(m)
+          with (out/"consolidated-performance.csv").open("w",newline="") as f:
+              w=csv.writer(f);w.writerow(["model","dimension","category","year","rank","races","wins","sr_pct","roi_pct"])
+              for m,g in sorted(models.items()):
+                  buckets=C.defaultdict(list)
+                  for rid,p in g.items():
+                      t=tax[rid]
+                      for rank,r in p.items():
+                          for year in ("all",r["date"][:4]):
+                              for dim,val in (("overall","all"),("discipline",t["canonical_discipline"]),("race_type",t["canonical_type"]),("region",t["region"]),("going",t["going"])):
+                                  buckets[dim,str(val),year,rank].append(r)
+                  for (d,v,y,rank),rr in sorted(buckets.items()):
+                      n=len(rr);win=sum(r["win"] for r in rr);pnl=math.fsum(r["pnl"] for r in rr)
+                      w.writerow([m,d,v,y,rank,n,win,100*win/n,100*pnl/n])
+          save(out/"settled-selections.json",allrows);save(out/"legacy-full-field.json",full_legacy);save(out/"settlement-exceptions.json",issues);save(out/"ranking-equivalence.json",[sorted(v) for v in equivalent.values()])
+          details={"legacy_model_races":counts,"held_races":len(issues),"model_variants":len(models),"distinct_observed_ranking_profiles":len(equivalent),"settled_selection_rows":len(allrows),"sp_coverage_pct":100,"note":"Provisional historical settlement; exact identity or result conflicts held, no source changes. Native A/B/C probabilities retained, calibration assessment pending. D(c) and other eligibility dispositions outstanding."}
+          report={"status":"INDEPENDENT_RESEARCH_TASK_COMPLETE","task":task,**details,"production_changed":False,"files":{p.name:sha(p) for p in out.iterdir()}}
+          save(pub/"receipt.json",report);print("STAGE300_RECEIPT",json.dumps(report),flush=True)
+          PY
+      - name: Encrypt and preserve provisional analysis
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage300-gnupg"
+          tar -C stage300-private -czf - . | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 --output stage300-output/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          (cd stage300-output && sha256sum receipt.json state.tar.gz.gpg > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage300-${{ matrix.task }}-${{ github.run_id }}
+          path: stage300-output/
+          retention-days: 90
+      - name: Verify durable analysis
+        run: |
+          set -euo pipefail
+          mkdir -p stage300-check stage300-restored
+          for delay in 0 3 6 12 24 48; do
+            sleep "$delay"
+            if gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "stage300-${{ matrix.task }}-$GITHUB_RUN_ID" --dir stage300-check; then break; fi
+          done
+          (cd stage300-check && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage300-gnupg"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt stage300-check/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage300-restored
+          python - <<'PY'
+          import hashlib,json,pathlib as P
+          r=json.loads(P.Path("stage300-check/receipt.json").read_text())
+          assert {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in P.Path("stage300-restored").iterdir()}==r["files"]
+          print("STAGE300_DURABLE_READBACK_PASS",flush=True)
+          PY
+      - name: Clean private files
+        if: always()
+        run: rm -rf stage300-input stage300-sealed stage300-private stage300-restored "$RUNNER_TEMP/stage300-gnupg"
