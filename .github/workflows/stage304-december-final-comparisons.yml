@@ -1,0 +1,207 @@
+name: Stage304 - Consolidated December matched comparison and D(c) calibration
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage304-december-final-comparisons.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage304-december-parallel-completion
+  cancel-in-progress: false
+jobs:
+  research:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        task: [MATCHED_COMPARISON, DC_CALIBRATION]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      TASK: ${{ matrix.task }}
+      PYTHONPATH: .:scripts
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: d55bdbcb34988340d66f99b971b05e09767920f0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore only the required saved research outputs
+        run: |
+          set -euo pipefail
+          mkdir -p stage304-input stage304-private stage304-output
+          export GNUPGHOME="$RUNNER_TEMP/stage304-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          restore() {
+            local label="$1" aid="$2" run="$3" sha="$4" d="stage304-input/$1"
+            mkdir -p "$d/private"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$d/archive.zip"
+            echo "$sha  $d/archive.zip" | sha256sum --check
+            unzip -q "$d/archive.zip" -d "$d"
+            rm "$d/archive.zip"
+            (cd "$d" && sha256sum --check --strict SHA256SUMS)
+            gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$d/state.tar.gz.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$d/private"
+          }
+          restore settlement 16552855959 48837534030 8ad83e897783485f5c8e48b6de16aec6282daeeded4c5c9744cc17f8c4eb562a
+          restore taxonomy 16543067855 48822389261 2899ad0da3a1810ec0d3eca41763a64028d546ecf2cb895887811dcd7768d750
+      - name: Execute independent research task
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import ast,collections as C,csv,hashlib,itertools,json,math,os,pathlib as P,re,subprocess
+          from import_historical_ukie import normname
+          task=os.environ["TASK"];inp=P.Path("stage304-input");out=P.Path("stage304-private");pub=P.Path("stage304-output")
+          def sha(p):
+              with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          def read(p):return json.loads(P.Path(p).read_text())
+          def save(p,z):P.Path(p).write_text(json.dumps(z,indent=2,allow_nan=False))
+          for d in inp.iterdir():
+              r=read(d/("report.json" if (d/"report.json").is_file() else "receipt.json"))
+              assert {p.name:sha(p) for p in (d/"private").iterdir()}==r["files"],d
+          tax=read(inp/"taxonomy/private/canonical-race-types.json")
+          assert len(tax)==2914
+          if task=="MATCHED_COMPARISON":
+              rows=read(inp/"settlement/private/settled-selections.json");assert len(rows)==265694
+              pairs=C.defaultdict(dict)
+              for r in rows:
+                  k=(r["model"],r["race_id"]);assert r["rank"] not in pairs[k];pairs[k][r["rank"]]=r
+              models=C.defaultdict(dict)
+              for (m,rid),p in pairs.items():
+                  assert set(p)=={1,2};models[m][rid]=p
+              assert len(models)==56
+              reps=sorted(min(v) for v in read(inp/"settlement/private/ranking-equivalence.json"))
+              assert len(reps)==55
+              def stats(m,ids):
+                  n=len(ids);g=models[m]
+                  a=[g[r][1] for r in ids];b=[g[r][2] for r in ids]
+                  return {"n":n,"wins":sum(r["win"] for r in a),"sr_pct":100*sum(r["win"] for r in a)/n,"roi_pct":100*math.fsum(r["pnl"] for r in a)/n,"rank2_sr_pct":100*sum(r["win"] for r in b)/n,"rank2_roi_pct":100*math.fsum(r["pnl"] for r in b)/n,"top2_sr_pct":100*sum(x["win"] or y["win"] for x,y in zip(a,b))/n}
+              groups=C.defaultdict(set)
+              for rid,t in tax.items():
+                  groups["overall","all"].add(rid)
+                  for d in ("canonical_discipline","canonical_type","region","going"):
+                      groups[d,str(t[d])].add(rid)
+                  groups["discipline_region",str(t["canonical_discipline"])+":"+str(t["region"])].add(rid)
+              periods={"all":("2023-12-09","2026-12-09"),"2024-2026":("2024-01-01","2026-12-09"),"2025-2026":("2025-01-01","2026-12-09")}
+              periods.update({str(y):(str(y)+"-01-01",str(y)+"-12-31") for y in range(2023,2027)})
+              summary=[];paired=0;folds=[]
+              fields=["period","dimension","category","target_n","model_a","model_b","matched_n","a_sr_pct","a_roi_pct","b_sr_pct","b_roi_pct","a_rank2_sr_pct","a_rank2_roi_pct","b_rank2_sr_pct","b_rank2_roi_pct","a_top2_sr_pct","b_top2_sr_pct","roi_delta_pct"]
+              with (out/"pairwise-matched-performance.csv").open("w",newline="") as f:
+                  writer=csv.DictWriter(f,fieldnames=fields);writer.writeheader()
+                  for period,(lo,hi) in periods.items():
+                      for (dim,cat),ids in sorted(groups.items()):
+                          target={r for r in ids if lo<=tax[r]["date"]<=hi}
+                          if not target:continue
+                          eligible=[m for m in reps if len(target&models[m].keys())>=30 and len(target&models[m].keys())>=.9*len(target)]
+                          common=set.intersection(target,*(set(models[m]) for m in eligible)) if eligible else set()
+                          ranked=[{"model":m,**stats(m,common)} for m in eligible] if len(common)>=30 else []
+                          summary.append({"period":period,"dimension":dim,"category":cat,"target_races":len(target),"common_races":len(common),"eligible_models":len(eligible),"roi_order":sorted(ranked,key=lambda z:(-z["roi_pct"],-z["sr_pct"],z["model"])),"sr_order":sorted(ranked,key=lambda z:(-z["sr_pct"],-z["roi_pct"],z["model"])),"status":"MATCHED_RETROSPECTIVE" if ranked else "INSUFFICIENT_COMMON_SAMPLE"})
+                          # Match each pair on its own identical race IDs. No
+                          # comparisons between disjoint native eligibility scopes.
+                          for a,b in itertools.combinations(reps,2):
+                              shared=target&models[a].keys()&models[b].keys()
+                              if len(shared)<10:continue
+                              x,y=stats(a,shared),stats(b,shared)
+                              writer.writerow(dict(period=period,dimension=dim,category=cat,target_n=len(target),model_a=a,model_b=b,matched_n=len(shared),a_sr_pct=x["sr_pct"],a_roi_pct=x["roi_pct"],b_sr_pct=y["sr_pct"],b_roi_pct=y["roi_pct"],a_rank2_sr_pct=x["rank2_sr_pct"],a_rank2_roi_pct=x["rank2_roi_pct"],b_rank2_sr_pct=y["rank2_sr_pct"],b_rank2_roi_pct=y["rank2_roi_pct"],a_top2_sr_pct=x["top2_sr_pct"],b_top2_sr_pct=y["top2_sr_pct"],roi_delta_pct=x["roi_pct"]-y["roi_pct"]))
+                              paired+=1
+              for year in ("2024","2025","2026"):
+                  for (dim,cat),ids in sorted(groups.items()):
+                      if dim not in ("canonical_discipline","canonical_type"):continue
+                      # Scope the route training using earlier years only. Some
+                      # frozen underlying parameters were developed later; keep
+                      # this explicitly retrospective, never call it prospective.
+                      prior={r for r in ids if tax[r]["date"][:4]<year};test={r for r in ids if tax[r]["date"][:4]==year}
+                      if not test:continue
+                      eligible=[m for m in reps if len(prior&models[m].keys())>=30 and len(prior&models[m].keys())>=.9*len(prior)]
+                      common=set.intersection(prior,*(set(models[m]) for m in eligible)) if eligible else set()
+                      if len(common)<30:
+                          folds.append({"year":year,"dimension":dim,"category":cat,"status":"INSUFFICIENT_PRIOR_RACES","prior_n":len(common),"test_target_n":len(test)});continue
+                      candidates=[{"model":m,**stats(m,common)} for m in eligible]
+                      for obj in ("roi_pct","sr_pct"):
+                          chosen=max(candidates,key=lambda x:(x[obj],x["sr_pct"] if obj=="roi_pct" else x["roi_pct"],x["model"]))
+                          m=chosen["model"];covered=test&models[m].keys()
+                          folds.append({"year":year,"dimension":dim,"category":cat,"objective":obj,"chosen":chosen,"test_target_n":len(test),"test":stats(m,covered) if covered else None,"status":"PRIOR_ROUTE_RETROSPECTIVE"})
+              save(out/"matched-cohort-leaders.json",summary);save(out/"prior-year-routing-holdouts.json",folds)
+              details={"model_variants":len(models),"distinct_profiles":len(reps),"settled_rows":len(rows),"comparison_rows":paired,"leader_cohorts":len(summary),"holdout_records":len(folds),"note":"Native scope retained; matched cohorts and paired comparisons use identical race IDs. Minimum common cohort 30, minimum pair 10, broad model coverage 90% are research defaults. Frozen model development overlap precludes prospective claims. No eligibility certification."}
+          elif task=="DC_CALIBRATION":
+              rows=read(inp/"settlement/private/dc-full-field.json");assert len(rows)==27662
+              g=C.defaultdict(list)
+              for r in rows:g[r["race_id"]].append(r)
+              assert len(g)==2914
+              days=C.defaultdict(list)
+              for rid,rr in g.items():
+                  rr.sort(key=lambda r:r["rank"]);assert [r["rank"] for r in rr]==list(range(1,len(rr)+1))
+                  s=[r["score"] for r in rr];assert all(math.isfinite(x) for x in s) and all(a>=b-1e-10 for a,b in zip(s,s[1:]))
+                  win=[i for i,r in enumerate(rr) if r["win"]]
+                  days[rr[0]["date"]].append((rid,rr,s,win[0] if len(win)==1 else None))
+              scales=[.05,.1,.2,.35,.5,.75,1.,1.5,2.,3.,5.]
+              def probs(s,scale):
+                  v=[math.exp(max(-700,scale*(x-max(s)))) for x in s];total=sum(v);return [x/total for x in v]
+              def loss(z,scale):
+                  return -math.log(max(1e-15,probs(z[2],scale)[z[3]]))
+              def rank_probs(s,scale):return probs([-math.log(i+1) for i in range(len(s))],scale)
+              def rank_loss(z,scale):return -math.log(max(1e-15,rank_probs(z[2],scale)[z[3]]))
+              prior=[];outrows=[];audit=[];accepted=0
+              for day,rr in sorted(days.items()):
+                  t=None;v_loss=None;b_loss=None;ntrain=0;nval=0
+                  # The classifier was fitted using 2024 and validated on 2025;
+                  # only use 2025+ dates for a 2026 recalibration experiment.
+                  if day>="2026-01-01":
+                      dates=sorted({z[1][0]["date"] for z in prior});cut=dates[max(1,int(.8*len(dates)))] if len(dates)>=5 else None
+                      tr=[z for z in prior if cut and z[1][0]["date"]<cut];va=[z for z in prior if cut and z[1][0]["date"]>=cut]
+                      ntrain=len(tr);nval=len(va)
+                      if ntrain>=60 and nval>=30:
+                          a=min(scales,key=lambda k:math.fsum(loss(z,k) for z in tr))
+                          b=min(scales,key=lambda k:math.fsum(rank_loss(z,k) for z in tr))
+                          v_loss=math.fsum(loss(z,a) for z in va)/nval;b_loss=math.fsum(rank_loss(z,b) for z in va)/nval
+                          if v_loss<b_loss-1e-6:t=a
+                      audit.append({"date":day,"prior_n":len(prior),"prior_last":dates[-1] if dates else None,"training_n":ntrain,"validation_n":nval,"score_scale":t,"score_validation_logloss":v_loss,"rank_baseline_logloss":b_loss})
+                  for rid,field,s,y in rr:
+                      p=probs(s,t) if t is not None else None
+                      assert p is None or abs(sum(p)-1)<1e-9
+                      accepted+=int(p is not None)
+                      outrows.append({"model":field[0]["model"],"date":day,"race_id":rid,"status":"PRIOR_SCORE_CALIBRATION_PASS" if p is not None else "NO_SUPPORTED_CALIBRATION","runners":[{"horse":r["horse"],"rank":r["rank"],"probability":p[i] if p is not None else None} for i,r in enumerate(field)]})
+                  if day>="2025-01-01":prior.extend(z for z in rr if z[3] is not None)
+              save(out/"dc-full-field-calibration.json",outrows);save(out/"prior-fit-audit.json",audit)
+              details={"model_races":len(outrows),"calibrated_races":accepted,"unavailable_races":len(outrows)-accepted,"note":"Full-field score-to-probability research on 2026 using strictly earlier 2025/26 outcomes and held-out earlier dates. Baseline fitted rank-only power distribution. Prior model training/development overlap disclosed. Unavailable probabilities remain null. Native probabilities not invented."}
+          else:raise ValueError(task)
+          report={"status":"INDEPENDENT_RESEARCH_TASK_COMPLETE","task":task,**details,"production_changed":False,"files":{p.name:sha(p) for p in out.iterdir()}}
+          save(pub/"receipt.json",report);print("STAGE304_RECEIPT",json.dumps(report),flush=True)
+          PY
+      - name: Encrypt and preserve provisional analysis
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage304-gnupg"
+          tar -C stage304-private -czf - . | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 --output stage304-output/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          (cd stage304-output && sha256sum receipt.json state.tar.gz.gpg > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage304-${{ matrix.task }}-${{ github.run_id }}
+          path: stage304-output/
+          retention-days: 90
+      - name: Verify durable analysis
+        run: |
+          set -euo pipefail
+          mkdir -p stage304-check stage304-restored
+          for delay in 0 3 6 12 24 48; do
+            sleep "$delay"
+            if gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "stage304-${{ matrix.task }}-$GITHUB_RUN_ID" --dir stage304-check; then break; fi
+          done
+          (cd stage304-check && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage304-gnupg"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt stage304-check/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage304-restored
+          python - <<'PY'
+          import hashlib,json,pathlib as P
+          r=json.loads(P.Path("stage304-check/receipt.json").read_text())
+          assert {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in P.Path("stage304-restored").iterdir()}==r["files"]
+          print("STAGE304_DURABLE_READBACK_PASS",flush=True)
+          PY
+      - name: Clean private files
+        if: always()
+        run: rm -rf stage304-input stage304-sealed stage304-private stage304-restored "$RUNNER_TEMP/stage304-gnupg"
