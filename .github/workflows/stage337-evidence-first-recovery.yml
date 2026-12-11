@@ -1,0 +1,167 @@
+name: Stage337 - Evidence-first historical field recovery
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage337-evidence-first-recovery.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      PYTHONPATH: .:scripts
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Preflight existing recovery engines
+        run: |
+          python -m pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7' 'beautifulsoup4>=4.12,<5'
+          PYTHONPATH=.:scripts python -c 'from scripts import stage239_trial_recovery, stage201_recent_history, stage203c_consolidated_history'
+      - name: Restore exact Stage331 scoring input and verify hashes
+        run: |
+          set -euo pipefail
+          mkdir -p audit-input/private
+          export GNUPGHOME="$RUNNER_TEMP/stage337-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          aid=16580033449;run=48895334776;sha=97d180f6e00f11509326fa40c7df0aa4821314f11b9cc476ca6e05ab47902d36
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+          curl --fail --location --show-error --retry 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output audit-input/archive.zip "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          echo "$sha  audit-input/archive.zip" | sha256sum --check
+          unzip -q audit-input/archive.zip -d audit-input
+          rm audit-input/archive.zip
+          (cd audit-input && sha256sum --check --strict SHA256SUMS)
+          cat audit-input/state.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C audit-input/private
+      - name: Recover original declarations and validate all 33 complete fields before any write
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import sqlite3,pathlib as P,json,hashlib,collections as C,re,subprocess
+          from scripts import stage239_trial_recovery as T,stage201_recent_history as S,stage203c_consolidated_history as V,stage248_incremental_results as J
+          from scripts import stage32_form_rebuild as F
+          root=P.Path("audit-input");private=root/"private";receipt=json.loads((root/"receipt.json").read_text())
+          def digest(p):
+              with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          def read(p):return json.loads(P.Path(p).read_text())
+          def save(p,z):
+              p=P.Path(p);p.parent.mkdir(parents=True,exist_ok=True);p.write_text(json.dumps(z,indent=2,default=str))
+          assert {p.name:digest(p) for p in private.iterdir()}==receipt["files"]
+          assert receipt["score_ready"] and receipt["external_census_exact"] and receipt["matched_fields"]==483 and receipt["remaining_people_gaps"]==0
+          T.TARGET="2026-12-12";T.PREV="2026-12-11"
+          db=private/"candidate.sqlite";ref=private/"candidate-reference.csv";before_hash=digest(db)
+          def horse(x):return F.horse_key(re.sub(r"\s*\([A-Z]{2,3}\)\s*$","",str(x or ""),flags=re.I))
+          def state(h):return J.outcome(h)
+          def field(r):return {horse(h["horse"]) for h in r["runners"] if state(h)[0]!="NR"}
+          def key(r):return (str(r["date"])[:10],S.course(r["course"]),F.off_key(r.get("off_dt") or r.get("race_time") or r.get("off")))
+          def snapshot():
+              with sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True) as c:
+                  idx=C.defaultdict(dict)
+                  for d,co,rid,h,p,st in c.execute("select r.race_date,r.course,r.id,u.horse_name,u.finish_pos,u.outcome from historical_races r join historical_runs u on u.race_id=r.id where r.race_date between '2026-11-28' and '2026-12-11'"):
+                      if state({"position":p,"status":st})[0]!="NR":idx[d,S.course(co)].setdefault(rid,set()).add(horse(h))
+                  return idx
+          def match(r,idx):
+              d,co,_=key(r);return [rid for rid,ss in idx[d,co].items() if field(r)==ss]
+          census=read(private/"census.json")
+          assert sum(x["matched"] for x in census)==483 and all(x["matched"]==x["public_fields"]==x["archive_fields"] and not x["holds"] and not x["errors"] and not x["unmatched_archive"] for x in census)
+          archive=[]
+          for p in sorted(private.glob("reconciled-results-*.json")):
+              archive.extend({**r,"date":p.stem[-10:]} for r in read(p)["results"] if r.get("status")=="final" and str(r.get("region") or "").upper() in ("","GB","IE","IRE"))
+          assert len(archive)==483
+          idx=snapshot();missing=[r for r in archive if not match(r,idx)]
+          assert len(missing)==33 and all(len(match(r,idx))==1 for r in archive if r not in missing)
+          before={key(r):match(r,idx)[0] for r in archive if match(r,idx)}
+          commits={"2026-11-28":"1e203d6b1c22ea8a64e14baee6514655f75bcbf7","2026-12-02":"5ea5aac5eec8f8c5073ef26c3734b7b36565a12f","2026-12-03":"d17071d71d03a713712738035bb4782d34f1e758","2026-12-11":"218658fd9c271ea6a46b5a4e67cd7fc9f84a45ec"}
+          cards={};stamps={}
+          for day,sha in commits.items():
+              doc=json.loads(subprocess.check_output(["git","show",sha+":data/racecards.json"]))
+              stamps[day]=doc["collected_at"]
+              assert stamps[day][:10]==day
+              groups=C.defaultdict(list)
+              for h in doc["runners"]:
+                  if h.get("date")==day:groups[h["race_id"]].append(h)
+              cards[day]=groups
+          ready=[];holds=[]
+          for r in missing:
+              day,co,t=key(r)
+              info={"date":day,"course":co,"off":t,"declaration_commit":commits[day],"declaration_timestamp":stamps[day],"external_census_source":"https://racingbrief.com/results/"+day,"starters":len(field(r))}
+              def fail(reason,**kw):
+                  z={**info,"status":"HELD","reason":reason,**kw};holds.append(z);print("STAGE337_FIELD",json.dumps(z),flush=True)
+              options=[g for g in cards[day].values() if S.course(g[0]["course"])==co and F.off_key(g[0]["race_time"])==t and field(r)<={horse(h["horse"]) for h in g}]
+              if len(options)!=1:fail("NO_UNIQUE_ORIGINAL_FIELD",matches=len(options));continue
+              g=options[0];by={horse(h["horse"]):h for h in g};h0=g[0]
+              if len(by)!=len(g) or stamps[day][:16]>=day+"T"+t:fail("DECLARATION_DUPLICATE_OR_NOT_PREOFF");continue
+              starters=[h for h in r["runners"] if state(h)[0]!="NR"]
+              if len(starters)!=len(field(r)) or any(state(h)[0]=="UNKNOWN" for h in starters):fail("UNRESOLVED_OUTCOME");continue
+              merged=[];errors=[]
+              for h in starters:
+                  c=by[horse(h["horse"])];st,pos=state(h)
+                  if not all(c.get(k) for k in ("horse_id","sire","dam")) or not all(h.get(k) for k in ("trainer","jockey")):
+                      errors.append({"horse":h["horse"],"reason":"IDENTITY_OR_ACTUAL_PEOPLE_MISSING"});continue
+                  if h.get("horse_id") and h["horse_id"]!=c["horse_id"]:
+                      errors.append({"horse":h["horse"],"reason":"HORSE_ID_CONFLICT"});continue
+                  if any(h.get(k) and horse(h[k])!=horse(c[k]) for k in ("sire","dam")):
+                      errors.append({"horse":h["horse"],"reason":"PEDIGREE_CONFLICT"});continue
+                  # Preserve verified actual people and outcomes; declarations supply only identity and known pre-race metadata.
+                  m={**{k:c.get(k) for k in ("horse_id","sire","dam","age","sex","draw","ofr","lbs")},**{k:v for k,v in h.items() if v not in (None,"")}}
+                  m.update(horse=c["horse"],horse_id=c["horse_id"],sire=c["sire"],dam=c["dam"],position=pos,status="ran" if pos is not None else st)
+                  merged.append(m)
+              if errors:fail("RUNNER_EVIDENCE_INCOMPLETE",errors=errors);continue
+              if not all(h0.get(k) for k in ("race_id","race_name","type","surface","distance_f","going")):fail("RACE_METADATA_MISSING");continue
+              rich={**r,"race_id":h0["race_id"],"course":h0["course"],"race_name":h0["race_name"],"type":h0["type"],"surface":h0["surface"],"dist_f":h0["distance_f"],"going":h0["going"],"race_class":h0.get("race_class"),"field_size":len(merged),"runners":merged}
+              data,why=V.build_archive(rich,{}, {})
+              if not data or not T.valid_field(data):fail("RECOVERED_FIELD_ENGINE_REJECTED",detail=why);continue
+              actual={horse(h["horse"]):state(h) for h in starters}
+              proposed={horse(x[3]):state({"position":x[7],"status":x[8]}) for x in data[1]}
+              if actual!=proposed:fail("OUTCOME_READBACK_CONFLICT");continue
+              ready.append((r,data,{**info,"status":"PREVALIDATED","race_id":h0["race_id"],"identity_count":len(merged),"actual_people_count":len(merged),"declared_nonstarters":len(g)-len(merged)}))
+              print("STAGE337_FIELD",json.dumps(ready[-1][2]),flush=True)
+          assert digest(db)==before_hash,"PREFLIGHT_MODIFIED_DB"
+          save(private/"stage337-preflight.json",{"validated":[x[2] for x in ready],"held":holds})
+          print("STAGE337_PREFLIGHT",json.dumps({"expected":33,"validated":len(ready),"held":len(holds),"database_unchanged":True}),flush=True)
+          # Never attempt a partial or speculative database reconciliation.
+          if not holds and len(ready)==33:
+              for r,data,info in ready:
+                  st=T.merge_field(db,ref,data)
+                  print("STAGE337_INSERT",json.dumps({**info,"insert_status":st}),flush=True)
+          idx=snapshot();remaining=[r for r in archive if len(match(r,idx))!=1]
+          assert all(match(r,idx)==[rid] for r in archive if (rid:=before.get(key(r))))
+          with sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True) as c:
+              assert c.execute("pragma quick_check").fetchone()==("ok",) and not c.execute("pragma foreign_key_check").fetchone()
+              total=c.execute("select count(*) from historical_races").fetchone()[0]
+              assert c.execute("select max(race_date) from historical_races").fetchone()[0]=="2026-12-11"
+              for r,data,info in ready:
+                  mm=match(r,idx)
+                  if len(mm)!=1:continue
+                  got={horse(n):(state({"position":p,"status":st}),F.person_key(tr),F.person_key(jk)) for n,p,st,tr,jk in c.execute("select horse_name,finish_pos,outcome,trainer,jockey from historical_runs where race_id=?",(mm[0],))}
+                  exp={horse(x[3]):(state({"position":x[7],"status":x[8]}),F.person_key(x[9]),F.person_key(x[10])) for x in data[1]}
+                  assert got==exp,("INSERT_READBACK_MISMATCH",info)
+          complete=not remaining and not holds and len(ready)==33
+          save(private/"stage337-held-fields.json",remaining)
+          pub=P.Path("audit-output");pub.mkdir()
+          new={**receipt,"status":"MODEL_DATABASE_VERIFIED" if complete else "MODEL_DATABASE_GAPS_REMAIN","source_artifact_id":16580033449,"model_db_matched_fields":483-len(remaining),"model_db_remaining_fields":len(remaining),"prevalidated_fields":len(ready),"historical_races":total,"score_ready":complete,"files":{p.name:digest(p) for p in private.iterdir()}}
+          save(pub/"receipt.json",new)
+          print("STAGE337_RECEIPT",json.dumps({k:v for k,v in new.items() if k!="files"}),flush=True)
+          PY
+      - name: Preserve repaired candidate including unresolved evidence
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage337-gnupg"
+          tar -C audit-input/private -cf - . | gzip -1 | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 3<<<"$HISTORY_BACKUP_PASSPHRASE" | split -b 256M -d -a 3 - audit-output/state.tar.gz.gpg.part-
+          (cd audit-output && sha256sum receipt.json state.tar.gz.gpg.part-* > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage337-repaired-candidate-${{ github.run_id }}
+          path: audit-output/
+          retention-days: 90
+      - name: Clean restored private files
+        if: always()
+        run: rm -rf audit-input stage337-work "$RUNNER_TEMP/stage337-gnupg"
