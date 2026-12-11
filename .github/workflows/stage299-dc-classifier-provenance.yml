@@ -1,0 +1,85 @@
+name: Stage299 - D(c) frozen classifier provenance
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage299-dc-classifier-provenance.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PYTHONPATH: .:scripts
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 0d9dd1246fee0cd8288b166f51c141dc8be6daab
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore exact existing Stage83 cache without retraining
+        id: source
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            reports/stage68/base/original.sqlite
+            reports/stage68/base/c_classifier_2024_stage81_v1.joblib
+            ~/.cache/kagglehub
+          key: rhp-dc-stage81-v1-${{ hashFiles('import_historical_ukie.py', 'scripts/stage65p_race_type_c_only.py', 'scripts/rhp_stage83_dc_integrated.py') }}
+      - name: Validate cached model provenance and original input schema
+        env:
+          CACHE_HIT: ${{ steps.source.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          mkdir -p stage299-private stage299-output
+          pip install numpy==2.2.6 scipy==1.15.3 scikit-learn==1.6.1 joblib==1.4.2
+          python - <<'PY'
+          import hashlib,json,os,pathlib as P,sqlite3
+          import joblib
+          import stage65p_race_type_c_only as C
+          import rhp_stage83_dc_integrated as S
+          def sha(p):
+              with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          p=P.Path("reports/stage68/base/c_classifier_2024_stage81_v1.joblib")
+          db=P.Path("reports/stage68/base/original.sqlite")
+          out=P.Path("stage299-private")
+          report={"status":"EXACT_CACHE_UNAVAILABLE","cache_hit":os.getenv("CACHE_HIT"),"source_version":S.VERSION,"production_changed":False,"retrained":False}
+          if os.getenv("CACHE_HIT")=="true" and p.is_file():
+              z=joblib.load(p)
+              assert z["format"]==S.VERSION and z["features"]==list(C.FEATURES)
+              assert z["training_year"]==2024 and z["validation_year"]==2025
+              assert z["training_rows"]>=100 and z["validation_rows"]>=100
+              assert z["scaler"].n_features_in_==z["model"].n_features_in_==len(C.FEATURES)
+              assert db.is_file()
+              with sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True) as c:
+                  tables={r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                  bounds=c.execute("SELECT MIN(race_date),MAX(race_date),COUNT(*) FROM historical_races").fetchone()
+                  assert {"historical_races","historical_runs"}<=tables
+              import shutil
+              shutil.copyfile(p,out/"frozen-stage83-classifier.joblib")
+              report.update(status="EXACT_EXISTING_STAGE83_CLASSIFIER_CACHE_VERIFIED",classifier_sha256=sha(p),database_sha256=sha(db),database_bounds=bounds,training_rows=z["training_rows"],validation_rows=z["validation_rows"],features=z["features"],limitations=["Cache producer provenance only; historical full-field parity and exact current history feature adaptation not yet established. Stage68 original pre-integration classifier is distinct."])
+          report["files"]={p.name:sha(p) for p in out.iterdir()}
+          P.Path("stage299-output/receipt.json").write_text(json.dumps(report,indent=2))
+          print("STAGE299_RECEIPT",json.dumps(report),flush=True)
+          PY
+      - name: Seal original classifier if recovered
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage299-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          tar -C stage299-private -czf - . | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 --output stage299-output/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          (cd stage299-output && sha256sum receipt.json state.tar.gz.gpg > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage299-dc-provenance-${{ github.run_id }}
+          path: stage299-output/
+          retention-days: 90
+      - name: Clean local private source
+        if: always()
+        run: rm -rf reports/stage68/base stage299-private "$RUNNER_TEMP/stage299-gnupg"
