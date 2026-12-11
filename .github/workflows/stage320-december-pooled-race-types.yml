@@ -1,0 +1,133 @@
+name: Stage320 - December revised pooled maiden and novice comparisons
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage320-december-pooled-race-types.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage320-december-parallel-completion
+  cancel-in-progress: false
+jobs:
+  research:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        task: [SUBTYPE_READBACK]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      TASK: ${{ matrix.task }}
+      PYTHONPATH: .:scripts
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 1420e61f8c2c0ebd9ebf3e92197cf50438cbfe1a
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore only the required saved research outputs
+        run: |
+          set -euo pipefail
+          mkdir -p stage320-input stage320-private stage320-output
+          export GNUPGHOME="$RUNNER_TEMP/stage320-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          restore() {
+            local label="$1" aid="$2" run="$3" sha="$4" d="stage320-input/$1"
+            mkdir -p "$d/private"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$d/archive.zip"
+            echo "$sha  $d/archive.zip" | sha256sum --check
+            unzip -q "$d/archive.zip" -d "$d"
+            rm "$d/archive.zip"
+            (cd "$d" && sha256sum --check --strict SHA256SUMS)
+            gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$d/state.tar.gz.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$d/private"
+          }
+          restore settlement 16555248236 48846207276 0c83bb0e07feba68dbf6df543fd448ebd583d2ccc83604a85db06bb537e575af
+          restore taxonomy 16543067855 48822389261 2899ad0da3a1810ec0d3eca41763a64028d546ecf2cb895887811dcd7768d750
+      - name: Execute independent research task
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import collections as C,hashlib,json,pathlib as P,re,math
+          root=P.Path("stage320-input");out=P.Path("stage320-private");pub=P.Path("stage320-output")
+          def sha(p):
+              with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          def read(p):return json.loads(P.Path(p).read_text())
+          def save(p,z):P.Path(p).write_text(json.dumps(z,indent=2,allow_nan=False))
+          for d in root.iterdir():
+              r=read(d/("receipt.json" if (d/"receipt.json").exists() else "report.json"))
+              assert {p.name:sha(p) for p in (d/"private").iterdir()}==r["files"]
+          tax=read(root/"taxonomy/private/canonical-race-types.json");assert len(tax)==2914
+          rows=read(root/"settlement/private/settled-selections.json");assert len(rows)==383486
+          eq=read(root/"settlement/private/ranking-equivalence.json");assert len(eq)==75
+          reps={min(g) for g in eq}
+          targets=("CHASE_RATED_NOVICE","HURDLE_JUVENILE_MAIDEN_HURDLE","AW_CLASSIFIED_STAKES")
+          groups={k:{rid for rid,r in tax.items() if r["canonical_type"]==k} for k in targets}
+          selling={rid for rid,r in tax.items() if r["canonical_discipline"]=="AW" and re.search(r"\bsell(?:ing|er)?\b",r.get("race_name") or "",re.I)}
+          groups["AW_TITLE_SELLING"]=selling
+          groups["AW_CLASSIFIED_OR_SELLING"]=groups["AW_CLASSIFIED_STAKES"]|selling
+          groups["CHASE_NOVICE_POOLED"]=groups["CHASE_RATED_NOVICE"]|{rid for rid,r in tax.items() if r["canonical_type"]=="CHASE_NOVICE"}
+          groups["HURDLE_MAIDEN_POOLED"]=groups["HURDLE_JUVENILE_MAIDEN_HURDLE"]|{rid for rid,r in tax.items() if r["canonical_type"]=="HURDLE_MAIDEN"}
+          groups["HURDLE_NOVICE_POOLED"]={rid for rid,r in tax.items() if r["canonical_type"] in ("HURDLE_NOVICE","HURDLE_RATED_NOVICE")}
+          assert len(groups["HURDLE_MAIDEN_POOLED"])==212 and len(groups["CHASE_NOVICE_POOLED"])==54 and len(groups["HURDLE_NOVICE_POOLED"])==203
+          for rid,r in tax.items():
+              if rid in groups["AW_CLASSIFIED_OR_SELLING"] or (r["canonical_discipline"]=="AW" and r["canonical_type"] in ("AW_CLAIMING","AW_UNKNOWN")):
+                  print("STAGE320_AW_TITLE",json.dumps({"id":rid,"date":r["date"],"title":r["race_name"],"category":r["canonical_type"]}),flush=True)
+          wanted=set().union(*groups.values())
+          by=C.defaultdict(dict)
+          for r in rows:
+              if r["model"] in reps and r["rank"]==1 and r["race_id"] in wanted:
+                  assert r["race_id"] not in by[r["model"]];by[r["model"]][r["race_id"]]=r
+          result=[]
+          for name,ids in groups.items():
+              eligible={m:g for m,g in by.items() if ids and ids<=set(g)}
+              # Require coverage of the entire exact group, not a favourable subset.
+              ranking=[]
+              for m,g in eligible.items():
+                  rr=[g[rid] for rid in sorted(ids)];n=len(rr)
+                  ranking.append({"model":m,"n":n,"wins":sum(r["win"] for r in rr),"sr_pct":100*sum(r["win"] for r in rr)/n,"roi_pct":100*math.fsum(r["pnl"] for r in rr)/n})
+              ranking.sort(key=lambda r:(-r["sr_pct"],-r["roi_pct"],r["model"]))
+              item={"category":name,"races":len(ids),"eligible_models":len(eligible),"leaders":ranking[:5],"all_models":ranking,"race_ids":sorted(ids),"small_sample":len(ids)<30}
+              result.append(item);print("STAGE320_COHORT",json.dumps({k:v for k,v in item.items() if k not in ("all_models","race_ids")}),flush=True)
+          save(out/"exact-small-cohorts.json",result)
+          report={"status":"EXACT_SUBTYPE_AND_TITLE_READBACK","groups":len(result),"aw_selling_title_count":len(selling),"note":"Raw original titles audited separately from canonical category; full-cohort coverage required. Small-sample leaders descriptive only. No scoring rerun or production changes.","production_changed":False,"files":{p.name:sha(p) for p in out.iterdir()}}
+          save(pub/"receipt.json",report);print("STAGE320_RECEIPT",json.dumps(report),flush=True)
+          PY
+      - name: Encrypt and preserve provisional analysis
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage320-gnupg"
+          tar -C stage320-private -czf - . | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 --output stage320-output/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          (cd stage320-output && sha256sum receipt.json state.tar.gz.gpg > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage320-${{ matrix.task }}-${{ github.run_id }}
+          path: stage320-output/
+          retention-days: 90
+      - name: Verify durable analysis
+        run: |
+          set -euo pipefail
+          mkdir -p stage320-check stage320-restored
+          for delay in 0 3 6 12 24 48; do
+            sleep "$delay"
+            if gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "stage320-${{ matrix.task }}-$GITHUB_RUN_ID" --dir stage320-check; then break; fi
+          done
+          (cd stage320-check && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage320-gnupg"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt stage320-check/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage320-restored
+          python - <<'PY'
+          import hashlib,json,pathlib as P
+          r=json.loads(P.Path("stage320-check/receipt.json").read_text())
+          assert {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in P.Path("stage320-restored").iterdir()}==r["files"]
+          print("STAGE320_DURABLE_READBACK_PASS",flush=True)
+          PY
+      - name: Clean private files
+        if: always()
+        run: rm -rf stage320-input stage320-sealed stage320-private stage320-restored "$RUNNER_TEMP/stage320-gnupg"
