@@ -1,0 +1,160 @@
+name: Stage293 - December canonical race taxonomy and chronological routing audit
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage293-december-taxonomy-holdout.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage293-december-calibration
+  cancel-in-progress: false
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: f79181e156df605aa6f02efe477e313ca911944e
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore verified settled selections only
+        run: |
+          set -euo pipefail
+          mkdir -p stage293-sealed stage293-input stage293-private stage293-output
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16469342397" | jq -e '.expired==false and .digest=="sha256:9b27771a5d481a318820e0d1836343982b8dbaf5379593a6520fcb90ba6ee3eb" and .workflow_run.id==48675251673' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16469342397/zip" > stage293-sealed/archive.zip
+          echo "9b27771a5d481a318820e0d1836343982b8dbaf5379593a6520fcb90ba6ee3eb  stage293-sealed/archive.zip" | sha256sum --check
+          unzip -q stage293-sealed/archive.zip -d stage293-sealed
+          rm stage293-sealed/archive.zip
+          (cd stage293-sealed && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage293-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt stage293-sealed/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage293-input
+      - name: Audit exact race type labels and chronological model comparisons
+        run: |
+          set -euo pipefail
+          PYTHONPATH=.:scripts python - <<'PY'
+          import collections as C,csv,hashlib,json,math,pathlib as P,re
+          import stage136_race_type_strength as T
+          import race_strength_lookup as R
+          inp=P.Path("stage293-input");out=P.Path("stage293-private");pub=P.Path("stage293-output")
+          def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
+          def read(p):return json.loads(P.Path(p).read_text())
+          def save(p,z):P.Path(p).write_text(json.dumps(z,allow_nan=False))
+          receipt=read("stage293-sealed/receipt.json")
+          assert {p.name:sha(p) for p in inp.iterdir()}==receipt["files"]
+          rows=read(inp/"settled-selections.json");assert len(rows)==243436
+          meta={};changes=[];pairs=C.defaultdict(dict)
+          for r in rows:
+              rid=r["race_id"];m=(r["date"],r.get("discipline"),r.get("race_type"),r.get("race_name"),r.get("course"),r.get("region"),r.get("going"))
+              if rid in meta:assert m==meta[rid]
+              else:meta[rid]=m
+              k=(r["model"],rid);assert r["rank"] not in pairs[k];pairs[k][r["rank"]]=r
+          assert len(meta)==2914
+          types={};counts=C.Counter()
+          for rid,(date,disc,rt,title,course,region,going) in meta.items():
+              # Model D's source style is not authoritative race taxonomy,
+              # especially National Hunt flat. Keep it unchanged in scores.
+              event={"race_type":rt,"race_name":title,"surface":"AW" if disc=="aw" else "","jurisdiction":region}
+              code=R.discipline(rt,title,event["surface"])
+              exp=T.parse_experience(event)["race_experience_type"]
+              if code=="UNKNOWN":
+                  broad="UNKNOWN"
+              elif code in ("HURDLE","CHASE","NH_FLAT"):broad="JUMPS"
+              elif disc=="aw" or code=="AW":broad="AW"
+              else:broad="TURF_FLAT"
+              label=code+"_"+exp
+              info={"date":date,"source_style":disc,"source_race_type":rt,"race_name":title,"course":course,"region":region,"going":going,"canonical_discipline":broad,"code":code,"experience":exp,"canonical_type":label}
+              types[rid]=info;counts[broad,label]+=1
+              if (broad=="JUMPS")!=(disc=="jumps") or (broad=="AW")!=(disc=="aw"):
+                  changes.append({"race_id":rid,**info})
+          save(out/"canonical-race-types.json",types);save(out/"discipline-disagreements.json",changes)
+          # Per-model metrics on native cohorts, plus matched broad comparison.
+          models=C.defaultdict(dict)
+          for (model,rid),p in pairs.items():
+              assert set(p)=={1,2};models[model][rid]=p
+          reps=sorted(min(g) for g in read(inp/"ranking-equivalence.json"))
+          def metrics(m,ids):
+              rr=[models[m][rid][1] for rid in ids];n=len(rr)
+              return (n,sum(r["win"] for r in rr),math.fsum(r["pnl"] for r in rr))
+          groups=C.defaultdict(set)
+          for rid,x in types.items():
+              groups["discipline",x["canonical_discipline"]].add(rid)
+              groups["race_type",x["canonical_type"]].add(rid)
+              groups["region",str(x["region"])].add(rid)
+              groups["going",str(x["going"])].add(rid)
+              groups["discipline_region",x["canonical_discipline"]+":"+str(x["region"])].add(rid)
+          with (out/"corrected-native-performance.csv").open("w",newline="") as f:
+              w=csv.writer(f);w.writerow(["model","dimension","category","year","races","rank1_sr_pct","rank1_roi_pct","rank2_sr_pct","rank2_roi_pct","rank1_or_2_sr_pct","coverage_pct"])
+              for (dim,label),ids in sorted(groups.items()):
+                  for yr in ("all","2023","2024","2025","2026"):
+                      target={r for r in ids if yr=="all" or types[r]["date"][:4]==yr}
+                      if not target:continue
+                      for m,g in sorted(models.items()):
+                          common=target&g.keys();n=len(common)
+                          if not n:continue
+                          a,b=[g[r][1] for r in common],[g[r][2] for r in common]
+                          w.writerow([m,dim,label,yr,n,100*sum(r["win"] for r in a)/n,100*math.fsum(r["pnl"] for r in a)/n,100*sum(r["win"] for r in b)/n,100*math.fsum(r["pnl"] for r in b)/n,100*sum(x["win"] or y["win"] for x,y in zip(a,b))/n,100*n/len(target)])
+          # Rolling year holdout: route choice uses only earlier December years;
+          # no current year performance can decide the winning route.
+          folds=[]
+          for yr in ("2024","2025","2026"):
+              for (dim,label),ids in sorted(groups.items()):
+                  if dim not in ("discipline","race_type"):continue
+                  train={r for r in ids if types[r]["date"][:4]<yr};test={r for r in ids if types[r]["date"][:4]==yr}
+                  if not test:continue
+                  eligible=[m for m in reps if len(train&models[m].keys())>=30 and len(train&models[m].keys())>=.9*len(train)]
+                  common=set.intersection(train,*(set(models[m]) for m in eligible)) if eligible else set()
+                  if len(common)<30:
+                      folds.append({"year":yr,"dimension":dim,"category":label,"status":"INSUFFICIENT_PRIOR_COMMON_RACES","prior_races":len(common),"test_races":len(test)});continue
+                  vals=[]
+                  for m in eligible:
+                      n,win,pnl=metrics(m,common);vals.append((m,n,win,pnl))
+                  for objective in ("ROI","SR"):
+                      m,n,win,pnl=max(vals,key=lambda z:(z[3]/z[1],z[2]/z[1],z[0]) if objective=="ROI" else (z[2]/z[1],z[3]/z[1],z[0]))
+                      covered=test&models[m].keys()
+                      nn,ww,pp=metrics(m,covered)
+                      folds.append({"year":yr,"dimension":dim,"category":label,"objective":objective,"chosen_model":m,"prior_races":n,"prior_sr_pct":100*win/n,"prior_roi_pct":100*pnl/n,"test_races":len(test),"test_scored":nn,"test_sr_pct":100*ww/nn if nn else None,"test_roi_pct":100*pp/nn if nn else None,"status":"RETROSPECTIVE_PRIOR_ROUTE_TEST"})
+          save(out/"prior_year_route_holdouts.json",folds)
+          report={"status":"CANONICAL_TAXONOMY_AND_PRIOR_ROUTE_RESEARCH","source_run":48675251673,"races":len(meta),"model_variants":len(models),"canonical_type_counts":{b+"|"+t:n for (b,t),n in sorted(counts.items())},"discipline_disagreements":len(changes),"holdout_records":len(folds),"limitations":["Reclassifies reporting metadata only; does not change model inputs or selections. Original native race type retained. Unknown classifications held explicitly. Prior-year routing is prior-only, but some underlying frozen model weights were selected on those years or later; not a genuine prospective holdout for those models. No final certification or production changes."],"files":{p.name:sha(p) for p in out.iterdir()}}
+          save(pub/"receipt.json",report);print("STAGE293_RECEIPT",json.dumps(report),flush=True)
+          PY
+      - name: Encrypt and preserve provisional analysis
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage293-gnupg"
+          tar -C stage293-private -czf - . | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 --output stage293-output/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          (cd stage293-output && sha256sum receipt.json state.tar.gz.gpg > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage293-calibration-${{ github.run_id }}
+          path: stage293-output/
+          retention-days: 90
+      - name: Verify durable analysis
+        run: |
+          set -euo pipefail
+          mkdir -p stage293-check stage293-restored
+          for delay in 0 3 6 12 24 48; do
+            sleep "$delay"
+            if gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "stage293-calibration-$GITHUB_RUN_ID" --dir stage293-check; then break; fi
+          done
+          (cd stage293-check && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage293-gnupg"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt stage293-check/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage293-restored
+          python - <<'PY'
+          import hashlib,json,pathlib as P
+          r=json.loads(P.Path("stage293-check/receipt.json").read_text())
+          assert {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in P.Path("stage293-restored").iterdir()}==r["files"]
+          print("STAGE293_DURABLE_READBACK_PASS",flush=True)
+          PY
+      - name: Clean private files
+        if: always()
+        run: rm -rf stage293-input stage293-sealed stage293-private stage293-restored "$RUNNER_TEMP/stage293-gnupg"
