@@ -1,0 +1,69 @@
+name: Stage333 - Read-only scoring database provenance audit
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage333-scoring-database-audit.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - name: Restore exact Stage331 scoring input and verify hashes
+        run: |
+          set -euo pipefail
+          mkdir -p audit-input/private
+          export GNUPGHOME="$RUNNER_TEMP/stage333-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          aid=16580033449;run=48895334776;sha=97d180f6e00f11509326fa40c7df0aa4821314f11b9cc476ca6e05ab47902d36
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+          curl --fail --location --show-error --retry 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output audit-input/archive.zip "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          echo "$sha  audit-input/archive.zip" | sha256sum --check
+          unzip -q audit-input/archive.zip -d audit-input
+          rm audit-input/archive.zip
+          (cd audit-input && sha256sum --check --strict SHA256SUMS)
+          cat audit-input/state.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C audit-input/private
+      - name: Query actual database without mutation
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import sqlite3,pathlib as P,json,hashlib,collections
+          root=P.Path("audit-input");private=root/"private";receipt=json.loads((root/"receipt.json").read_text())
+          def digest(p):
+              with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          assert {p.name:digest(p) for p in private.iterdir()}==receipt["files"]
+          assert receipt["score_ready"] and receipt["remaining_people_gaps"]==0
+          db=private/"candidate.sqlite"
+          with sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True) as c:
+              c.execute("PRAGMA query_only=ON")
+              quick=c.execute("pragma quick_check").fetchone()[0];assert quick=="ok"
+              fk=c.execute("pragma foreign_key_check").fetchone();assert fk is None
+              first,last,races=c.execute("select min(race_date),max(race_date),count(*) from historical_races").fetchone()
+              assert last=="2026-12-11"
+              runs=c.execute("select count(*) from historical_runs").fetchone()[0]
+              years=c.execute("select substr(race_date,1,4),count(*) from historical_races group by 1 order by 1").fetchall()
+              sources=c.execute("select case when instr(id,':')>0 then substr(id,1,instr(id,':')-1) when instr(id,'|')>0 then substr(id,1,instr(id,'|')-1) else 'OTHER_ID' end,count(*),min(race_date),max(race_date) from historical_races group by 1 order by 2 desc limit 25").fetchall()
+              daily=c.execute("select race_date,count(*) from historical_races where race_date between '2026-11-28' and '2026-12-11' group by 1 order by 1").fetchall()
+              cols={x[1] for x in c.execute("pragma table_info(historical_runs)")}
+              wanted=[x for x in ("horse_name","trainer","jockey","race_comment","rpr","official_rating","sp_decimal","sire","dam") if x in cols]
+              populated=dict(zip(wanted,c.execute("select "+",".join("sum(case when ["+x+"] is not null and trim(cast(["+x+"] as text))<>'' then 1 else 0 end)" for x in wanted)+" from historical_runs").fetchone()))
+              pre2021=c.execute("select count(*) from historical_races where race_date<'2021-01-01'").fetchone()[0]
+              out={"artifact_id":16580033449,"database_sha256":receipt["files"]["candidate.sqlite"],"earliest":first,"latest":last,"race_count":races,"runner_count":runs,"pre_2021_races":pre2021,"annual_races":years,"source_id_prefixes":sources,"recent_daily_database_races":daily,"populated_runner_fields":populated,"integrity":quick,"foreign_key_violations":0,"production_changed":False}
+          P.Path("audit-output").mkdir()
+          P.Path("audit-output/database-audit.json").write_text(json.dumps(out,indent=2))
+          print("STAGE333_DATABASE_AUDIT",json.dumps(out),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage333-database-audit-${{ github.run_id }}
+          path: audit-output/database-audit.json
+          retention-days: 30
+      - name: Clean restored private files
+        if: always()
+        run: rm -rf audit-input "$RUNNER_TEMP/stage333-gnupg"
