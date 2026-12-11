@@ -1,0 +1,89 @@
+name: Stage334 - Exact recent archive versus model database field audit
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage334-recent-field-parity-audit.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - name: Restore exact Stage331 scoring input and verify hashes
+        run: |
+          set -euo pipefail
+          mkdir -p audit-input/private
+          export GNUPGHOME="$RUNNER_TEMP/stage334-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          aid=16580033449;run=48895334776;sha=97d180f6e00f11509326fa40c7df0aa4821314f11b9cc476ca6e05ab47902d36
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+          curl --fail --location --show-error --retry 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output audit-input/archive.zip "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          echo "$sha  audit-input/archive.zip" | sha256sum --check
+          unzip -q audit-input/archive.zip -d audit-input
+          rm audit-input/archive.zip
+          (cd audit-input && sha256sum --check --strict SHA256SUMS)
+          cat audit-input/state.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C audit-input/private
+      - name: Query actual database without mutation
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import sqlite3,pathlib as P,json,hashlib,collections as C,re,unicodedata
+          root=P.Path("audit-input");private=root/"private";receipt=json.loads((root/"receipt.json").read_text())
+          def digest(p):
+              with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          assert {p.name:digest(p) for p in private.iterdir()}==receipt["files"]
+          def key(x):
+              return re.sub(r"[^a-z0-9]","",unicodedata.normalize("NFKD",str(x or "")).lower())
+          def horse(x):
+              return key(re.sub(r"\s*\([A-Z]{2,3}\)\s*$","",str(x or ""),flags=re.I))
+          def course(x):
+              k=key(re.sub(r"\s*\((?:AW|ALL WEATHER|IRE|GB|IRL)\)","",str(x or ""),flags=re.I))
+              return {"bangor":"bangorondee","kemptonpark":"kempton","chelmsfordcity":"chelmsford","sandownpark":"sandown"}.get(k,k)
+          def nr(p,s):
+              return key(p) in {"nr","nonrunner","scratched","withdrawn"} or key(s) in {"nr","nonrunner","scratched","withdrawn"}
+          days={};missing=[];partial=[];ambiguous=[];extra=[];matched=[]
+          db=private/"candidate.sqlite"
+          with sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True) as c:
+              c.execute("PRAGMA query_only=ON")
+              rows=c.execute("select r.race_date,r.course,r.id,u.horse_name,u.finish_pos,u.outcome from historical_races r join historical_runs u on u.race_id=r.id where r.race_date between '2026-11-28' and '2026-12-11'").fetchall()
+              idx=C.defaultdict(dict);all_db=set()
+              for day,co,rid,n,p,st in rows:
+                  all_db.add((day,rid))
+                  if not nr(p,st):idx[day,course(co)].setdefault(rid,set()).add(horse(n))
+              used=set()
+              for p in sorted(private.glob("reconciled-results-*.json")):
+                  day=p.stem[-10:];doc=json.loads(p.read_text());n=0;ok=0
+                  for r in doc["results"]:
+                      if r.get("status")!="final" or str(r.get("region") or "").upper() not in ("","GB","IE","IRE"):continue
+                      n+=1; co=r.get("course");names={horse(h["horse"]) for h in r["runners"] if not nr(h.get("position"),h.get("status") or h.get("outcome"))}
+                      opts=idx[day,course(co)];exact=[rid for rid,ns in opts.items() if ns==names]
+                      info={"date":day,"course":co,"off":r.get("off_dt") or r.get("race_time") or r.get("off"),"starters":len(names),"archive_id":r.get("race_id")}
+                      if len(exact)==1 and (day,exact[0]) not in used:
+                          used.add((day,exact[0]));ok+=1;matched.append({**info,"db_race_id":exact[0]})
+                      elif exact:ambiguous.append({**info,"db_ids":exact})
+                      else:
+                          overlaps=sorted([(len(ns&names),rid,ns) for rid,ns in opts.items() if ns&names],key=lambda t:-t[0])
+                          if overlaps:
+                              count,rid,ns=overlaps[0];partial.append({**info,"db_race_id":rid,"overlap":count,"missing_names":sorted(names-ns),"extra_names":sorted(ns-names)})
+                          else:missing.append(info)
+                  days[day]={"archive_fields":n,"exact_matches":ok,"db_fields":sum(d==day for d,rid in all_db)}
+              extra=[{"date":d,"db_race_id":rid} for d,rid in sorted(all_db-used)]
+          out={"source_artifact":16580033449,"archive_fields":sum(x["archive_fields"] for x in days.values()),"db_fields":len(all_db),"exact_field_matches":len(matched),"no_name_overlap":missing,"partial_matches":partial,"ambiguous":ambiguous,"db_unmatched":extra,"daily":days,"production_changed":False,"note":"Read-only name-set matching; unmatched fields require identity and scope review, not automatic insertion."}
+          P.Path("audit-output").mkdir()
+          P.Path("audit-output/database-audit.json").write_text(json.dumps(out,indent=2))
+          print("STAGE334_DATABASE_AUDIT",json.dumps(out),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage334-database-audit-${{ github.run_id }}
+          path: audit-output/database-audit.json
+          retention-days: 30
+      - name: Clean restored private files
+        if: always()
+        run: rm -rf audit-input "$RUNNER_TEMP/stage334-gnupg"
