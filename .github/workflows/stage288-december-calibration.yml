@@ -1,0 +1,107 @@
+name: Stage286 - December prior-only rank probability calibration
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage288-december-calibration.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage288-december-calibration
+  cancel-in-progress: false
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: f79181e156df605aa6f02efe477e313ca911944e
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore verified settled selections only
+        run: |
+          set -euo pipefail
+          mkdir -p stage288-sealed stage288-input stage288-private stage288-output
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16469342397" | jq -e '.expired==false and .digest=="sha256:9b27771a5d481a318820e0d1836343982b8dbaf5379593a6520fcb90ba6ee3eb" and .workflow_run.id==48675251673' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16469342397/zip" > stage288-sealed/archive.zip
+          echo "9b27771a5d481a318820e0d1836343982b8dbaf5379593a6520fcb90ba6ee3eb  stage288-sealed/archive.zip" | sha256sum --check
+          unzip -q stage288-sealed/archive.zip -d stage288-sealed
+          rm stage288-sealed/archive.zip
+          (cd stage288-sealed && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage288-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt stage288-sealed/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage288-input
+      - name: Fit chronological rank-only calibration and preserve explicit unavailable days
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import collections as C,hashlib,json,math,pathlib as P
+          inp=P.Path("stage288-input");out=P.Path("stage288-private");pub=P.Path("stage288-output")
+          def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
+          receipt=json.loads(P.Path("stage288-sealed/receipt.json").read_text())
+          assert {p.name:sha(p) for p in inp.iterdir()}==receipt["files"]
+          rows=json.loads((inp/"settled-selections.json").read_text())
+          assert len(rows)==243436
+          days=C.defaultdict(list)
+          for r in rows:days[r["date"]].append(r)
+          counts=C.defaultdict(lambda:[0,0]);cal=[];audit=C.Counter()
+          # Rank-only empirical calibration is a baseline, not a native score
+          # calibration. Fit only on strictly earlier December dates.
+          for day,rr in sorted(days.items()):
+              for r in rr:
+                  key=(r["model"],r["rank"])
+                  n,w=counts[key]
+                  p=(w+1)/(n+2) if n>=30 else None
+                  cal.append({"model":r["model"],"race_id":r["race_id"],"date":day,"rank":r["rank"],"horse":r["horse"],"probability":p,"prior_n":n,"prior_wins":w,"win":r["win"],"status":"PRIOR_ONLY_RANK_BASELINE" if p is not None else "INSUFFICIENT_PRIOR_SAMPLE"})
+                  audit["available" if p is not None else "unavailable"]+=1
+              for r in rr:
+                  c=counts[r["model"],r["rank"]];c[0]+=1;c[1]+=int(r["win"])
+          assert len(cal)==len(rows)
+          (out/"rank-calibration-baseline.json").write_text(json.dumps(cal,allow_nan=False))
+          fields=C.defaultdict(C.Counter)
+          for r in rows:
+              for k in ("score","rank1_score","rank2_score","gap","win_probability","discipline","race_type"):
+                  fields[r["model"]][k]+=int(r.get(k) is not None)
+          (out/"native-score-availability.json").write_text(json.dumps(fields,indent=2))
+          report={"status":"PRIOR_ONLY_BASELINE_NOT_FINAL_CALIBRATION","counts":dict(audit),"source_run":48675251673,"limitations":["Rank-only baseline cannot distinguish horses within rank or certify NAP/NB. Earlier non-December training predictions and exact native score semantics are needed for final calibration; no same-day outcomes used. Minimum 30 prior observations and Beta(1,1) smoothing are research defaults, not user-approved production thresholds."],"files":{p.name:sha(p) for p in out.iterdir()}}
+          (pub/"receipt.json").write_text(json.dumps(report,indent=2))
+          print("STAGE288_RECEIPT",json.dumps(report))
+          PY
+      - name: Encrypt and preserve provisional analysis
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage288-gnupg"
+          tar -C stage288-private -czf - . | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 --output stage288-output/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          (cd stage288-output && sha256sum receipt.json state.tar.gz.gpg > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage288-calibration-${{ github.run_id }}
+          path: stage288-output/
+          retention-days: 90
+      - name: Verify durable analysis
+        run: |
+          set -euo pipefail
+          mkdir -p stage288-check stage288-restored
+          for delay in 0 3 6 12 24 48; do
+            sleep "$delay"
+            if gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "stage288-calibration-$GITHUB_RUN_ID" --dir stage288-check; then break; fi
+          done
+          (cd stage288-check && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage288-gnupg"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt stage288-check/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage288-restored
+          python - <<'PY'
+          import hashlib,json,pathlib as P
+          r=json.loads(P.Path("stage288-check/receipt.json").read_text())
+          assert {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in P.Path("stage288-restored").iterdir()}==r["files"]
+          print("STAGE288_DURABLE_READBACK_PASS",flush=True)
+          PY
+      - name: Clean private files
+        if: always()
+        run: rm -rf stage288-input stage288-sealed stage288-private stage288-restored "$RUNNER_TEMP/stage288-gnupg"
