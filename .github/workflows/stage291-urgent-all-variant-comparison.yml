@@ -1,0 +1,128 @@
+name: Stage291 - Urgent specialist-inclusive December comparison
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage291-urgent-all-variant-comparison.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  leaders:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 968299f326fe8760a14a8eef9bd2142f33647a85
+      - name: Restore settled December selections
+        run: |
+          set -euo pipefail
+          mkdir -p sealed private out
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16469342397" | jq -e '.expired==false and .digest=="sha256:9b27771a5d481a318820e0d1836343982b8dbaf5379593a6520fcb90ba6ee3eb" and .workflow_run.id==48675251673' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16469342397/zip" > sealed/archive.zip
+          echo "9b27771a5d481a318820e0d1836343982b8dbaf5379593a6520fcb90ba6ee3eb  sealed/archive.zip" | sha256sum --check
+          unzip -q sealed/archive.zip -d sealed
+          rm sealed/archive.zip
+          (cd sealed && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage291-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt sealed/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C private
+      - name: Report leaders by discipline and comparable race type; match available today forecasts
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import collections as C,hashlib,json,math,pathlib as P,re,datetime as dt
+          from import_historical_ukie import normname
+          def read(p):return json.loads(P.Path(p).read_text())
+          def save(p,z):P.Path(p).write_text(json.dumps(z,indent=2,allow_nan=False))
+          receipt=read("sealed/receipt.json")
+          assert receipt["starters_sp_coverage_pct"]==100 and receipt["settled_selection_rows"]==243436
+          assert {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in P.Path("private").iterdir()}==receipt["files"]
+          rows=read("private/settled-selections.json")
+          def bucket(d,t,title):
+              d=str(d).lower();t=str(t or "").lower();s=t+" "+str(title or "").lower()
+              h="handicap" in s
+              n="novice" in s
+              if d=="aw":
+                  if "nursery" in s:return "AW nursery"
+                  if h:return "AW handicap"
+                  if "maiden" in s:return "AW maiden"
+                  if n:return "AW novice"
+                  if "classified" in s:return "AW classified"
+                  if "claiming" in s or "selling" in s:return "AW selling/claiming"
+                  if "listed" in s or re.search(r"\bgroup [123]\b",s):return "AW listed/pattern"
+                  return "AW other"
+              if d!="jumps":return None
+              if "hurdle" in s:
+                  if h:return "Novice handicap hurdle" if n else "Handicap hurdle"
+                  if "juvenile" in s or "junior" in s:return "Juvenile hurdle"
+                  if "maiden" in s:return "Maiden hurdle"
+                  if n:return "Novice hurdle"
+                  return "Other hurdle"
+              if "chase" in s or "steeple" in s:
+                  if h:return "Novice handicap chase" if n else "Handicap chase"
+                  if "beginners" in s:return "Beginners chase"
+                  if "maiden" in s:return "Maiden chase"
+                  if n:return "Novice chase"
+                  if "hunter" in s:return "Hunter chase"
+                  return "Other chase"
+              if "nh flat" in s or "national hunt flat" in s or "bumper" in s or "nhflat" in s:return "NH flat"
+              return "Other jumps"
+          models=C.defaultdict(dict);meta={};pairs=C.defaultdict(dict)
+          for r in rows:
+              rid=r["race_id"];b=bucket(r.get("discipline"),r.get("race_type"),r.get("race_name"))
+              if not b:continue
+              meta[rid]=(r["discipline"],b,r["date"])
+              pairs[r["model"],rid][r["rank"]]=r
+              if r["rank"]==1:models[r["model"]][rid]=r
+          assert models and all(len(v)==2 for v in pairs.values())
+          aliases=read("private/ranking-equivalence.json")
+          reps={min(g) for g in aliases}
+          # Prefer the largest exact common race cohort, not uneven sample comparisons.
+          def stats(m,ids):
+              rr=[models[m][x] for x in ids];n=len(rr)
+              return {"model":m,"races":n,"wins":sum(r["win"] for r in rr),"sr":round(100*sum(r["win"] for r in rr)/n,3),"roi":round(100*math.fsum(r["pnl"] for r in rr)/n,3),"top2_sr":round(100*sum(any(r["win"] for r in pairs[m,x].values()) for x in ids)/n,3)}
+          groups=C.defaultdict(set)
+          for rid,(d,b,date) in meta.items():
+              groups["discipline:"+d].add(rid);groups["race_type:"+b].add(rid)
+          reports={}
+          for period,first in (("2024-2026","2024-01-01"),("2025-2026","2025-01-01"),("2026","2026-01-01")):
+              for group,all_ids in sorted(groups.items()):
+                  ids={rid for rid in all_ids if meta[rid][2]>=first}
+                  if not ids:continue
+                  eligible=[m for m,g in models.items() if m in reps and len(ids&g.keys())>=10 and len(ids&g.keys())>=.90*len(ids)]
+                  common=set.intersection(ids,*(set(models[m]) for m in eligible)) if eligible else set()
+                  matched=[stats(m,common) for m in eligible] if len(common)>=10 else []
+                  roi=sorted(matched,key=lambda r:(-r["roi"],-r["sr"],r["model"]))
+                  sr=sorted(matched,key=lambda r:(-r["sr"],-r["roi"],r["model"]))
+                  # Each narrower-scope model is compared to the best broad model
+                  # on exactly the narrower model's own eligible race IDs.
+                  baseline=roi[0]["model"] if roi else None
+                  specialist=[]
+                  if baseline:
+                      for m,g in models.items():
+                          if m not in reps or m==baseline:continue
+                          cohort=ids&g.keys()&models[baseline].keys()
+                          if len(cohort)<10:continue
+                          a,b=stats(m,cohort),stats(baseline,cohort)
+                          specialist.append({"candidate":a,"matched_baseline":b,"roi_delta":round(a["roi"]-b["roi"],3),"coverage_pct":round(100*len(cohort)/len(ids),2)})
+                      specialist.sort(key=lambda r:(-r["roi_delta"],-r["candidate"]["races"],r["candidate"]["model"]))
+                  result={"target_races":len(ids),"matched_races":len(common),"eligible_models":len(eligible),"roi_top":roi,"sr_top":sr,"specialist_matched":specialist,"low_sample":len(common)<30}
+                  reports[period+"|"+group]=result
+                  print("STAGE291_LEADERS",json.dumps({"period":period,"group":group,"target":len(ids),"common":len(common),"eligible_models":len(eligible),"roi_top":roi[:5],"sr_top":sr[:3],"specialist_matched_top":specialist[:3],"low_sample":len(common)<30}),flush=True)
+          save("out/leaders.json",reports)
+          print("STAGE291_RECEIPT",json.dumps({"status":"SPECIALIST_INCLUSIVE_MATCHED_COMPARISON_READY","periods":["2024-2026","2025-2026","2026"],"groups":len(reports),"flat_excluded":True,"settlement_coverage":100,"min_sample_for_comparison":10,"small_sample_below":30,"limitations":["Post hoc selection; 2024 and 2025 may include model training or development periods. 2026 results only through December 9. Native eligibility and specialist comparisons preserved; no prospective claim."]}),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage291-urgent-all-variant-comparison-${{ github.run_id }}
+          path: out/
+          retention-days: 7
+      - name: Cleanup private settlement data
+        if: always()
+        run: rm -rf private sealed "$RUNNER_TEMP/stage291-gnupg"
