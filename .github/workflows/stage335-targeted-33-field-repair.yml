@@ -1,0 +1,132 @@
+name: Stage335 - Targeted repair of 33 verified missing historical fields
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage335-targeted-33-field-repair.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      PYTHONPATH: .:scripts
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Preflight existing recovery engines
+        run: |
+          python -m pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7' 'beautifulsoup4>=4.12,<5'
+          PYTHONPATH=.:scripts python -c 'from scripts import stage239_trial_recovery, stage201_recent_history, stage203c_consolidated_history'
+      - name: Restore exact Stage331 scoring input and verify hashes
+        run: |
+          set -euo pipefail
+          mkdir -p audit-input/private
+          export GNUPGHOME="$RUNNER_TEMP/stage335-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          aid=16580033449;run=48895334776;sha=97d180f6e00f11509326fa40c7df0aa4821314f11b9cc476ca6e05ab47902d36
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+          curl --fail --location --show-error --retry 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output audit-input/archive.zip "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          echo "$sha  audit-input/archive.zip" | sha256sum --check
+          unzip -q audit-input/archive.zip -d audit-input
+          rm audit-input/archive.zip
+          (cd audit-input && sha256sum --check --strict SHA256SUMS)
+          cat audit-input/state.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C audit-input/private
+      - name: Reconcile only the 33 missing fields from previously verified evidence
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import sqlite3,pathlib as P,json,hashlib,collections as C,re,unicodedata,shutil
+          from scripts import stage239_trial_recovery as T,stage201_recent_history as S,stage203c_consolidated_history as V
+          from scripts import stage32_form_rebuild as F
+          from scripts.rules_race_scope import classify,RULES
+          root=P.Path("audit-input");private=root/"private";receipt=json.loads((root/"receipt.json").read_text())
+          def digest(p):
+              with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          def read(p):return json.loads(P.Path(p).read_text())
+          def save(p,z):
+              p=P.Path(p);p.parent.mkdir(parents=True,exist_ok=True);p.write_text(json.dumps(z,indent=2,default=str))
+          assert {p.name:digest(p) for p in private.iterdir()}==receipt["files"] and receipt["score_ready"]
+          T.TARGET="2026-12-12";T.PREV="2026-12-11";S.BASE="2026-11-27"
+          db=private/"candidate.sqlite";ref=private/"candidate-reference.csv"
+          def horse(x):return F.horse_key(re.sub(r"\s*\([A-Z]{2,3}\)\s*$","",str(x or ""),flags=re.I))
+          def field(r):return {horse(h["horse"]) for h in r["runners"] if S.state(h)[0]!="NR"}
+          def key(r):return (str(r["date"])[:10],S.course(r["course"]),F.off_key(r.get("off_dt") or r.get("race_time") or r.get("off")))
+          def snapshot():
+              with sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True) as c:
+                  c.execute("PRAGMA query_only=ON")
+                  idx=C.defaultdict(dict)
+                  for d,co,rid,h,p,st in c.execute("select r.race_date,r.course,r.id,u.horse_name,u.finish_pos,u.outcome from historical_races r join historical_runs u on u.race_id=r.id where r.race_date between '2026-11-28' and '2026-12-11'"):
+                      if S.state({"position":p,"status":st})[0]!="NR":idx[d,S.course(co)].setdefault(rid,set()).add(horse(h))
+                  return idx
+          def match(r,idx):
+              d,co,_=key(r);ns=field(r)
+              return [rid for rid,ss in idx[d,co].items() if ns==ss]
+          archive=[]
+          for p in sorted(private.glob("reconciled-results-*.json")):
+              archive.extend(r for r in read(p)["results"] if r.get("status")=="final" and str(r.get("region") or "").upper() in ("","GB","IE","IRE"))
+          assert len(archive)==483
+          idx=snapshot();missing=[r for r in archive if not match(r,idx)]
+          assert len(missing)==33 and all(len(match(r,idx))==1 for r in archive if r not in missing)
+          before={key(r):match(r,idx)[0] for r in archive if match(r,idx)}
+          # Use exact archived results and historical declared field evidence; no guessed metadata.
+          work=P.Path("stage335-work");work.mkdir(exist_ok=True)
+          for name in ("racecards-archive.json","racecards.json"):
+              if P.Path("data",name).is_file():shutil.copy2(P.Path("data",name),work/name)
+          if P.Path("data/stage178-history-evidence").is_dir():
+              shutil.copytree("data/stage178-history-evidence",work/"stage178-history-evidence",dirs_exist_ok=True)
+          dates=sorted({key(r)[0] for r in missing})
+          for day in dates:save(work/"racing-results"/(day+".json"),{"date":day,"results":[r for r in missing if key(r)[0]==day]})
+          build=S.build(work,T.TARGET)
+          # The append engine refuses conflicts, duplicate fields and incomplete metadata.
+          append=S.append(db,ref,T.TARGET,root=work)
+          idx=snapshot();attempts=[]
+          for r in missing:
+              k=key(r)
+              if match(r,idx):attempts.append({"race":k,"status":"ADDED_FROM_DECLARATION_EVIDENCE"});continue
+              data,why=V.build_archive(r,{V.n(h["horse"]):h for h in r["runners"]},{})
+              status=why
+              if data and T.valid_field(data):
+                  status=T.merge_field(db,ref,data)
+              elif data:status="HELD_INVALID_COMPLETE_FIELD"
+              attempts.append({"race":k,"status":status,"archive_race_type":r.get("type") or r.get("race_type"),"archive_race_name":r.get("race_name"),"starters":len(field(r)),"metadata_present":sorted(r.keys()),"runner_metadata_present":sorted(set().union(*(set(h) for h in r["runners"])))})
+          idx=snapshot()
+          assert all(match(r,idx)==[rid] for r in archive if (rid:=before.get(key(r))))
+          held=[r for r in missing if len(match(r,idx))!=1]
+          assert all(len(match(r,idx))<=1 for r in archive)
+          with sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True) as c:
+              assert c.execute("pragma quick_check").fetchone()==("ok",) and not c.execute("pragma foreign_key_check").fetchone()
+              first,last,total=c.execute("select min(race_date),max(race_date),count(*) from historical_races").fetchone()
+              assert last=="2026-12-11"
+          results={"target":T.TARGET,"source_artifact_id":16580033449,"original_fields":450,"archive_fields":483,"matched_fields":483-len(held),"recovered":33-len(held),"remaining":len(held),"history_through":last,"historical_races":total,"score_ready":not held,"production_changed":False,"attempts":attempts,"build":build,"append":append}
+          # Publish only a compact summary; detailed private evidence stays encrypted.
+          save(private/"stage335-repair-report.json",results);save(private/"stage335-held-fields.json",held)
+          for item in attempts:print("STAGE335_FIELD",json.dumps(item),flush=True)
+          print("STAGE335_RECEIPT",json.dumps({k:v for k,v in results.items() if k not in ("attempts","build","append")}),flush=True)
+          pub=P.Path("audit-output");pub.mkdir()
+          new={**receipt,"status":"MODEL_DATABASE_VERIFIED" if not held else "MODEL_DATABASE_GAPS_REMAIN","source_artifact_id":16580033449,"model_db_matched_fields":483-len(held),"model_db_remaining_fields":len(held),"score_ready":not held,"files":{p.name:digest(p) for p in private.iterdir()}}
+          save(pub/"receipt.json",new)
+          PY
+      - name: Preserve repaired candidate including unresolved evidence
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage335-gnupg"
+          tar -C audit-input/private -cf - . | gzip -1 | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 3<<<"$HISTORY_BACKUP_PASSPHRASE" | split -b 256M -d -a 3 - audit-output/state.tar.gz.gpg.part-
+          (cd audit-output && sha256sum receipt.json state.tar.gz.gpg.part-* > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage335-repaired-candidate-${{ github.run_id }}
+          path: audit-output/
+          retention-days: 90
+      - name: Clean restored private files
+        if: always()
+        run: rm -rf audit-input stage335-work "$RUNNER_TEMP/stage335-gnupg"
