@@ -1,0 +1,374 @@
+name: Stage317 - Saturday targeted A and B2 feature repair and selection merge
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage317-saturday-ab2-repair.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage317-e-nh-frozen-replay
+  cancel-in-progress: false
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_RUN: '48500430558'
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 1420e61f8c2c0ebd9ebf3e92197cf50438cbfe1a
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Compile scoring adapter before any large archive restoration
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/stage317.py" <<'PY'
+          import ast,base64,collections as K,csv,gzip,hashlib,json,math,pathlib as P,re,sqlite3,textwrap,traceback,statistics
+          import numpy as np,joblib
+          import stage30_gap_aware_abcd as D
+          import stage38_model_dz_live as L
+          import stage50_model_d2_optimise as S50
+          import stage51_model_d2_form_enhancements as S51
+          import stage52_race_trends_d2 as S52
+          import stage65p_race_type_c_only as CF
+          import rhp_stage83_dc_integrated as S83
+          import stage98_nh_weight_grid_replay as S98
+          import stage97_nh_blind_oct2026 as S97
+          import stage94_dc_probability_replay as S94
+          import stage92_model_e_winprob as E
+          import stage136_race_type_strength as T
+          import race_strength_lookup as R
+          import stage116_verified_form_live as V
+          import stage101_all_models_compare as S101
+          from scripts.rules_race_scope import classify,RULES
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.preprocessing import StandardScaler
+          from sklearn.pipeline import make_pipeline
+          DAY="2026-12-12"
+          def sha(p):
+              with P.Path(p).open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          def read(p):return json.loads(P.Path(p).read_text())
+          def save(p,z):P.Path(p).write_text(json.dumps(z,indent=2,allow_nan=False,default=str))
+          out=P.Path("stage317-private");pub=P.Path("stage317-output")
+          root=P.Path("stage239-work/restored");db=root/"shared/candidate.sqlite";ref=root/"shared/candidate-reference.csv"
+          manifest=read(root/"manifest.json");assert sha(db)==manifest["views"]["shared"]["database_sha256"] and sha(ref)==manifest["views"]["shared"]["reference_sha256"]
+          for label in ("settlement","comparison","closeout","sp","prior"):
+              base=P.Path("stage317-"+label);r=read(base/("receipt.json" if (base/"receipt.json").exists() else "report.json"))
+              assert {p.name:sha(p) for p in (base/"private").iterdir()}==r["files"],label
+          leaders=read("stage317-comparison/private/matched-cohort-leaders.json")
+          routes={z["category"]:z["sr_order"][0] for z in leaders if z["period"]=="all" and z["dimension"]=="canonical_type" and z["sr_order"]}
+          secondary={z["category"]:z["rank2_sr_order"][0] for z in leaders if z["period"]=="all" and z["dimension"]=="canonical_type" and z["rank2_sr_order"]}
+          policies=[("NAP","ABC:STAGE30_C-021-gap14","SR","PRIOR_SCORE_RESEARCH_REUSED"),("NAP","LEGACY_C_V2_NATIVE_HISTORICAL","ROI","NATIVE_PROBABILITY"),("NAP","D2_ENHANCED_BOTH_ALL","ROI","PRIOR_SCORE_RESEARCH"),("NB","D2:D2_ENHANCED_DISCIPLINE","ROI","PRIOR_SCORE_RESEARCH_REUSED"),("NB","D2_STAGE52_TRENDS_RANK2_ALL","SR","PRIOR_SCORE_RESEARCH"),("NB","LEGACY_C_V2_NATIVE_HISTORICAL","ROI","NATIVE_PROBABILITY")]
+          hold=read("stage317-closeout/private/nap-nb-prior-year-threshold-holdouts.json")
+          policy_map={}
+          for role,m,obj,basis in policies:
+              rr=[r for r in hold if r["model"]==m and r["role"]==role and r.get("objective")==obj and r["probability_basis"]==basis and r["year"]=="2026" and r["status"]=="PRIOR_YEAR_RETROSPECTIVE_POLICY"]
+              assert len(rr)<=1
+              policy_map[role,m]=rr[0] if rr else None
+          cards=read("data/racecards.json")
+          raw=[r for r in cards["runners"] if r.get("date")==DAY]
+          assert raw
+          fields=K.defaultdict(list);meta={};issues=[]
+          for r in raw:
+              if L.nonrunner(r):continue
+              rid=str(r.get("race_id") or "")
+              if not rid or not r.get("horse_id") or not r.get("horse"):continue
+              fields[rid].append(r)
+          for rid,rr in list(fields.items()):
+              h=rr[0];region="IRELAND" if D.track(h["course"])=="fairyhouse" else "GB"
+              rt=h.get("race_type") or h.get("type");title=h.get("race_name");surface=h.get("surface") or ""
+              if "(AW)" in h["course"] or D.style(L.live_row(h,DAY,rid))=="aw":surface="AW"
+              code=R.discipline(rt,title,surface)
+              category=code+"_"+T.parse_experience({"race_type":rt,"race_name":title,"surface":surface,"jurisdiction":region})["race_experience_type"]
+              if len(rr)<2 or len({r["horse_id"] for r in rr})!=len(rr) or len({D.normal(r["horse"]) for r in rr})!=len(rr) or D.track(h["course"]) not in D.TRACKS or classify(rt,title,region)!=RULES or code not in ("AW","CHASE","HURDLE","NH_FLAT"):
+                  issues.append({"race_id":rid,"course":h["course"],"race_time":h["race_time"],"reason":"UNSUPPORTED_OR_INCOMPLETE_FIELD","category":category});del fields[rid];continue
+              meta[rid]={"race_id":rid,"date":DAY,"course":h["course"],"race_time":h["race_time"],"race_name":title,"category":category,"field_size":len(rr),"region":region,"code":code}
+          assert fields
+          print("STAGE317_CARDS",json.dumps({"collected_at":cards.get("collected_at"),"declared_races":len({r["race_id"] for r in raw}),"active_eligible_races":len(fields),"categories":dict(K.Counter(x["category"] for x in meta.values()))}),flush=True)
+          # Use the already reviewed, exact-field pre-off result bridge; no target outcomes.
+          db,fresh=V.ensure_fresh_result_db(db,DAY,P.Path("."))
+          db=P.Path(db)
+          with sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True) as cx:
+              last=cx.execute("SELECT max(race_date) FROM historical_races WHERE race_date<?",(DAY,)).fetchone()[0]
+              recent=dict(cx.execute("SELECT race_date,count(*) FROM historical_races WHERE race_date BETWEEN '2026-12-10' AND '2026-12-11' GROUP BY race_date"))
+          assert last=="2026-12-11",("VERIFIED_HISTORY_NOT_CURRENT",last,fresh)
+          aliases,alias_audit=V.resolve_verified(db,[r for rr in fields.values() for r in rr],DAY)
+          print("STAGE317_SOURCE",json.dumps({"through":last,"recent_race_counts":recent,"bridge":fresh,"identity_audit":alias_audit}),flush=True)
+          # Do not hide claimed prior form for which no verified historical identity was recovered.
+          blocked=set()
+          for rid,rr in fields.items():
+              for r in rr:
+                  k=(V.canonical(r["horse"]),str(r["horse_id"]).strip())
+                  if k not in aliases and re.search(r"[0-9PFRU]",str(r.get("form") or "").upper()):
+                      blocked.add(rid);issues.append({"race_id":rid,"horse":r["horse"],"reason":"CLAIMED_PRIOR_FORM_WITHOUT_VERIFIED_ARCHIVE_IDENTITY"})
+          ready={rid:rr for rid,rr in fields.items() if rid not in blocked}
+          assert ready, "NO_FORM_READY_RACES"
+          rankings=K.defaultdict(dict,read("stage317-prior/private/rankings.json"))
+          for rid,vs in rankings.items():
+              assert rid in ready
+              expected={x["horse_id"] for x in ready[rid]}
+              assert all({x["horse_id"] for x in rr}==expected for rr in vs.values())
+          def emit(rid,model,values,order=None,native=False):
+              a=np.asarray(values,dtype=float);rr=ready[rid];assert a.shape==(len(rr),) and np.isfinite(a).all()
+              if order is None:order=np.argsort(-a,kind="stable")
+              assert set(map(int,order))==set(range(len(rr)))
+              if native:assert np.all(a>=0) and abs(float(a.sum())-1)<1e-5
+              rankings[rid][model]=[{"horse":rr[i]["horse"],"horse_id":rr[i]["horse_id"],"rank":j+1,"score":float(a[i]),"win_probability":float(a[i]) if native else None} for j,i in enumerate(map(int,order))]
+          def failure(family,rid,e):
+              issues.append({"family":family,"race_id":rid,"reason":repr(e)})
+              print("STAGE317_GAP",family,rid,repr(e),flush=True)
+          # Native A/B2: original A state features, no shared B-live feature approximation.
+          S101.install_engines()
+          import stage16_history_model as A
+          import stage18_historical_ab as B
+          import stage19_live_b as LB
+          import stage22_model_c as C
+          import stage148_daily_ab as B2
+          source=P.Path(".github/workflows/stage13-strategy-learning.yml").read_text()
+          line=next(x for x in source.splitlines() if x.endswith("> scripts/stage16_score.py"))
+          live=gzip.decompress(base64.b64decode(re.search(r"printf '%s' '([^']+)'",line).group(1))).decode()
+          fm={"trainer_historical_rate":"trainer_win_rate","trainer_course_historical_rate":"trainer_course_win_rate","course_prior_wins_rate":"horse_course_win_rate","prior_distance_wins_rate":"horse_distance_win_rate"}
+          for k,v in fm.items():assert f"'{k}':round(z['{v}'],4)" in live
+          assert "'prior_starts':int(round(math.expm1(z['horse_starts'])))" in live
+          state=A.State()
+          for g in A.iter_races(db,DAY):
+              for r in g:state.update(r[:17])
+          am=read("data/strategy-historical-model.json");assert am["features"]==list(A.FEATURES)
+          for rid,rr in ready.items():
+              try:
+                  g=[LB.live_row(r,DAY,rid)[:17] for r in rr]
+                  assert all(r[14] is None and r[16] is None for r in g)
+                  fs=[state.make(r,len(g)) for r in g]
+                  # Exact native Stage16 enrich_group field-relative preprocessing.
+                  ratings=[f["_rating_raw"] for f in fs if f["_rating_raw"] is not None]
+                  weights=[f["_weight_raw"] for f in fs if f["_weight_raw"] is not None]
+                  med_r=statistics.median(ratings) if ratings else None
+                  med_w=statistics.median(weights) if weights else None
+                  for f in fs:
+                      f["rating_relative"]=f["_rating_raw"]-med_r if f["_rating_raw"] is not None and med_r is not None else 0
+                      f["weight_relative"]=f["_weight_raw"]-med_w if f["_weight_raw"] is not None and med_w is not None else 0
+                  p=A.probabilities(am["model"],np.asarray([[f[k] for k in A.FEATURES] for f in fs],dtype="float32"))
+                  order=np.argsort(-p,kind="stable")
+                  emit(rid,"LEGACY_A_NATIVE_HISTORICAL",p,order,True)
+                  ff=[{**{k:round(z[v],4) for k,v in fm.items()},"prior_starts":int(round(math.expm1(z["horse_starts"])))} for z in fs]
+                  vals=[B2.b2_score(f) for f in ff]
+                  order=sorted(range(len(rr)),key=lambda i:(-vals[i],-ff[i]["prior_starts"],B2.normalize(rr[i]["horse"])))
+                  emit(rid,"STAGE148_B2_NATIVE_A_FEATURE_REPLAY",vals,order)
+              except Exception as e:failure("A_B2",rid,e)
+          del state
+          print("STAGE317_FAMILY_COMPLETE","A_B2",flush=True)
+          # Apply the same prior-only top-two score calibration recipe used in Stage292/311
+          # only for requested non-native NAP/NB models; never manufacture percentages.
+          needed={m for _,m,_,basis in policies if basis!="NATIVE_PROBABILITY"}
+          for rid,v in rankings.items():
+              for m in routes.values():
+                  if m["model"] in v and v[m["model"]][0]["win_probability"] is None:needed.add(m["model"])
+          settled=read("stage317-settlement/private/settled-selections.json")
+          sp=read("stage317-sp/private/settlement-map.json")
+          sizes=K.Counter(r["race_id"] for r in sp);wins=K.Counter(r["race_id"] for r in sp if r["finish"]==1)
+          pp=K.defaultdict(dict)
+          for r in settled:
+              if r["model"] in needed:pp[r["model"],r["race_id"]][r["rank"]]=r
+          def feat(a,b,n):
+              if a is None or b is None or not math.isfinite(a) or not math.isfinite(b) or a<b-1e-6:return None
+              gap=max(0.,a-b);return [a,b,gap,gap/max(abs(a),abs(b),.01),math.log(n)]
+          training=K.defaultdict(list)
+          for (m,rid),p in pp.items():
+              if set(p)!={1,2} or wins[rid]!=1:continue
+              a,b=p[1],p[2];x=feat(a.get("score"),b.get("score"),sizes[rid])
+              if x is not None:training[m].append((a["date"],x,0 if a["win"] else 1 if b["win"] else 2,sizes[rid]))
+          def fit(rr):
+              y=[r[2] for r in rr]
+              if len(set(y))!=3 or min(K.Counter(y).values())<5:return None
+              return make_pipeline(StandardScaler(),LogisticRegression(C=.25,max_iter=400,random_state=0)).fit([r[1] for r in rr],y)
+          def predict(f,rr):
+              p=f.predict_proba([r[1] for r in rr])
+              inv=p[:,0]<p[:,1];p[inv,:2]=p[inv,:2].mean(axis=1)[:,None]
+              for i,r in enumerate(rr):
+                  if r[3]==2:p[i,:2]/=p[i,:2].sum();p[i,2]=0
+              return p
+          def loss(p,rr):return float(-np.log(np.clip(p[np.arange(len(rr)),[r[2] for r in rr]],1e-12,1)).mean())
+          cal_audit={}
+          for m,rr in training.items():
+              dates=sorted({r[0] for r in rr});assert all(d<DAY for d in dates)
+              cut=dates[max(1,int(.8*len(dates)))] if len(dates)>=5 else None
+              tr=[r for r in rr if cut and r[0]<cut];va=[r for r in rr if cut and r[0]>=cut]
+              if len(tr)<60 or len(va)<30:continue
+              f=fit(tr)
+              if f is None:continue
+              c=np.bincount([r[2] for r in tr],minlength=3)+1;basep=np.tile(c/c.sum(),(len(va),1))
+              if basep[0,0]<basep[0,1]:basep[:,:2]=basep[:,:2].mean(axis=1)[:,None]
+              for i,r in enumerate(va):
+                  if r[3]==2:basep[i,:2]/=basep[i,:2].sum();basep[i,2]=0
+              vl=loss(predict(f,va),va);bl=loss(basep,va)
+              cal_audit[m]={"training_n":len(tr),"validation_n":len(va),"validation_logloss":vl,"rank_baseline_logloss":bl,"accepted":vl<bl-1e-6}
+              if not vl<bl-1e-6:continue
+              f=fit(rr)
+              if f is None:continue
+              for rid,vs in rankings.items():
+                  if m not in vs:continue
+                  a,b=vs[m][:2]
+                  if a["win_probability"] is not None and b["win_probability"] is not None:continue
+                  x=feat(a["score"],b["score"],len(vs[m]))
+                  if x is not None:
+                      prob=predict(f,[(DAY,x,0,len(vs[m]))])[0]
+                      a["win_probability"]=float(prob[0]);b["win_probability"]=float(prob[1]);a["probability_basis"]=b["probability_basis"]="PRIOR_SCORE_RESEARCH"
+          # Exact route and independent NAP/NB policy outputs; never substitute a model.
+          picks=[]
+          for rid in sorted(meta,key=lambda k:(meta[k]["race_time"],meta[k]["course"])):
+              typ=meta[rid]["category"];route=routes.get(typ);model=route["model"] if route else None
+              r=rankings.get(rid,{}).get(model)
+              row={**meta[rid],"model":model,"backtest":route,"status":"PAPER_SELECTIONS_PROVISIONAL" if r else "NO_EXACT_ROUTE_OR_INPUT","rank1":r[0] if r else None,"rank2":r[1] if r else None}
+              # Independent rank-2 SR leader is shown separately, not silently replacing
+              # the selected model's runner-up or manufacturing two different horses.
+              sr2=secondary.get(typ);q=rankings.get(rid,{}).get(sr2["model"]) if sr2 else None
+              row["independent_rank2_sr_leader"]={"model":sr2["model"],"backtest":sr2,"selection":q[1]} if q else None
+              picks.append(row);print("STAGE317_RACE",json.dumps(row,default=str),flush=True)
+          special=[]
+          for role,m,obj,basis in policies:
+              policy=policy_map[role,m];qualified=[]
+              if policy:
+                  for rid,vs in rankings.items():
+                      rr=vs.get(m)
+                      if not rr or len(rr)<5:continue
+                      a,b=rr[:2];p1,p2=a["win_probability"],b["win_probability"]
+                      if p1 is None or p2 is None or p2<=0:continue
+                      gap=(p1-p2)/p2
+                      if p1>=policy["minimum_probability_pct"]/100 and gap>=policy["minimum_relative_advantage_pct"]/100:
+                          qualified.append({"race_id":rid,**meta[rid],"horse":a["horse"],"horse_id":a["horse_id"],"probability":p1,"relative_advantage":gap})
+              qualified.sort(key=lambda r:(-r["probability"],-r["relative_advantage"]))
+              i=0 if role=="NAP" else 1
+              tie=lambda r:(r["probability"],r["relative_advantage"])
+              pick=None
+              # Same Stage312 daily qualification/tie rule: if NAP position tied, NB
+              # is also withheld even when its own adjacent position is not tied.
+              if len(qualified)>i and not (len(qualified)>1 and tie(qualified[0])==tie(qualified[1])) and not (i and len(qualified)>2 and tie(qualified[1])==tie(qualified[2])):pick=qualified[i]
+              row={"role":role,"model":m,"objective":obj,"probability_basis":basis,"policy":policy,"qualified_races":len(qualified),"selection":pick,"status":"PAPER_THRESHOLD_SELECTION" if pick else "NO_SUPPORTED_QUALIFIER_OR_POLICY"}
+              special.append(row);print("STAGE317_SPECIAL",json.dumps(row,default=str),flush=True)
+          save(out/"race-selections.json",picks);save(out/"nap-nb.json",special);save(out/"rankings.json",rankings);save(out/"issues.json",issues);save(out/"calibration-audit.json",cal_audit)
+          prior_picks=read("stage317-prior/private/race-selections.json")
+          old={p["race_id"]:p for p in prior_picks if p["rank1"] is not None}
+          for p in picks:
+              if p["race_id"] in old:
+                  q=old[p["race_id"]];assert p["rank1"]==q["rank1"] and p["rank2"]==q["rank2"],p["race_id"]
+          assert len(old)==14
+          print("STAGE317_A_B2_COUNTS",json.dumps({m:sum(m in vs for vs in rankings.values()) for m in ("LEGACY_A_NATIVE_HISTORICAL","STAGE148_B2_NATIVE_A_FEATURE_REPLAY")}),flush=True)
+          report={"status":"PAPER_SELECTIONS_WITH_EXPLICIT_GAPS","date":DAY,"eligible_races":len(meta),"selected_races":sum(r["rank1"] is not None for r in picks),"nap_nb_selected":sum(r["selection"] is not None for r in special),"history_through":last,"recent_races":recent,"blocked_form_races":len(blocked),"issues":len(issues),"note":"Research only. Frozen historical SR leaders, same-model rank 2 plus independent rank-2 SR leader if available. Original C V2 live feature adapter and A/B2 declarations require archived preoff parity; no full source completeness certification. Probability policies frozen to 2026 prior-year experiment; no unsupported score conversion. Verified result bridge can be partial; no app publication or live certification.","production_changed":False,"files":{p.name:sha(p) for p in out.iterdir()}}
+          save(pub/"receipt.json",report);print("STAGE317_RECEIPT",json.dumps(report),flush=True)
+          PY
+          python -m py_compile "$RUNNER_TEMP/stage317.py"
+          echo STAGE317_ADAPTER_COMPILE_PASS
+      - name: Pin existing verified source and validate code prerequisites
+        run: |
+          set -euo pipefail
+          mkdir -p stage239-work/{prior,evidence,restored,sealed} research253
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" | jq -e '.status=="completed" and .conclusion=="success" and .path==".github/workflows/stage252-thursday-hpr-repair.yml"' >/dev/null
+          gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name stage252-thursday-hpr-repair-2026-12-10 --dir stage239-work/prior
+          jq -e '.target_exclusive=="2026-12-10" and .production_changed==false and .views.shared.through=="2026-12-09"' stage239-work/prior/checkpoint-manifest.json >/dev/null
+          jq -e --argjson r "$SOURCE_RUN" '.source_run==$r and .status=="ENCRYPTED_ACTIONS_ARTIFACT_SAVED" and .artifact_id>0' stage239-work/prior/checkpoint-receipt.json >/dev/null
+          cp stage239-work/prior/checkpoint-receipt.json stage239-work/checkpoint-input-receipt.json
+          pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2
+          python -m py_compile scripts/stage30_gap_aware_abcd.py scripts/stage38_model_dz_live.py scripts/rules_race_scope.py
+          python scripts/stage30_gap_aware_abcd.py --self-test
+          python scripts/stage38_model_dz_live.py self-test
+          python scripts/rules_race_scope.py
+          echo STATIC_BASELINE_TESTS_PASSED
+      - name: Restore pinned encrypted archive (no HPR calculation)
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          w=stage239-work
+          aid=$(jq -er '.artifact_id' "$w/checkpoint-input-receipt.json")
+          expected=$(jq -er '.artifact_digest' "$w/checkpoint-input-receipt.json" | sed 's/^sha256://')
+          source=$(jq -er '.source_run' "$w/checkpoint-input-receipt.json")
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" > "$w/artifact-meta.json"
+          jq -e --arg sha "sha256:$expected" --argjson source "$source" '.expired==false and .digest==$sha and .workflow_run.id==$source' "$w/artifact-meta.json" >/dev/null
+          curl --fail --location --show-error --progress-bar --connect-timeout 15 --retry 1 --retry-all-errors --retry-delay 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$w/sealed.zip.part" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          mv "$w/sealed.zip.part" "$w/sealed.zip"
+          echo "$expected  $w/sealed.zip" | sha256sum --check
+          unzip -q "$w/sealed.zip" -d "$w/sealed";rm "$w/sealed.zip"
+          (cd "$w/sealed" && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage248-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          cat "$w"/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$w/restored"
+          rm -rf "$w/sealed"
+      - name: Verify completed source preflight
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/48519905460" | jq -e '.conclusion=="success"' >/dev/null
+      - name: Restore pinned December performance, threshold and profile evidence
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage248-gnupg"
+          restore() {
+            local label="$1" aid="$2" run="$3" sha="$4" d="stage317-$1"
+            mkdir -p "$d/private"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$d/archive.zip"
+            echo "$sha  $d/archive.zip" | sha256sum --check
+            unzip -q "$d/archive.zip" -d "$d"
+            rm "$d/archive.zip"
+            (cd "$d" && sha256sum --check --strict SHA256SUMS)
+            gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$d/state.tar.gz.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$d/private"
+          }
+          restore settlement 16555248236 48846207276 0c83bb0e07feba68dbf6df543fd448ebd583d2ccc83604a85db06bb537e575af
+          restore comparison 16555789931 48847841779 92a6301bb450c471001c05279b000d4c46f3e3bd9ebb5b9c0ac6fe5ec3f0757c
+          restore closeout 16560376817 48854095607 0481f37e46d0e5b846f9ad149b397dd03692fb661c02b646ee1e08a62b00cea9
+          restore sp 16469371377 48673793325 0a3452ebccfc37dd46146b73c6e228b4f58ca2c59772e79df63b60baa1597144
+          restore prior 16564655620 48858725502 dc5f8864bd926e36fe740a7cbe79f858fe431f5395b80838f5fd81f456bd0b7f
+      - name: Repair only A and B2 and merge verified previous scores
+        run: |
+          set -euo pipefail
+          mkdir -p stage317-private stage317-output
+          python -u "$RUNNER_TEMP/stage317.py"
+      - name: Seal research outputs
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage317-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          tar -C stage317-private -czf - . | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 --output stage317-output/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          (cd stage317-output && sha256sum receipt.json state.tar.gz.gpg > SHA256SUMS)
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage317-saturday-paper-${{ github.run_id }}
+          path: stage317-output/
+          retention-days: 90
+      - name: Read back verified archive
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          mkdir -p stage317-check stage317-restored
+          for delay in 0 3 6 12 24 48; do
+            sleep "$delay"
+            if gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "stage317-saturday-paper-$GITHUB_RUN_ID" --dir stage317-check; then break; fi
+          done
+          (cd stage317-check && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage317-gnupg"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt stage317-check/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage317-restored
+          python - <<'PY'
+          import hashlib,json,pathlib as P
+          r=json.loads(P.Path("stage317-check/receipt.json").read_text())
+          assert {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in P.Path("stage317-restored").iterdir()}==r["files"]
+          print("STAGE317_DURABLE_READBACK_PASS",flush=True)
+          PY
+      - name: Cleanup private source
+        if: always()
+        run: rm -rf stage239-work stage317-private stage317-restored stage317-clf stage317-integration "$RUNNER_TEMP/stage248-gnupg" "$RUNNER_TEMP/stage317-gnupg"
