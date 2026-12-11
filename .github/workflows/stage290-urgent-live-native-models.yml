@@ -1,0 +1,265 @@
+name: Stage290 - Urgent AW and jumps live native forecasts
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage290-urgent-live-native-models.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage290-urgent-live-native-models
+  cancel-in-progress: false
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        family: [BASE, D2, D2_TRENDS]
+    env:
+      FAMILY: ${{ matrix.family }}
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_RUN: '48500430558'
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 968299f326fe8760a14a8eef9bd2142f33647a85
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Pin existing verified source and validate code prerequisites
+        run: |
+          set -euo pipefail
+          mkdir -p stage239-work/{prior,evidence,restored,sealed} research253
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" | jq -e '.status=="completed" and .conclusion=="success" and .path==".github/workflows/stage252-thursday-hpr-repair.yml"' >/dev/null
+          gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name stage252-thursday-hpr-repair-2026-12-10 --dir stage239-work/prior
+          jq -e '.target_exclusive=="2026-12-10" and .production_changed==false and .views.shared.through=="2026-12-09"' stage239-work/prior/checkpoint-manifest.json >/dev/null
+          jq -e --argjson r "$SOURCE_RUN" '.source_run==$r and .status=="ENCRYPTED_ACTIONS_ARTIFACT_SAVED" and .artifact_id>0' stage239-work/prior/checkpoint-receipt.json >/dev/null
+          cp stage239-work/prior/checkpoint-receipt.json stage239-work/checkpoint-input-receipt.json
+          pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2
+          python -m py_compile scripts/stage30_gap_aware_abcd.py scripts/stage38_model_dz_live.py scripts/rules_race_scope.py
+          python scripts/stage30_gap_aware_abcd.py --self-test
+          python scripts/stage38_model_dz_live.py self-test
+          python scripts/rules_race_scope.py
+          echo STATIC_BASELINE_TESTS_PASSED
+      - name: Restore pinned encrypted archive (no HPR calculation)
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          w=stage239-work
+          aid=$(jq -er '.artifact_id' "$w/checkpoint-input-receipt.json")
+          expected=$(jq -er '.artifact_digest' "$w/checkpoint-input-receipt.json" | sed 's/^sha256://')
+          source=$(jq -er '.source_run' "$w/checkpoint-input-receipt.json")
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" > "$w/artifact-meta.json"
+          jq -e --arg sha "sha256:$expected" --argjson source "$source" '.expired==false and .digest==$sha and .workflow_run.id==$source' "$w/artifact-meta.json" >/dev/null
+          curl --fail --location --show-error --progress-bar --connect-timeout 15 --retry 1 --retry-all-errors --retry-delay 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$w/sealed.zip.part" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          mv "$w/sealed.zip.part" "$w/sealed.zip"
+          echo "$expected  $w/sealed.zip" | sha256sum --check
+          unzip -q "$w/sealed.zip" -d "$w/sealed";rm "$w/sealed.zip"
+          (cd "$w/sealed" && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage248-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          cat "$w"/sealed/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$w/restored"
+          rm -rf "$w/sealed"
+      - name: Verify completed source preflight
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/48519905460" | jq -e '.conclusion=="success"' >/dev/null
+      - name: Restore exact frozen D2 configurations only for applicable families
+        if: matrix.family != 'BASE'
+        run: |
+          set -euo pipefail
+          gh run download 42107290218 --repo "$GITHUB_REPOSITORY" --name stage50-model-d2-optimisation --dir restore50
+          if test "$FAMILY" = D2; then
+            gh run download 42111552889 --repo "$GITHUB_REPOSITORY" --name stage51-model-d2-form-enhancements --dir restore51
+          else
+            gh run download 42115849187 --repo "$GITHUB_REPOSITORY" --name stage52-race-trends-d2 --dir restore52
+          fi
+      - name: Prepare prior-only history once and score current complete declarations
+        run: |
+          set -euo pipefail
+          mkdir -p live-output
+          cat > "$RUNNER_TEMP/stage290.py" <<'PY'
+          import collections as C,datetime as dt,hashlib,inspect,json,math,os,pathlib as P,sqlite3,textwrap,traceback
+          import numpy as np
+          import stage30_gap_aware_abcd as D
+          import stage38_model_dz_live as L
+          from stage116_verified_form_live import ensure_fresh_result_db,resolve_verified,apply_d_row
+          FAMILY=os.environ["FAMILY"];day="2026-12-11";out=P.Path("live-output")
+          assert FAMILY in ("BASE","D2","D2_TRENDS")
+          def read(p):return json.loads(P.Path(p).read_text())
+          def save(p,z):P.Path(p).write_text(json.dumps(z,indent=2,allow_nan=False))
+          def sha(p):
+              with open(p,"rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          root=P.Path("stage239-work/restored");db=root/"shared/candidate.sqlite"
+          manifest=read(root/"manifest.json");assert sha(db)==manifest["views"]["shared"]["database_sha256"]
+          # Only existing stored final results, no external racing-site calls.
+          try:
+              db,history_meta=ensure_fresh_result_db(db,day,P.Path("."))
+          except Exception as e:
+              print("STAGE290_PRIOR_DAY_BRIDGE_FAILED",repr(e),flush=True)
+              # Provisional rankings only, no silent claim of fresh history.
+              db=root/"shared/candidate.sqlite";history_meta={"status":"PRIOR_DAY_BRIDGE_FAILED","error":repr(e)}
+          with sqlite3.connect(P.Path(db).resolve().as_uri()+"?mode=ro",uri=True) as cx:
+              latest=cx.execute("select max(race_date) from historical_races where race_date<?",(day,)).fetchone()[0]
+          assert latest and latest<day
+          cards=read("data/racecards.json");fields=C.defaultdict(list)
+          for h in cards["runners"]:
+              if h.get("date")!=day or L.nonrunner(h):continue
+              if str(h.get("surface")).upper()!="AW" and str(h.get("type")).lower() not in ("hurdle","chase","nh flat"):continue
+              fields[str(h["race_id"])].append(h)
+          fields={k:v for k,v in fields.items() if len(v)>=2 and len({str(h["horse_id"]) for h in v})==len(v)}
+          assert fields
+          # Original live form-identity bridge only; scores are outcome/SP blind.
+          aliases,audit=resolve_verified(db,[h for rr in fields.values() for h in rr],day)
+          configs=read("reports/stage30/stage30-summary.json")["model_results"]
+          results=[];errors=[]
+          def current_fields(past):
+              country={}
+              for h,c in past.last:
+                  if h not in country:country[h]=c
+                  elif country[h]!=c:country[h]=None
+              for rid,rr in sorted(fields.items(),key=lambda z:z[1][0]["race_time"]):
+                  stamp=L.time_utc(rr[0]["race_time"])
+                  if not stamp or stamp<=dt.datetime.now(dt.timezone.utc)+dt.timedelta(seconds=45):continue
+                  g=[apply_d_row(L.live_row(h,day,rid,country),h,aliases) for h in rr]
+                  assert all(x[12] is None and x[20] is None and x[22] is None for x in g)
+                  yield rid,rr,g
+          def emit(model,rid,rr,scores):
+              assert len(scores)==len(rr) and np.isfinite(scores).all()
+              order=np.argsort(-scores,kind="stable")
+              if L.time_utc(rr[0]["race_time"])<=dt.datetime.now(dt.timezone.utc):return
+              z={"model":model,"race_id":rid,"date":day,"time":rr[0]["race_time"][11:16],"course":rr[0]["course"],"race_type":rr[0].get("type"),"race_name":rr[0].get("race_name"),"rank1":rr[int(order[0])]["horse"],"rank2":rr[int(order[1])]["horse"],"rank1_id":str(rr[int(order[0])]["horse_id"]),"rank2_id":str(rr[int(order[1])]["horse_id"]),"rank1_score":float(scores[order[0]]),"rank2_score":float(scores[order[1]]),"field_ids":sorted(str(h["horse_id"]) for h in rr),"history_through":latest,"scored_at":dt.datetime.now(dt.timezone.utc).isoformat(),"status":"PROVISIONAL_RESEARCH_ONLY","card_collected_at":cards.get("collected_at")}
+              results.append(z)
+              print("STAGE290_SELECTION",json.dumps(z),flush=True)
+              save(out/"selections.json",results)
+          def weights(w,kind):
+              w=np.asarray(w,dtype=float).copy();w[4 if kind=="jumps" else 7]=0;return w/max(1e-8,float(w.sum()))
+          if FAMILY=="BASE":
+              import stage34_model_d_course_research as Q
+              import stage35_model_d_going_5years as G
+              import stage36_model_d_best_chance as B
+              # Native Stage38 pre-off guard only; no fake winner or price.
+              live_score=L.source_score()
+              D.Past.score=lambda self,rows:live_score(self,rows,live=True)
+              state=G.GroundPast()
+              info=L.LivePast.scan_until(state,db,day)
+              assert info["last_result_date"]==latest
+              prior=Q.from_pct(configs["D"]);gate=float(configs["D"]["selection_margin"])
+              profile34=read("reports/stage34/stage34-frozen-track-profiles.json")["profiles"]
+              profile35=read("reports/stage35/stage35-frozen-profiles.json")["profiles"]
+              abc={}
+              for m in "ABC":
+                  c=configs[m];label=c["chosen_combination"];w=D.candidates(m)[int(label.split("-")[1])]
+                  assert len(w)==9 and all(abs(float(v)*100-c["weights_pct"][k])<=.0051 for v,k in zip(w,(*D.METRICS,"Comparable-race trend")))
+                  abc[m]=w
+              for rid,rr,g in current_fields(state):
+                  try:
+                      r=state.score(g)
+                      assert r is not None and r["winning_index"] is None and r["horse"]==[x[9] for x in g]
+                      k=r["kind"]
+                      for m,w in abc.items():emit("ABC:STAGE30_"+configs[m]["chosen_combination"],rid,rr,r["x"]@weights(w,k))
+                      # Match historical Stage34 recipe and its dtype exactly.
+                      c=D.track(g[0][2]);t=Q.trip_of(k,g[0][5]);w=prior
+                      for group,key in (("course_trips",f"{k}|{c}|{t}"),("courses",f"{k}|{c}"),("disciplines",k)):
+                          p=profile34[group].get(key)
+                          if p and p["status"]=="VALIDATED_CHALLENGER":
+                              w=Q.from_pct(p);break
+                      active=np.asarray(w,dtype=np.float32).copy();active[4 if k=="jumps" else 7]=0;active/=max(1e-8,float(active.sum()))
+                      emit("STAGE34:STAGE34_FROZEN_HIERARCHICAL",rid,rr,r["x"][:,:8]@active)
+                      level,(w,mode,threshold)=B.base_params(r,profile35,(prior,"original_ground",gate))
+                      mat=r["x"] if mode=="original_ground" else r["ground_mode_matrices"][mode]
+                      emit("STAGE35:STAGE35_FROZEN_HIERARCHICAL",rid,rr,mat[:,:8]@weights(Q.normalize(w),k))
+                      emit("D:D-064-gap14",rid,rr,r["x"][:,:8]@weights(prior,k))
+                  except Exception as e:errors.append({"race_id":rid,"reason":repr(e),"trace":traceback.format_exc()})
+          else:
+              import stage50_model_d2_optimise as B
+              import stage51_model_d2_form_enhancements as E
+              import stage52_race_trends_d2 as T
+              def config(folder,name):
+                  files=list(P.Path(folder).rglob(name));assert len(files)==1
+                  z=read(files[0]);assert z["status"]=="RESEARCH_ONLY" and z["live_model_unchanged"];return z
+              base=config("restore50","stage50_d2_summary.json");assert base["training_year"]==2025
+              if FAMILY=="D2":
+                  mod=E;other=config("restore51","stage51_summary.json")
+                  assert other["features_tested"]==E.FEATURES
+                  labels={x["discipline"]:x["selected_2025"] for x in other["results"] if x["strategy"]=="rank1"}
+                  def alpha(label):
+                      v=np.zeros(4)
+                      if label=="no_enhancement":return v
+                      k,x=label.rsplit("_",1);a=float(x)
+                      if k=="all":return np.ones(4)*a
+                      for name in k.split("+"):v[E.FEATURES.index(name)]=a
+                      return v
+                  return_expr="    return past,update,features,typ\n"
+              else:
+                  mod=T;other=config("restore52","stage52_summary.json")
+                  assert other["actual_exact_race_mapping_entries"]==0
+                  labels={x["discipline"]:x["chosen_2025"] for x in other["results"] if x["strategy"]=="rank1"}
+                  def alpha(label):
+                      v=np.zeros(3)
+                      if label=="no_trends":return v
+                      k,x=label.rsplit("_",1);a=float(x)
+                      if k=="all":return np.ones(3)*a
+                      v[("age","official_rating","layoff").index(k)]=a;return v
+                  return_expr="    return past,update,trend,subtype\n"
+              profiles={k:(np.array([base["results"][k+"|rank1"]["weights_pct"][n]/100 for n in B.METRICS]),alpha(v)) for k,v in labels.items()}
+              # Use the exact native nested feature/update closures, skip historical
+              # scoring entirely. Warm only prior results; no live field ever updates history.
+              src=inspect.getsource(mod.load);anchor="    cx=sqlite3.connect("
+              assert src.count(anchor)==1
+              src=src.split(anchor)[0]+return_expr
+              ns=dict(vars(mod));exec(compile(src,"native_live_overlay_state","exec"),ns)
+              if FAMILY=="D2":past,update,extra,typ=ns["load"](db)
+              else:past,update,extra,typ=ns["load"](db,{})
+              with sqlite3.connect(P.Path(db).resolve().as_uri()+"?mode=ro",uri=True) as cx:
+                  g=[];last=None
+                  sql=B.SQL.replace("r.race_date <= ?","r.race_date < ?")
+                  for i,x in enumerate(cx.execute(sql,(day,)),1):
+                      if g and x[0]!=last:update(g);g=[]
+                      g.append(x);last=x[0]
+                      if i%1000000==0:print("STAGE290_PRIOR_WARMUP",FAMILY,i,x[1],flush=True)
+                  if g:update(g)
+              for rid,rr,g in current_fields(past):
+                  try:
+                      r=past.score(g,live=True);assert r is not None and r["winning_index"] is None and r["horse"]==[x[9] for x in g]
+                      kind=r["kind"];sub=typ(g) if kind=="jumps" else kind
+                      x=np.asarray(r["x"][:,:8],dtype=np.float32)
+                      e=extra(g,r) if FAMILY=="D2" else extra(g)[0]
+                      for profile,key in (("ALL","all"),("DISCIPLINE",kind),("SUBTYPE",sub)):
+                          if key not in profiles:continue
+                          w,a=profiles[key];active=weights(w,kind)
+                          if FAMILY=="D2":
+                              emit("D2:D2_STAGE50_"+profile,rid,rr,x@active)
+                              emit("D2:D2_ENHANCED_"+profile,rid,rr,x@active+e@a)
+                          else:
+                              mat=x.copy();mat[:,0]+=e@a;emit("D2_TRENDS:D2_STAGE52_TRENDS_"+profile,rid,rr,mat@active)
+                  except Exception as e:errors.append({"race_id":rid,"reason":repr(e),"trace":traceback.format_exc()})
+          assert results,"NO_PRE_OFF_SELECTIONS"
+          report={"family":FAMILY,"races":len({r["race_id"] for r in results}),"model_races":len(results),"models":sorted({r["model"] for r in results}),"errors":errors,"history_through":latest,"history_bridge":history_meta,"form_identity_audit":audit,"card_collected_at":cards.get("collected_at"),"production_changed":False,"status":"PROVISIONAL_RESEARCH_ONLY"}
+          save(out/"receipt.json",report)
+          print("STAGE290_RECEIPT",json.dumps({k:v for k,v in report.items() if k not in ("form_identity_audit","history_bridge","errors")}),flush=True)
+          PY
+          python -m py_compile "$RUNNER_TEMP/stage290.py"
+          python -u "$RUNNER_TEMP/stage290.py"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage290-${{ matrix.family }}-${{ github.run_id }}
+          path: live-output/
+          retention-days: 7
+          if-no-files-found: warn
+      - name: Clean private history
+        if: always()
+        run: rm -rf stage239-work "$RUNNER_TEMP/stage248-gnupg"
