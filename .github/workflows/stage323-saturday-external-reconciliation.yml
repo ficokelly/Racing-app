@@ -1,0 +1,277 @@
+name: Stage323 - Combined Saturday external evidence reconciliation
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage323-saturday-external-reconciliation.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage323-december-parallel-completion
+  cancel-in-progress: false
+jobs:
+  research:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        task: [EXTERNAL_RECONCILIATION]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      RACING_API_USERNAME: ${{ secrets.RACING_API_USERNAME }}
+      RACING_API_PASSWORD: ${{ secrets.RACING_API_PASSWORD }}
+      PUNTERSEDGE_API_KEY: ${{ secrets.PUNTERSEDGE_API_KEY }}
+      TASK: ${{ matrix.task }}
+      PYTHONPATH: .:scripts
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore only the required saved research outputs
+        run: |
+          set -euo pipefail
+          mkdir -p stage323-input stage323-private stage323-output
+          export GNUPGHOME="$RUNNER_TEMP/stage323-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          restore() {
+            local label="$1" aid="$2" run="$3" sha="$4" d="stage323-input/$1"
+            mkdir -p "$d/private"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$d/archive.zip"
+            echo "$sha  $d/archive.zip" | sha256sum --check
+            unzip -q "$d/archive.zip" -d "$d"
+            rm "$d/archive.zip"
+            (cd "$d" && sha256sum --check --strict SHA256SUMS)
+            gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$d/state.tar.gz.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$d/private"
+          }
+          d=stage323-input/recovered
+          mkdir -p "$d/private"
+          aid=16567078094;run=48867878463;sha=8575a2ea533e97c317e27b1bf3f5546eef27a62c00d6c47ec12fe4e0161075c8
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+          curl --fail --location --show-error --retry 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$d/archive.zip" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          echo "$sha  $d/archive.zip" | sha256sum --check
+          unzip -q "$d/archive.zip" -d "$d";rm "$d/archive.zip"
+          (cd "$d" && sha256sum --check --strict SHA256SUMS)
+          cat "$d"/state.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$d/private"
+          restore people 16566048511 48869578739 075999194c6bb6b8422e17a42bf6ac95b15d44e5228151d4a9905901b0c1cd81
+      - name: Combined reconciliation (research only)
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import csv,collections as C,datetime as D,hashlib,json,pathlib as P,sqlite3,sys,shutil,subprocess
+          from scripts import stage239_trial_recovery as T
+          from scripts import stage32_form_rebuild as F
+          T.TARGET="2026-12-12";T.PREV="2026-12-11";T.BASE="2026-12-09"
+          root=P.Path("stage323-input/recovered");out=P.Path("stage323-private");pub=P.Path("stage323-output")
+          def sha(p):
+              with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          def read(p):return json.loads(p.read_text())
+          def save(p,z):p.write_text(json.dumps(z,indent=2,allow_nan=False,default=str))
+          for q in (root,P.Path("stage323-input/people")):
+              r=read(q/"receipt.json")
+              assert {p.name:sha(p) for p in (q/"private").iterdir()}==r["files"]
+          db=root/"private/candidate.sqlite";ref=root/"private/candidate-reference.csv"
+          held=read(root/"private/external-validation-worklist.json")
+          verified=read(root/"private/verified-form-identities.json")
+          assert len(held)==6 and len(verified)==23
+          people_gaps=read(P.Path("stage323-input/people/private/person-gaps.json"))
+          assert len(people_gaps)==27
+          original=json.loads(subprocess.check_output(["git","show","1420e61f8c2c0ebd9ebf3e92197cf50438cbfe1a:data/racecards.json"]))
+          active=[h for h in original["runners"] if h.get("date")==T.TARGET and T.active_runner(h)]
+          byid={h["horse_id"]:h for h in active}
+          assert len(byid)==len(active)
+          # Human-reviewed independent results and career profiles; exact IDs/pedigree
+          # and expected dates must agree with the verified Stage318 worklist.
+          p2p=[
+          ("hrs_59399620","Via Romano","Capri","Cool Dove","2025-12-28","Chaddesley Corbett",["https://www.racingpost.com/results/99/chaddesley-corbett/2025-12-28/910955/","https://www.irishracing.com/horse//Via-Romano-IRE/868419","https://www.racingpost.com/results/32/aintree/2026-05-15/917551/"]),
+          ("hrs_17396853782","Boise Bluebird","Idaho","Sally's Firth","2026-04-12","Rathcannon",["https://www.irishracing.com/hong-kong-horse/Boise-Bluebird-IRE/850054","https://p2p.ie/horses.php?horse_id=69611"]),
+          ("hrs_17396851696","Sam Smoke","Scorpion","Theatre Belle","2026-05-23","Ballingarry",["https://www.irishracing.com/punchestown/horse/Sam-Smoke-GB/861088","https://p2p.ie/results.php?fixture_id=5294&race_id=29465&racetime=14%3A00"]),
+          ("hrs_17396886115","Clifton Hill","Westerner","Money Penny","2026-03-15","Ballyragget",["https://www.irishracing.com/galway-races/raceresults/Sun-15th-Mar-2026/Ballyragget-P/1530","https://www.irishracing.com/racecards/Sat-12th-Dec-2026/Fairyhouse/1410"]),
+          ("hrs_40647257","Life Goes On","Malinas","Maryota","2024-04-14","Dromahane",["https://www.irishracing.com/horse/Life-Goes-On-IRE/755837","https://p2p.ie/horses.php?horse_id=67240"])]
+          scope=[];actions=[]
+          for hid,name,sire,dam,date,course,sources in p2p:
+              h=byid[hid];old=next(x for x in held if x["horse_id"]==hid)
+              assert h["horse"]==name and T.V.n(h["sire"])==T.V.n(sire) and T.V.n(h["dam"])==T.V.n(dam)
+              assert all(x["expected"]==date and x["eligible_starts"]==0 and x["monthly_missing_starts"]==0 and x["monthly_conflicts"]==0 for x in old["review"])
+              e={"horse_id":hid,"horse":name,"sire":sire,"dam":dam,"date":date,"course":course,"classification":"POINT_TO_POINT_EXCLUDED","earlier_rules_reviewed":True,"verified_by":"external_review","sources":sources}
+              assert T.source_urls(e);scope.append(e)
+          # Correct existing race reference, not insert another copy of the race.
+          rid="STAGE65L|2026-11-05|plumpton|1447"
+          pantile=next(x for x in held if x["horse_id"]=="hrs_50435119")
+          sources=["https://www.racingpost.com/results/44/plumpton/2026-11-05/932301/","https://www.sportinglife.com/racing/results/2026-11-05/plumpton/947083/starsports-bet-juvenile-hurdle-gbb-race"]
+          with sqlite3.connect(db) as cx:
+              assert cx.execute("pragma quick_check").fetchone()==("ok",) and not cx.execute("pragma foreign_key_check").fetchone()
+              full=T.get_full(cx,rid)
+          expected={T.V.n(n):("FINISHED",p) for n,p in [("Central Command",1),("Barbury Boy",2),("Pantile's Gift",3),("Nicolai",4)]}
+          with ref.open(encoding="utf-8-sig",newline="") as f:
+              rd=csv.DictReader(f);columns=rd.fieldnames;refs=list(rd)
+          matching=[x for x in refs if x["stage2_race_id"]==rid]
+          actual={T.V.n(x[3]):T.V.st(x) for x in full[1] if T.V.st(x)[0]!="NR"} if full else {}
+          if full and full[0][1]=="2026-11-05" and T.venue(full[0][2])=="plumpton" and actual==expected and len(matching)==1 and any(T.E.exact(byid["hrs_50435119"],T.V.aid(x)) for x in full[1]):
+              old=dict(matching[0]);new={**old,"region_scope":"GB","race_name":"starsports.bet Juvenile Hurdle (GBB Race)","race_type":full[0][3]}
+              if T.eligible_ref(new):
+                  matching[0].update(new)
+                  with ref.open("w",encoding="utf-8",newline="") as f:
+                      wr=csv.DictWriter(f,fieldnames=columns);wr.writeheader();wr.writerows(refs)
+                  actions.append({"horse":"Pantile's Gift","status":"EXISTING_REFERENCE_CORRECTED","race_id":rid,"before":old,"after":new,"sources":sources})
+          else:actions.append({"horse":"Pantile's Gift","status":"HELD_REFERENCE_OR_FIELD_MISMATCH","race_id":rid,"actual":actual,"sources":sources})
+          ev={"schema":"stage239-evidence-v1","target":T.TARGET,"scope":scope}
+          audit,eligible,others=T.audit(db,ref,[byid[x["horse_id"]] for x in held],[],False,ev)
+          for x in audit:
+              old=next(h for h in held if h["horse_id"]==x["horse_id"])
+              if x["horse_id"]=="hrs_50435119":
+                  fixed=any(v["status"]=="EXISTING_REFERENCE_CORRECTED" for v in actions)
+                  x["status"]="VERIFIED_RULES_HISTORY" if fixed and x["status"]=="VERIFIED_RULES_HISTORY" and any(v["race_id"]==rid for v in eligible[x["horse_id"]]) and all(v["monthly_missing_starts"]==1 and v["monthly_conflicts"]==0 for v in old["review"]) else "HELD_MONTHLY_REFERENCE"
+              elif x["status"]=="POINT_TO_POINT_EXCLUDED" and not x["eligible_starts"]:
+                  x["rules_debut_scope_confirmed"]=True
+              print("STAGE323_HORSE",json.dumps(x,default=str),flush=True)
+          save(out/"scope-evidence.json",ev);save(out/"horse-reconciliation.json",audit);save(out/"reference-actions.json",actions)
+          # Reuse previous evidence and validated recent-result intake, not another Kaggle recovery.
+          # Never replace a complete day with a partial intake or silently overwrite disagreements.
+          recent=[];root2=P.Path("stage323-input/ingest");root2.mkdir()
+          for name in ("racecards.json","racecards-archive.json","stage178-history-evidence"):
+              p=P.Path("data")/name
+              if p.is_file():shutil.copy2(p,root2/name)
+              elif p.is_dir():shutil.copytree(p,root2/name)
+          (root2/"racing-results").mkdir()
+          for day in ("2026-12-10","2026-12-11"):
+              for p in (P.Path("stage248-prior"),P.Path("stage248-output")):shutil.rmtree(p,ignore_errors=True)
+              try:
+                  proc=subprocess.run([sys.executable,"-m","scripts.stage248_incremental_results","--date",day],timeout=540,check=False)
+                  if proc.returncode:raise RuntimeError("INTAKE_EXIT_"+str(proc.returncode))
+                  q=P.Path("stage248-output");s=read(q/"state.json");z=read(q/"verified-results.json")
+                  assert s["result_day"]==day and z["date"]==day and not s["authoritative_history_changed"]
+                  save(out/("intake-"+day+".json"),s);save(out/("verified-results-"+day+".json"),z)
+                  save(root2/"racing-results"/(day+".json"),z)
+                  # Rebuild people form using exact verified candidates plus retained old fields.
+                  # Conflicting outcomes or actual-person data are held rather than guessed.
+                  from scripts import stage248_incremental_results as J
+                  dated=P.Path("data/racing-results")/(day+".json")
+                  old=read(dated) if dated.exists() else {"date":day,"results":[]}
+                  def key(r):return (F.course_key(r.get("course")),F.off_key(r.get("off_dt") or r.get("race_time") or r.get("off")))
+                  by=C.defaultdict(list)
+                  for r in old.get("results",[]):by[key(r)].append(r)
+                  merged=[]
+                  for r in z["results"]:
+                      k=key(r);prior=by.pop(k,[])
+                      if prior and any(J.signature(p)!=J.signature(r) for p in prior if p.get("status")=="final"):
+                          s.setdefault("local_merge_conflicts",[]).append(list(k));merged.extend(prior)
+                      else:merged.append(r)
+                  merged.extend(r for rr in by.values() for r in rr)
+                  save(dated,{**old,"results":merged})
+                  recent.append({"day":day,"status":s["status"],"declared":s["declared"],"verified":s["verified"],"future":len(s["future"]),"pending":len(s["pending"]),"missing_metadata":len(s["missing_metadata"]),"local_merge_conflicts":s.get("local_merge_conflicts",[])})
+              except (OSError,ValueError,RuntimeError,subprocess.TimeoutExpired,AssertionError) as e:
+                  recent.append({"day":day,"status":"INTAKE_HELD","reason":str(e)})
+              print("STAGE323_RECENT",json.dumps(recent[-1]),flush=True)
+          # Use the existing exact pre-off declaration/verified final result ledger to append.
+          # The historical database may advance only for individually accepted full fields.
+          build=T.S.build(root2,T.TARGET)
+          append=T.S.append(db,ref,T.TARGET,root=root2)
+          save(out/"recent-history-build.json",build);save(out/"recent-history-append.json",append)
+          # External person evidence for all original gaps; counts not imputed from
+          # absence or stale pages. Existing archive can be enriched only on exact runner.
+          fairy="https://racingbrief.com/racecards/2026-12-12/fairyhouse"
+          ling="https://racingbrief.com/racecards/2026-12-12/lingfield"
+          newc="https://paddocksense.com/races/2026-12-12/newcastle-aw/1915/"
+          racepeople={
+          "A L T Moore":(fairy,"DATED_NO_RUNNERS"),"Brian M McMahon":(fairy,"DATED_NO_RUNNERS"),
+          "M G Quinn":(fairy,"DATED_NO_RUNNERS"),"Miss Jennifer Anne Lynch":(fairy,"DATED_NO_RUNNERS"),
+          "M P Fogarty":(fairy,"DATED_NO_RUNNERS"),"Thomas Coyle":(fairy,"DATED_NO_RUNNERS_CHECK_RESERVES"),
+          "Karen Jewell":(ling,"DATED_NO_RUNNERS"),"Helen Rees":(ling,"DATED_NO_RUNNERS"),"Sarah Robinson":(ling,"DATED_NO_RUNNERS"),
+          "Patrick John Kiely":(fairy,"EXTERNAL_ZERO_WINS_ONE_RUN_DATE_UNVERIFIED"),
+          "Ray Craggs":("https://livego24.com/racing/race/rac_32307420002/wolverhampton-aw-1418-midnite-a-next-generation-betting-app-handicap-stakes","EXTERNAL_ZERO_WINS_ONE_RUN_DATE_UNVERIFIED"),
+          "Roy Bowring":("https://www.racingpost.com/results/1353/newcastle-aw/2026-12-02/932892/","VERIFIED_QUEENSMAITE_11TH"),
+          "Joe Bradnam":(newc,"NO_RIDES_THROUGH_DEC10"),"Molly Keegan-Price(3)":(newc,"NO_RIDES_THROUGH_DEC10"),
+          "Miss Heidi Palin(5)":("https://www.racingpost.com/results/54/sandown/2026-12-05/932692/","VERIFIED_LADY_VEGA_ALLEN_PU"),
+          "L J Archdeacon":("https://paddocksense.com/trainers/l-j-archdeacon/","PROFILE_WINDOW_UNVERIFIED"),
+          "Ms Helen P Markham":("https://paddocksense.com/trainers/ms-helen-p-markham/","PROFILE_WINDOW_UNVERIFIED"),
+          "Sean McParlan":("https://paddocksense.com/trainers/sean-mcparlan/","PROFILE_WINDOW_UNVERIFIED"),
+          "W R Crawford":("https://paddocksense.com/trainers/w-r-crawford/","PROFILE_WINDOW_UNVERIFIED"),
+          "Cian Horgan(5)":("https://www.racingpost.com/racecards/1353/newcastle-aw/2026-12-12/932984/","DECLARATION_ONLY"),
+          "Mr Harry O'Dwyer":("https://paddocksense.com/races/2026-12-12/cheltenham/1500/","DECLARATION_ONLY"),
+          "Cara Tuke":(newc,"DECLARATION_ONLY"),
+          "Mr D O'Sullivan(7)":(fairy,"DECLARATION_ONLY"),"Mr E P O'Brien(5)":(fairy,"DECLARATION_ONLY"),
+          "Mr J Costello(7)":(fairy,"DECLARATION_ONLY"),"Mr P A King(3)":(fairy,"DECLARATION_ONLY"),
+          "Mr Henry Main(7)":(ling,"DECLARATION_ONLY")}
+          person_actions=[]
+          for day,course,off,horse,role,name,pos,sources in [
+          ("2026-12-02","Newcastle","19:20","Queensmaite","trainer","Roy Bowring","11",["https://www.racingpost.com/results/1353/newcastle-aw/2026-12-02/932892/","https://racingbrief.com/results/2026-12-02/newcastle-aw/7-20"]),
+          ("2026-12-05","Sandown","15:00","Lady Vega Allen","jockey","Miss Heidi Palin","PU",["https://www.racingpost.com/results/54/sandown/2026-12-05/932692/","https://racingbrief.com/results/2026-12-05/sandown/3-00"])]:
+              p=P.Path("data/racing-results")/(day+".json");z=read(p)
+              hits=[h for r in z.get("results",[]) if r.get("status")=="final" and F.course_key(r.get("course"))==F.course_key(course) and F.off_key(r.get("off_dt") or r.get("race_time") or r.get("off"))==off for h in r.get("runners",[]) if F.horse_key(h.get("horse"))==F.horse_key(horse)]
+              good=len(hits)==1 and (str(hits[0].get("position") or "").upper()==pos or pos=="PU" and T.S.state(hits[0])[0]=="PU")
+              status="HELD_FULL_FIELD_OR_POSITION"
+              if good:
+                  h=hits[0];prior=h.get(role)
+                  if not prior or F.person_key(prior)==F.person_key(name):
+                      h[role]=name;save(p,z);status="EXACT_ARCHIVED_PERSON_RECONCILED"
+                  else:status="HELD_CONFLICTING_ACTUAL_PERSON"
+              person_actions.append({"name":name,"role":role,"date":day,"horse":horse,"status":status,"sources":sources})
+          save(out/"person-actions.json",person_actions)
+          sys.argv=["stage32_form_rebuild.py","--as-of",T.PREV,"--no-wrapper"];F.main()
+          z=read(F.OUTPUT_FILE);a=read(F.AUDIT_FILE);period=z["periods"]["14"]
+          people={};missing=[];evidence=[]
+          for role,plural in (("trainer","trainers"),("jockey","jockeys")):
+              wanted={F.person_key(h[role]):h[role] for h in active if h.get(role)}
+              agg=C.defaultdict(list)
+              for k,v in period[plural].items():agg[F.person_key(v["name"])].append(v)
+              people[role]={}
+              for key,name in sorted(wanted.items()):
+                  vv=agg.get(key,[])
+                  if len(vv)==1:people[role][key]=vv[0]
+                  else:missing.append({"role":role,"name":name,"reason":"NO_EXACT_AGGREGATE" if not vv else "AMBIGUOUS_AGGREGATE"})
+          for g in people_gaps:
+              role=g["role"];name=g["name"];key=F.person_key(name)
+              src,kind=racepeople.get(name,("","UNREVIEWED_NAME_VARIANT"))
+              evidence.append({**g,"source":src,"external_finding":kind,"reconciled_aggregate":people[role].get(key),"status":"AGGREGATE_MATCHED_PROVISIONAL" if key in people[role] else "HELD_EXACT_WINDOW_COVERAGE"})
+              print("STAGE323_PERSON",json.dumps(evidence[-1]),flush=True)
+          save(out/"person-evidence.json",evidence);save(out/"person-gaps.json",missing)
+          save(out/"strike-rates.json",z);save(out/"form-rebuild-audit.json",a);save(out/"target-person-rates.json",people)
+          with sqlite3.connect(db) as cx:
+              assert cx.execute("pragma quick_check").fetchone()==("ok",) and not cx.execute("pragma foreign_key_check").fetchone()
+              last,n=cx.execute("select max(race_date),count(*) from historical_races").fetchone()
+          shutil.move(db,out/"candidate.sqlite");shutil.move(ref,out/"candidate-reference.csv")
+          report={"status":"RECONCILED_RESEARCH_CANDIDATE_WITH_EXPLICIT_HOLDS","target":T.TARGET,"source_artifact_id":16567078094,"horse_review":{x["horse"]:x["status"] for x in audit},"previously_verified":len(verified),"people_original_gaps":len(people_gaps),"people_current_gaps":len(missing),"people_matched":{k:len(v) for k,v in people.items()},"coverage_complete":period.get("coverage_complete"),"identity_gaps":period["identity_gaps"],"recent":recent,"history_through":last,"historical_races":n,"score_ready":False,"production_changed":False,"files":{p.name:sha(p) for p in out.iterdir()}}
+          save(pub/"receipt.json",report);print("STAGE323_RECEIPT",json.dumps({k:v for k,v in report.items() if k!="files"}),flush=True)
+          PY
+      - name: Encrypt and preserve provisional analysis
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage323-gnupg"
+          tar -C stage323-private -czf - . | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 3<<<"$HISTORY_BACKUP_PASSPHRASE" | split -b 256M -d -a 3 - stage323-output/state.tar.gz.gpg.part-
+          (cd stage323-output && sha256sum receipt.json state.tar.gz.gpg.part-* > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage323-${{ matrix.task }}-${{ github.run_id }}
+          path: stage323-output/
+          retention-days: 90
+      - name: Verify durable analysis
+        run: |
+          set -euo pipefail
+          mkdir -p stage323-check stage323-restored
+          for delay in 0 3 6 12 24 48; do
+            sleep "$delay"
+            if gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "stage323-${{ matrix.task }}-$GITHUB_RUN_ID" --dir stage323-check; then break; fi
+          done
+          (cd stage323-check && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage323-gnupg"
+          cat stage323-check/state.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage323-restored
+          python - <<'PY'
+          import hashlib,json,pathlib as P
+          r=json.loads(P.Path("stage323-check/receipt.json").read_text())
+          def sha(p):
+              with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          assert {p.name:sha(p) for p in P.Path("stage323-restored").iterdir()}==r["files"]
+          print("STAGE323_DURABLE_READBACK_PASS",flush=True)
+          PY
+      - name: Clean private files
+        if: always()
+        run: rm -rf stage323-input stage323-sealed stage323-private stage323-restored "$RUNNER_TEMP/stage323-gnupg"
