@@ -1,0 +1,566 @@
+name: Stage332 - Saturday verified December SR scoring and probabilities
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage332-saturday-verified-december-scoring.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage332-e-nh-frozen-replay
+  cancel-in-progress: false
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_RUN: '48500430558'
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 1420e61f8c2c0ebd9ebf3e92197cf50438cbfe1a
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Compile scoring adapter before any large archive restoration
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/stage332.py" <<'PY'
+          import ast,base64,collections as K,csv,gzip,hashlib,json,math,pathlib as P,re,sqlite3,textwrap,traceback,statistics
+          import numpy as np,joblib
+          import stage30_gap_aware_abcd as D
+          import stage38_model_dz_live as L
+          import stage50_model_d2_optimise as S50
+          import stage51_model_d2_form_enhancements as S51
+          import stage52_race_trends_d2 as S52
+          import stage65p_race_type_c_only as CF
+          import rhp_stage83_dc_integrated as S83
+          import stage98_nh_weight_grid_replay as S98
+          import stage97_nh_blind_oct2026 as S97
+          import stage94_dc_probability_replay as S94
+          import stage92_model_e_winprob as E
+          import stage136_race_type_strength as T
+          import race_strength_lookup as R
+          import stage116_verified_form_live as V
+          import stage101_all_models_compare as S101
+          from scripts.rules_race_scope import classify,RULES
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.preprocessing import StandardScaler
+          from sklearn.pipeline import make_pipeline
+          DAY="2026-12-12"
+          def sha(p):
+              with P.Path(p).open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          def read(p):return json.loads(P.Path(p).read_text())
+          def save(p,z):P.Path(p).write_text(json.dumps(z,indent=2,allow_nan=False,default=str))
+          out=P.Path("stage332-private");pub=P.Path("stage332-output")
+          root=P.Path("stage332-recovered");db=root/"private/candidate.sqlite";ref=root/"private/candidate-reference.csv"
+          recovered=read(root/"receipt.json")
+          assert recovered["target"]==DAY and recovered["status"]=="PEOPLE_VERIFIED" and recovered["score_ready"] is True and recovered["external_census_exact"] is True and recovered["matched_fields"]==recovered["external_fields"]==483 and recovered["remaining_people_gaps"]==0 and recovered["people_matched"]=={"trainer":225,"jockey":220} and recovered["spot_matches"]==3 and not any(recovered["coverage_guard"].values())
+          assert {p.name:sha(p) for p in (root/"private").iterdir()}==recovered["files"]
+          rates=read(root/"private/strike-rates.json")
+          assert rates["as_of"]=="2026-12-11" and rates["periods"]["14"]["coverage_complete"] is True
+          people=read(root/"private/target-person-rates.json")
+          assert {k:len(v) for k,v in people.items()}==recovered["people_matched"]
+          save(P.Path("data/strike-rates.json"),rates)
+          save(P.Path("data/form-dated-evidence.json"),read(root/"private/form-dated-evidence.json"))
+          scope=read(root/"private/prior-scope-evidence.json")
+          assert scope["target"]==DAY
+          excluded={str(z["horse_id"]):z for z in scope["scope"] if z["classification"]=="POINT_TO_POINT_EXCLUDED" and z["earlier_rules_reviewed"] is True}
+          assert len(excluded)==5
+          for label in ("settlement","comparison","closeout","sp","prior","pooled"):
+              base=P.Path("stage332-"+label);r=read(base/("receipt.json" if (base/"receipt.json").exists() else "report.json"))
+              assert {p.name:sha(p) for p in (base/"private").iterdir()}==r["files"],label
+          leaders=read("stage332-comparison/private/matched-cohort-leaders.json")
+          routes={z["category"]:z["sr_order"][0] for z in leaders if z["period"]=="all" and z["dimension"]=="canonical_type" and z["sr_order"]}
+          secondary={z["category"]:z["rank2_sr_order"][0] for z in leaders if z["period"]=="all" and z["dimension"]=="canonical_type" and z["rank2_sr_order"]}
+          pooled=read("stage332-pooled/private/exact-small-cohorts.json")
+          pools={"CHASE_NOVICE":"CHASE_NOVICE_POOLED","HURDLE_MAIDEN":"HURDLE_MAIDEN_POOLED","HURDLE_NOVICE":"HURDLE_NOVICE_POOLED"}
+          for typ,pool in pools.items():
+              v=next(x for x in pooled if x["category"]==pool)
+              routes[typ]=dict(v["leaders"][0],routing_basis=pool)
+              secondary.pop(typ,None)
+          for orig,typ in (("CHASE_RATED_NOVICE","CHASE_NOVICE"),("HURDLE_JUVENILE_MAIDEN_HURDLE","HURDLE_MAIDEN"),("HURDLE_RATED_NOVICE","HURDLE_NOVICE")):
+              routes[orig]=routes[typ];secondary.pop(orig,None)
+          aw=next(z["sr_order"][0] for z in leaders if z["period"]=="all" and z["category"]=="AW" and z["sr_order"])
+          routes["AW_CLASSIFIED_STAKES"]=dict(aw,routing_basis="AW_DISCIPLINE_FALLBACK")
+
+          policies=[("NAP","ABC:STAGE30_C-021-gap14","SR","PRIOR_SCORE_RESEARCH_REUSED"),("NAP","LEGACY_C_V2_NATIVE_HISTORICAL","ROI","NATIVE_PROBABILITY"),("NAP","D2_ENHANCED_BOTH_ALL","ROI","PRIOR_SCORE_RESEARCH"),("NB","D2:D2_ENHANCED_DISCIPLINE","ROI","PRIOR_SCORE_RESEARCH_REUSED"),("NB","D2_STAGE52_TRENDS_RANK2_ALL","SR","PRIOR_SCORE_RESEARCH"),("NB","LEGACY_C_V2_NATIVE_HISTORICAL","ROI","NATIVE_PROBABILITY")]
+          hold=read("stage332-closeout/private/nap-nb-prior-year-threshold-holdouts.json")
+          policy_map={}
+          for role,m,obj,basis in policies:
+              rr=[r for r in hold if r["model"]==m and r["role"]==role and r.get("objective")==obj and r["probability_basis"]==basis and r["year"]=="2026" and r["status"]=="PRIOR_YEAR_RETROSPECTIVE_POLICY"]
+              assert len(rr)<=1
+              policy_map[role,m]=rr[0] if rr else None
+          cards=read("data/racecards.json")
+          raw=[dict(r) for r in cards["runners"] if r.get("date")==DAY]
+          for r in raw:
+              if str(r.get("horse_id")) in excluded:r["form"]="";r["last_run"]=None
+          assert raw
+          fields=K.defaultdict(list);meta={};issues=[]
+          for r in raw:
+              if L.nonrunner(r):continue
+              rid=str(r.get("race_id") or "")
+              if not rid or not r.get("horse_id") or not r.get("horse"):continue
+              fields[rid].append(r)
+          for rid,rr in list(fields.items()):
+              h=rr[0];region="IRELAND" if D.track(h["course"])=="fairyhouse" else "GB"
+              rt=h.get("race_type") or h.get("type");title=h.get("race_name");surface=h.get("surface") or ""
+              if "(AW)" in h["course"] or D.style(L.live_row(h,DAY,rid))=="aw":surface="AW"
+              code=R.discipline(rt,title,surface)
+              category=code+"_"+T.parse_experience({"race_type":rt,"race_name":title,"surface":surface,"jurisdiction":region})["race_experience_type"]
+              if len(rr)<2 or len({r["horse_id"] for r in rr})!=len(rr) or len({D.normal(r["horse"]) for r in rr})!=len(rr) or D.track(h["course"]) not in D.TRACKS or classify(rt,title,region)!=RULES or code not in ("AW","CHASE","HURDLE","NH_FLAT"):
+                  issues.append({"race_id":rid,"course":h["course"],"race_time":h["race_time"],"reason":"UNSUPPORTED_OR_INCOMPLETE_FIELD","category":category});del fields[rid];continue
+              meta[rid]={"race_id":rid,"date":DAY,"course":h["course"],"race_time":h["race_time"],"race_name":title,"category":category,"field_size":len(rr),"region":region,"code":code}
+          assert fields
+          print("STAGE332_CARDS",json.dumps({"collected_at":cards.get("collected_at"),"declared_races":len({r["race_id"] for r in raw}),"active_eligible_races":len(fields),"categories":dict(K.Counter(x["category"] for x in meta.values()))}),flush=True)
+          # Use the already reviewed, exact-field pre-off result bridge; no target outcomes.
+          fresh={"status":"STAGE331_VERIFIED_RECONCILIATION","coverage_complete":True,"unmatched_people":0}
+          with sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True) as cx:
+              last=cx.execute("SELECT max(race_date) FROM historical_races WHERE race_date<?",(DAY,)).fetchone()[0]
+              recent=dict(cx.execute("SELECT race_date,count(*) FROM historical_races WHERE race_date BETWEEN '2026-12-10' AND '2026-12-11' GROUP BY race_date"))
+          assert last=="2026-12-11",("VERIFIED_HISTORY_NOT_CURRENT",last,fresh)
+          aliases,alias_audit=V.resolve_verified(db,[r for rr in fields.values() for r in rr],DAY)
+          print("STAGE332_SOURCE",json.dumps({"through":last,"recent_race_counts":recent,"bridge":fresh,"identity_audit":alias_audit}),flush=True)
+          # Do not hide claimed prior form for which no verified historical identity was recovered.
+          blocked=set()
+          for rid,rr in fields.items():
+              for r in rr:
+                  k=(V.canonical(r["horse"]),str(r["horse_id"]).strip())
+                  if str(r["horse_id"]) in excluded:
+                      proof=excluded[str(r["horse_id"])]
+                      assert proof["horse"]==r["horse"] and all(V.canonical(proof[t])==V.canonical(r[t]) for t in ("sire","dam"))
+                      # Only verified P2P-only exceptions may have no Rules history.
+                      if k in aliases:issues.append({"race_id":rid,"horse":r["horse"],"reason":"REVIEW_SCOPE_ALIAS_PRESENT"})
+                      continue
+                  if k not in aliases and re.search(r"[0-9PFRU]",str(r.get("form") or "").upper()):
+                      blocked.add(rid);issues.append({"race_id":rid,"horse":r["horse"],"reason":"CLAIMED_PRIOR_FORM_WITHOUT_VERIFIED_ARCHIVE_IDENTITY"})
+          ready={rid:rr for rid,rr in fields.items() if rid not in blocked}
+          assert ready, "NO_FORM_READY_RACES"
+          rankings=K.defaultdict(dict)
+          def emit(rid,model,values,order=None,native=False):
+              a=np.asarray(values,dtype=float);rr=ready[rid];assert a.shape==(len(rr),) and np.isfinite(a).all()
+              if order is None:order=np.argsort(-a,kind="stable")
+              assert set(map(int,order))==set(range(len(rr)))
+              if native:assert np.all(a>=0) and abs(float(a.sum())-1)<1e-5
+              rankings[rid][model]=[{"horse":rr[i]["horse"],"horse_id":rr[i]["horse_id"],"rank":j+1,"score":float(a[i]),"win_probability":float(a[i]) if native else None} for j,i in enumerate(map(int,order))]
+          def failure(family,rid,e):
+              issues.append({"family":family,"race_id":rid,"reason":repr(e)})
+              print("STAGE332_GAP",family,rid,repr(e),flush=True)
+          # Native A/B2: original A state features, no shared B-live feature approximation.
+          S101.install_engines()
+          import stage16_history_model as A
+          import stage18_historical_ab as B
+          import stage19_live_b as LB
+          import stage22_model_c as C
+          import stage148_daily_ab as B2
+          source=P.Path(".github/workflows/stage13-strategy-learning.yml").read_text()
+          line=next(x for x in source.splitlines() if x.endswith("> scripts/stage16_score.py"))
+          live=gzip.decompress(base64.b64decode(re.search(r"printf '%s' '([^']+)'",line).group(1))).decode()
+          fm={"trainer_historical_rate":"trainer_win_rate","trainer_course_historical_rate":"trainer_course_win_rate","course_prior_wins_rate":"horse_course_win_rate","prior_distance_wins_rate":"horse_distance_win_rate"}
+          for k,v in fm.items():assert f"'{k}':round(z['{v}'],4)" in live
+          assert "'prior_starts':int(round(math.expm1(z['horse_starts'])))" in live
+          state=A.State()
+          for g in A.iter_races(db,DAY):
+              for r in g:state.update(r[:17])
+          am=read("data/strategy-historical-model.json");assert am["features"]==list(A.FEATURES)
+          for rid,rr in ready.items():
+              try:
+                  g=[LB.live_row(r,DAY,rid)[:17] for r in rr]
+                  assert all(r[14] is None and r[16] is None for r in g)
+                  fs=[state.make(r,len(g)) for r in g]
+                  # Exact native Stage16 enrich_group field-relative preprocessing.
+                  ratings=[f["_rating_raw"] for f in fs if f["_rating_raw"] is not None]
+                  weights=[f["_weight_raw"] for f in fs if f["_weight_raw"] is not None]
+                  med_r=statistics.median(ratings) if ratings else None
+                  med_w=statistics.median(weights) if weights else None
+                  for f in fs:
+                      f["rating_relative"]=f["_rating_raw"]-med_r if f["_rating_raw"] is not None and med_r is not None else 0
+                      f["weight_relative"]=f["_weight_raw"]-med_w if f["_weight_raw"] is not None and med_w is not None else 0
+                  p=A.probabilities(am["model"],np.asarray([[f[k] for k in A.FEATURES] for f in fs],dtype="float32"))
+                  order=np.argsort(-p,kind="stable")
+                  emit(rid,"LEGACY_A_NATIVE_HISTORICAL",p,order,True)
+                  ff=[{**{k:round(z[v],4) for k,v in fm.items()},"prior_starts":int(round(math.expm1(z["horse_starts"])))} for z in fs]
+                  vals=[B2.b2_score(f) for f in ff]
+                  order=sorted(range(len(rr)),key=lambda i:(-vals[i],-ff[i]["prior_starts"],B2.normalize(rr[i]["horse"])))
+                  emit(rid,"STAGE148_B2_NATIVE_A_FEATURE_REPLAY",vals,order)
+              except Exception as e:failure("A_B2",rid,e)
+          del state
+          print("STAGE332_FAMILY_COMPLETE","A_B2",flush=True)
+          # C V2 original live feature builder, frozen historic model, no tips or market adjustments.
+          try:
+              entries=[{"date":DAY,"course":rr[0]["course"],"time":LB.clock(rr[0]["race_time"]),"cards":rr,"key":rid} for rid,rr in ready.items()]
+              ci=[];original=S101.card_models_original(db,ref,entries,ci)
+              issues.extend(ci)
+              for rid,v in original.items():
+                  q=v.get(S101.REPLAY_C)
+                  if q:emit(rid,"LEGACY_C_V2_NATIVE_HISTORICAL",q["probabilities"],native=True)
+          except Exception as e:failure("C_NATIVE_LIVE",None,e)
+          print("STAGE332_FAMILY_COMPLETE","C_V2",flush=True)
+          # Original Stage30 challenger weights, prior-day D components, frozen D(c)/E.
+          cfg=read("reports/stage30/stage30-summary.json")["model_results"]
+          frozen=cfg["D"];assert frozen["chosen_combination"]=="D-064-gap14"
+          dweights=[float(frozen["weights_pct"][k])/100 for k in D.METRICS]
+          cw=D.candidates("C")[int(cfg["C"]["chosen_combination"].split("-")[1])]
+          assert cfg["C"]["chosen_combination"]=="C-021-gap14"
+          assert len(cw)==9 and all(abs(float(v)*100-cfg["C"]["weights_pct"][k])<=.0051 for v,k in zip(cw,(*D.METRICS,"Comparable-race trend")))
+          aw=D.candidates("A")[int(cfg["A"]["chosen_combination"].split("-")[1])]
+          # Reconcile same verified historical type source used in Stage301/308.
+          titles={};conflicts=set()
+          with ref.open(encoding="utf-8-sig",newline="") as f:
+              for r in csv.DictReader(f):
+                  rid=r["stage2_race_id"];day=r["date"];title=r["race_name"]
+                  if rid and title and r["region_scope"] in ("GB","IRELAND"):
+                      v=(day,title)
+                      if rid in titles and titles[rid]!=v:conflicts.add(rid)
+                      else:titles[rid]=v
+          for rid in conflicts:titles.pop(rid,None)
+          with sqlite3.connect(db) as cx:
+              cx.execute("CREATE TABLE IF NOT EXISTS stage65p_race_details (race_id TEXT PRIMARY KEY,race_name TEXT,pattern TEXT,rating_band TEXT,age_band TEXT,sex_rest TEXT,source_file TEXT)")
+              exact=[(rid,titles[rid][1],"verified_stage2_reference_exact_id") for rid,day in cx.execute("SELECT id,race_date FROM historical_races WHERE race_date>='2021-01-01'") if rid in titles and titles[rid][0]==day]
+              cx.executemany("INSERT OR IGNORE INTO stage65p_race_details(race_id,race_name,source_file) VALUES (?,?,?)",exact);cx.commit()
+          S83.integrate(db,P.Path("data/rhp-stage81-ukie-2021plus-hashes.csv.gz"),P.Path("stage332-integration"))
+          sql="""SELECT r.id,r.race_date,r.course,r.race_type,r.surface,r.distance_f,r.going,r.race_class,
+          u.horse_name_norm,u.horse_name,u.horse_country,u.horse_source_id,u.finish_pos,u.outcome,u.trainer,u.jockey,u.official_rating,u.age,u.sire,u.dam,u.sp_decimal,u.draw,u.race_comment,COALESCE(z.model_race_type,d.race_name,r.race_type),u.weight_lbs,u.beaten,u.rpr FROM historical_races r JOIN historical_runs u ON u.race_id=r.id LEFT JOIN stage65p_race_details d ON d.race_id=r.id LEFT JOIN stage83_dc_verified_types z ON z.race_id=r.id WHERE r.race_date < ? ORDER BY r.race_date,r.id"""
+          hist=L.LivePast({});form=CF.Form();people=(K.defaultdict(list),K.defaultdict(list));draw=K.Counter()
+          def c_row(x):
+              return {"date":x[1],"race_id":x[0],"course":x[2],"race_type":x[23],"surface":x[4],"race_class":x[7],"horse":x[9],"country":x[10],"trainer":x[14],"jockey":x[15],"or":x[16],"weight":x[24],"finish":x[12],"beaten":x[25],"rpr":x[26]}
+          def update(g):
+              if not g:return
+              day=g[0][1]
+              if D.track(g[0][2]) in D.TRACKS:hist.update([x[:23] for x in g])
+              if day>="2022-12-12":
+                  for x in g:
+                      pos=E.num(x[12])
+                      if pos is None:continue
+                      for idx,key in enumerate((E.norm(x[14]),E.norm(x[15]))):
+                          if key:people[idx][key].append((day,pos==1))
+              if day>="2021-01-01":
+                  for x in g:
+                      r=c_row(x);r["field_size"]=len(g);form.update(r)
+          with sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True) as cx:
+              g=[];previous=None
+              for x in cx.execute(sql,(DAY,)):
+                  if g and x[0]!=previous:update(g);g=[]
+                  g.append(x);previous=x[0]
+              update(g)
+          unique={}
+          for h,c in hist.last:
+              if h not in unique:unique[h]=c
+              elif unique[h]!=c:unique[h]=None
+          livefields={rid:[V.apply_d_row(L.live_row(r,DAY,rid,unique),r,aliases) for r in rr] for rid,rr in ready.items()}
+          z=joblib.load("stage332-clf/private/frozen-stage83-classifier.joblib")
+          assert z["format"]==S83.VERSION and z["features"]==list(CF.FEATURES) and z["training_year"]==2024
+          scaler,clf=z["scaler"],z["model"]
+          src=P.Path(".github/workflows/stage99-today-original-dc-vs-e-balanced.yml").read_text()
+          prefix="cat > reports/stage99/stage99_today_research.py <<'STAGE99_PY'\n"
+          tree=ast.parse(textwrap.dedent(src.split(prefix,1)[1].split("\n          STAGE99_PY",1)[0]))
+          names={"corrected_weights","verify_weights","load_stage98_profiles","fit_profile"}
+          nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names];assert {n.name for n in nodes}==names
+          ns={"np":np,"S98":S98,"E":E,"csv":csv}
+          exec(compile(ast.Module(body=nodes,type_ignores=[]),"original-stage99-helpers","exec"),ns);ns["verify_weights"]()
+          S98.nh_weights=ns["corrected_weights"];profile_map=S98.profiles(dweights)
+          selected=ns["load_stage98_profiles"](P.Path("stage332-e/stage98-optimal-profiles-by-race-type.csv"))
+          candidates={v["id"]:v for v in S98.candidates()}
+          def mean(v):
+              a=[CF.num(x) for x in v];a=[x for x in a if x is not None];return sum(a)/len(a) if a else None
+          for rid,rr in ready.items():
+              try:
+                  g=livefields[rid];race=hist.score(g,live=True)
+                  assert race is not None and race["winning_index"] is None and race["horse"]==[x[9] for x in g]
+                  for label,w in (("ABC:STAGE30_C-021-gap14",cw),("ABC:STAGE30_A-016-gap14",aw)):
+                      w=w.copy();w[4 if race["kind"]=="jumps" else 7]=0;w/=max(1e-8,float(w.sum()))
+                      emit(rid,label,race["x"]@w)
+                  ds,_,_=L.prediction_rows(race,dweights)
+                  ao=mean(x[16] for x in g);weights=[CF.num(r.get("weight_lbs") or r.get("lbs")) for r in rr];avw=mean(weights)
+                  vectors=[]
+                  for x,r,w in zip(g,rr,weights):
+                      row={"date":DAY,"race_id":rid,"course":x[2],"race_type":meta[rid]["race_name"],"surface":x[4],"race_class":x[7],"horse":x[9],"country":x[10],"trainer":x[14],"jockey":x[15],"or":x[16],"weight":w}
+                      v,_=form.vector(row,ao,avw);vectors.append(v)
+                  learned=clf.predict_proba(scaler.transform(np.asarray(vectors,dtype=float)))[:,1]
+                  combined=.75*(ds-ds.mean())/(ds.std()+1e-8)+.25*(learned-learned.mean())/(learned.std()+1e-8)
+                  emit(rid,"STAGE83_DC_FROZEN_CLASSIFIER_V135_REPLAY",combined)
+                  kind=meta[rid]["code"]
+                  if kind in ("CHASE","HURDLE","NH_FLAT"):
+                      nt={"HURDLE":"Hurdle","CHASE":"Chase","NH_FLAT":"NH Flat"}[kind]
+                      ff=[{"date":DAY,"horse":x[9],"course":x[2],"type":nt,"race_name":meta[rid]["race_name"],"surface":x[4],"distance_f":x[5],"going":x[6],"trainer":x[14],"jockey":x[15],"official_rating":x[16],"draw":x[21],"form":""} for x in g]
+                      extra=np.asarray([[E.condition_pillars(x,[],ff,people[0],people[1],draw)["pillars"][k] for k in S98.PILLARS] for x in ff],dtype=float)
+                      data={"race_type":S94.race_cat(ff[0]),"discipline":kind,"horses":[x["horse"] for x in ff],"d_components":np.asarray(race["x"][:,:8],dtype=float),"contemporary_components":extra,"c_probability":learned}
+                      choice=candidates[ns["fit_profile"](data,selected)["selected_candidate"]];assert choice["model"]==S98.MODEL_E
+                      emit(rid,"STAGE99_E_BALANCED_NH_REPLAY",S98.score_race(data,choice,profile_map),S98.ranks(data,choice,profile_map))
+              except Exception as e:failure("STAGE30_DC_E",rid,e)
+          del hist,form,people
+          print("STAGE332_FAMILY_COMPLETE","STAGE30_DC_E",flush=True)
+          # Reuse original Stage51/52 state update and feature routines. No result or
+          # odds fields are manufactured; score declarations only after final historical update.
+          def native_overlay(module,trend):
+              marker="def score(" if trend else "def metric_enhanced("
+              code=P.Path(module.__file__).read_text().split(marker)[0]
+              a=code.index("    def finish(g):");b=code.index("    def update(g):",a)
+              code=code[:a]+"    def finish(g):\n        if g and OLD.track(g[0][2]) in OLD.TRACKS:pending.append(g)\n"+code[b:]
+              assert code.count("('2026-11-03',)")==1
+              code=code.replace("('2026-11-03',)","(DAY,)")
+              assert code.count("    finish(group);cx.close()\n    return out")==1
+              ending="    finish(group)\n    for g in pending:update(g)\n    cx.close()\n    for rid,g in LIVE_FIELDS.items():\n        try:\n            r=past.score(g,live=True)\n            assert r is not None and r['winning_index'] is None\n            r['x']=np.asarray(r['x'][:,:8],dtype=np.float32)\n"
+              if trend:ending+="            r['subtype']=subtype(g);r['trend']=trend(g)[0]\n"
+              else:ending+="            r['subtype']=typ(g) if r['kind']=='jumps' else r['kind'];r['extra']=features(g,r)\n"
+              ending+="            out.append((rid,r))\n        except Exception as exc:FAILURE('D2_NATIVE_FEATURES',rid,exc)\n    return out"
+              code=code.replace("    finish(group);cx.close()\n    return out",ending)
+              nn={"__name__":"stage332_overlay","DAY":DAY,"LIVE_FIELDS":livefields,"FAILURE":failure}
+              exec(compile(code,"native-live-overlay","exec"),nn)
+              return nn["load"](db,{}) if trend else nn["load"](db)
+          def conf(folder,file):
+              paths=list(P.Path(folder).rglob(file));assert len(paths)==1
+              v=read(paths[0]);assert v["status"]=="RESEARCH_ONLY" and v["live_model_unchanged"];return v
+          base=conf("restore50","stage50_d2_summary.json");assert base["training_year"]==2025
+          exact=dict(S50.candidates(np.array(dweights),base["candidate_count"]-10,5049))
+          for trend,module,folder,file in ((False,S51,"restore51","stage51_summary.json"),(True,S52,"restore52","stage52_summary.json")):
+              try:
+                  other=conf(folder,file)
+                  labels={(x["discipline"],x["strategy"]):x["chosen_2025" if trend else "selected_2025"] for x in other["results"] if x["strategy"] in ("rank1","rank2","both")}
+                  def alpha(label):
+                      v=np.zeros(3 if trend else 4)
+                      if label in ("no_enhancement","no_trends"):return v
+                      k,val=label.rsplit("_",1);a=float(val)
+                      if k=="all":return np.ones(len(v))*a
+                      names=("age","official_rating","layoff") if trend else module.FEATURES
+                      for name in k.split("+"):v[names.index(name)]=a
+                      return v
+                  for rid,r in native_overlay(module,trend):
+                      for scope,k in (("ALL","all"),("DISCIPLINE",r["kind"]),("SUBTYPE",r["subtype"])):
+                          for obj in ("rank1","rank2","both"):
+                              if (k,obj) not in labels:continue
+                              info=base["results"][k+"|"+obj];w=np.array([info["weights_pct"][x]/100 for x in S50.METRICS]);a=alpha(labels[k,obj]);active=w.copy();active[4 if r["kind"]=="jumps" else 7]=0;active/=max(active.sum(),1e-9)
+                              suffix=scope if obj=="rank1" else obj.upper()+"_"+scope
+                              if trend:
+                                  x=r["x"].copy();x[:,0]+=r["trend"]@a;vals=x@active
+                                  assert np.array_equal(np.argsort(-vals,kind="stable")[:2],S52.score(r,w,a))
+                                  model=("D2_TRENDS:D2_TRENDS_"+scope) if obj=="rank1" else "D2_STAGE52_TRENDS_"+suffix
+                                  emit(rid,model,vals)
+                              else:
+                                  label="D2:D2_ENHANCED_"+scope if obj=="rank1" else "D2_ENHANCED_"+suffix
+                                  emit(rid,label,r["x"]@active+r["extra"]@a)
+                                  raw=active.copy()
+                                  if obj!="rank1":
+                                      ex=exact[info["selected_by_2025"]];assert np.allclose(np.round(ex*100,3),w*100,atol=1e-8,rtol=0)
+                                      raw=ex.copy();raw[4 if r["kind"]=="jumps" else 7]=0;raw/=max(raw.sum(),1e-9)
+                                  emit(rid,("D2:D2_STAGE50_"+scope) if obj=="rank1" else "D2_STAGE50_"+suffix,r["x"]@raw)
+              except Exception as e:failure("TRENDS" if trend else "D2",None,e)
+              print("STAGE332_FAMILY_COMPLETE","TRENDS" if trend else "D2",flush=True)
+          # Apply the same prior-only top-two score calibration recipe used in Stage292/311
+          # only for requested non-native NAP/NB models; never manufacture percentages.
+          needed={m for _,m,_,basis in policies if basis!="NATIVE_PROBABILITY"}
+          for rid,v in rankings.items():
+              for m in routes.values():
+                  if m["model"] in v and v[m["model"]][0]["win_probability"] is None:needed.add(m["model"])
+          settled=read("stage332-settlement/private/settled-selections.json")
+          sp=read("stage332-sp/private/settlement-map.json")
+          sizes=K.Counter(r["race_id"] for r in sp);wins=K.Counter(r["race_id"] for r in sp if r["finish"]==1)
+          pp=K.defaultdict(dict)
+          for r in settled:
+              if r["model"] in needed:pp[r["model"],r["race_id"]][r["rank"]]=r
+          def feat(a,b,n):
+              if a is None or b is None or not math.isfinite(a) or not math.isfinite(b) or a<b-1e-6:return None
+              gap=max(0.,a-b);return [a,b,gap,gap/max(abs(a),abs(b),.01),math.log(n)]
+          training=K.defaultdict(list)
+          for (m,rid),p in pp.items():
+              if set(p)!={1,2} or wins[rid]!=1:continue
+              a,b=p[1],p[2];x=feat(a.get("score"),b.get("score"),sizes[rid])
+              if x is not None:training[m].append((a["date"],x,0 if a["win"] else 1 if b["win"] else 2,sizes[rid]))
+          def fit(rr):
+              y=[r[2] for r in rr]
+              if len(set(y))!=3 or min(K.Counter(y).values())<5:return None
+              return make_pipeline(StandardScaler(),LogisticRegression(C=.25,max_iter=400,random_state=0)).fit([r[1] for r in rr],y)
+          def predict(f,rr):
+              p=f.predict_proba([r[1] for r in rr])
+              inv=p[:,0]<p[:,1];p[inv,:2]=p[inv,:2].mean(axis=1)[:,None]
+              for i,r in enumerate(rr):
+                  if r[3]==2:p[i,:2]/=p[i,:2].sum();p[i,2]=0
+              return p
+          def loss(p,rr):return float(-np.log(np.clip(p[np.arange(len(rr)),[r[2] for r in rr]],1e-12,1)).mean())
+          cal_audit={}
+          for m,rr in training.items():
+              dates=sorted({r[0] for r in rr});assert all(d<DAY for d in dates)
+              cut=dates[max(1,int(.8*len(dates)))] if len(dates)>=5 else None
+              tr=[r for r in rr if cut and r[0]<cut];va=[r for r in rr if cut and r[0]>=cut]
+              if len(tr)<60 or len(va)<30:continue
+              f=fit(tr)
+              if f is None:continue
+              c=np.bincount([r[2] for r in tr],minlength=3)+1;basep=np.tile(c/c.sum(),(len(va),1))
+              if basep[0,0]<basep[0,1]:basep[:,:2]=basep[:,:2].mean(axis=1)[:,None]
+              for i,r in enumerate(va):
+                  if r[3]==2:basep[i,:2]/=basep[i,:2].sum();basep[i,2]=0
+              vl=loss(predict(f,va),va);bl=loss(basep,va)
+              cal_audit[m]={"training_n":len(tr),"validation_n":len(va),"validation_logloss":vl,"rank_baseline_logloss":bl,"accepted":vl<bl-1e-6}
+              if not vl<bl-1e-6:continue
+              f=fit(rr)
+              if f is None:continue
+              for rid,vs in rankings.items():
+                  if m not in vs:continue
+                  a,b=vs[m][:2];x=feat(a["score"],b["score"],len(vs[m]))
+                  if x is not None:
+                      prob=predict(f,[(DAY,x,0,len(vs[m]))])[0]
+                      a["win_probability"]=float(prob[0]);b["win_probability"]=float(prob[1]);a["probability_basis"]=b["probability_basis"]="PRIOR_SCORE_RESEARCH_REUSED" if m in ("ABC:STAGE30_C-021-gap14","D2:D2_ENHANCED_DISCIPLINE") else "PRIOR_SCORE_RESEARCH"
+          # Exact route and independent NAP/NB policy outputs; never substitute a model.
+          picks=[]
+          for rid in sorted(meta,key=lambda k:(meta[k]["race_time"],meta[k]["course"])):
+              typ=meta[rid]["category"];route=routes.get(typ);model=route["model"] if route else None
+              r=rankings.get(rid,{}).get(model)
+              row={**meta[rid],"model":model,"backtest":route,"status":"PAPER_SELECTIONS_PROVISIONAL" if r else "NO_EXACT_ROUTE_OR_INPUT","rank1":r[0] if r else None,"rank2":r[1] if r else None}
+              # Independent rank-2 SR leader is shown separately, not silently replacing
+              # the selected model's runner-up or manufacturing two different horses.
+              sr2=secondary.get(typ);q=rankings.get(rid,{}).get(sr2["model"]) if sr2 else None
+              row["independent_rank2_sr_leader"]={"model":sr2["model"],"backtest":sr2,"selection":q[1]} if q else None
+              picks.append(row);print("STAGE332_RACE",json.dumps(row,default=str),flush=True)
+          prior_picks={r["race_id"]:r for r in read("stage332-prior/private/race-selections.json")}
+          changes=[]
+          for row in picks:
+              old=prior_picks.get(row["race_id"],{});before=old.get("rank1");after=row.get("rank1")
+              if before and after and before["horse_id"]!=after["horse_id"]:changes.append({"race_id":row["race_id"],"course":row["course"],"race_time":row["race_time"],"old":before["horse"],"new":after["horse"],"old_model":old["model"],"new_model":row["model"]})
+          save(out/"selection-changes.json",changes)
+          print("STAGE332_CHANGED",json.dumps(changes),flush=True)
+          special=[]
+          for role,m,obj,basis in policies:
+              policy=policy_map[role,m];qualified=[]
+              if policy:
+                  for rid,vs in rankings.items():
+                      rr=vs.get(m)
+                      if not rr or len(rr)<5:continue
+                      a,b=rr[:2];p1,p2=a["win_probability"],b["win_probability"]
+                      if p1 is None or p2 is None or p2<=0:continue
+                      gap=(p1-p2)/p2
+                      if p1>=policy["minimum_probability_pct"]/100 and gap>=policy["minimum_relative_advantage_pct"]/100:
+                          qualified.append({"race_id":rid,**meta[rid],"horse":a["horse"],"horse_id":a["horse_id"],"probability":p1,"relative_advantage":gap})
+              qualified.sort(key=lambda r:(-r["probability"],-r["relative_advantage"]))
+              i=0 if role=="NAP" else 1
+              tie=lambda r:(r["probability"],r["relative_advantage"])
+              pick=None
+              # Same Stage312 daily qualification/tie rule: if NAP position tied, NB
+              # is also withheld even when its own adjacent position is not tied.
+              if len(qualified)>i and not (len(qualified)>1 and tie(qualified[0])==tie(qualified[1])) and not (i and len(qualified)>2 and tie(qualified[1])==tie(qualified[2])):pick=qualified[i]
+              row={"role":role,"model":m,"objective":obj,"probability_basis":basis,"policy":policy,"qualified_races":len(qualified),"selection":pick,"status":"PROVISIONAL_PAPER_THRESHOLD_SELECTION" if pick else "NO_SUPPORTED_QUALIFIER_OR_POLICY"}
+              special.append(row);print("STAGE332_SPECIAL",json.dumps(row,default=str),flush=True)
+          save(out/"race-selections.json",picks);save(out/"nap-nb.json",special);save(out/"rankings.json",rankings);save(out/"issues.json",issues);save(out/"calibration-audit.json",cal_audit)
+          report={"status":"PAPER_SELECTIONS_WITH_EXPLICIT_GAPS","date":DAY,"eligible_races":len(meta),"selected_races":sum(r["rank1"] is not None for r in picks),"nap_nb_selected":sum(r["selection"] is not None for r in special),"history_through":last,"recent_races":recent,"people_coverage_complete":fresh["coverage_complete"],"people_unmatched":fresh["unmatched_people"],"changed_existing_rank1":len(changes),"blocked_form_races":len(blocked),"issues":len(issues),"note":"Research only. Frozen historical SR leaders, same-model rank 2 plus independent rank-2 SR leader if available. Original C V2 live feature adapter and A/B2 declarations require archived preoff parity; no full source completeness certification. Probability policies frozen to 2026 prior-year experiment; no unsupported score conversion. Stage331 verified 483/483 historical fields and all 445 declared people; no app publication in this scoring stage. Provisional threshold policies only; not a certified forecast.","production_changed":False,"files":{p.name:sha(p) for p in out.iterdir()}}
+          save(pub/"receipt.json",report);print("STAGE332_RECEIPT",json.dumps(report),flush=True)
+          PY
+          python -m py_compile "$RUNNER_TEMP/stage332.py"
+          echo STAGE332_ADAPTER_COMPILE_PASS
+      - name: Install proven dependencies and restore only latest verified candidate
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2
+          python scripts/stage30_gap_aware_abcd.py --self-test
+          python scripts/stage38_model_dz_live.py self-test
+          python scripts/rules_race_scope.py
+          mkdir -p stage332-recovered/private
+          d=stage332-recovered
+          aid=16580033449; run=48895334776; sha=97d180f6e00f11509326fa40c7df0aa4821314f11b9cc476ca6e05ab47902d36
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+          curl --fail --location --show-error --retry 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$d/archive.zip" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          echo "$sha  $d/archive.zip" | sha256sum --check
+          unzip -q "$d/archive.zip" -d "$d"; rm "$d/archive.zip"
+          (cd "$d" && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage248-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          cat "$d"/state.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$d/private"
+      - name: Restore exact recovered Stage83 classifier
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          mkdir -p stage332-clf stage332-clf/private
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16546218222" | jq -e '.expired==false and .digest=="sha256:1926519ea50763c5b2469375911651d3b743e56e6d695ad3e2febd4eb91ae589" and .workflow_run.id==48828748947' >/dev/null
+          curl --fail --location --show-error --retry 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output stage332-clf/archive.zip "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/16546218222/zip"
+          echo "1926519ea50763c5b2469375911651d3b743e56e6d695ad3e2febd4eb91ae589  stage332-clf/archive.zip" | sha256sum --check
+          unzip -q stage332-clf/archive.zip -d stage332-clf
+          rm stage332-clf/archive.zip
+          (cd stage332-clf && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage248-gnupg"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt stage332-clf/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage332-clf/private
+          echo "2533e629c3fa46a50e3edce240f379e1fcb98ef8d3ee15e51284b12e72c50e10  stage332-clf/private/frozen-stage83-classifier.joblib" | sha256sum --check
+      - name: Restore pinned original E balanced profiles before scoring
+        run: |
+          set -euo pipefail
+          mkdir -p stage332-e
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/13821169065" | jq -e '.expired==false and .digest=="sha256:49db8f2f1b553d1f7897c34b61e0dd5715e8d32ea6cbed1f944a9f6ba5a4e960" and .workflow_run.id==42944089042' >/dev/null
+          curl --fail --location --show-error --retry 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output stage332-e/archive.zip "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/13821169065/zip"
+          echo "49db8f2f1b553d1f7897c34b61e0dd5715e8d32ea6cbed1f944a9f6ba5a4e960  stage332-e/archive.zip" | sha256sum --check
+          unzip -q stage332-e/archive.zip -d stage332-e
+          test -s stage332-e/stage98-optimal-profiles-by-race-type.csv
+      - name: Restore pinned December performance, threshold and profile evidence
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage248-gnupg"
+          restore() {
+            local label="$1" aid="$2" run="$3" sha="$4" d="stage332-$1"
+            mkdir -p "$d/private"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+            curl --fail --location --show-error --retry 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$d/archive.zip" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+            echo "$sha  $d/archive.zip" | sha256sum --check
+            unzip -q "$d/archive.zip" -d "$d"
+            rm "$d/archive.zip"
+            (cd "$d" && sha256sum --check --strict SHA256SUMS)
+            gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$d/state.tar.gz.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$d/private"
+          }
+          restore settlement 16555248236 48846207276 0c83bb0e07feba68dbf6df543fd448ebd583d2ccc83604a85db06bb537e575af
+          restore comparison 16555789931 48847841779 92a6301bb450c471001c05279b000d4c46f3e3bd9ebb5b9c0ac6fe5ec3f0757c
+          restore closeout 16560376817 48854095607 0481f37e46d0e5b846f9ad149b397dd03692fb661c02b646ee1e08a62b00cea9
+          restore sp 16469371377 48673793325 0a3452ebccfc37dd46146b73c6e228b4f58ca2c59772e79df63b60baa1597144
+          restore pooled 16565833332 48869093013 ba5b8c1ac88f2bdbb29d7c95696e0ada7fca458553fb5e36b208453a9f4c718d
+          restore prior 16563408668 48864008672 7074e5ddc0cfbd61b5bd60c1296f264886a56cac0c39b763b55eb4628c8babe8
+          gh run download 42107290218 --repo "$GITHUB_REPOSITORY" --name stage50-model-d2-optimisation --dir restore50
+          gh run download 42111552889 --repo "$GITHUB_REPOSITORY" --name stage51-model-d2-form-enhancements --dir restore51
+          gh run download 42115849187 --repo "$GITHUB_REPOSITORY" --name stage52-race-trends-d2 --dir restore52
+      - name: Score tomorrow's verified race fields and paper threshold policies
+        run: |
+          set -euo pipefail
+          mkdir -p stage332-private stage332-output
+          python -u "$RUNNER_TEMP/stage332.py"
+      - name: Seal research outputs
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage332-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          tar -C stage332-private -czf - . | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 --output stage332-output/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          (cd stage332-output && sha256sum receipt.json state.tar.gz.gpg > SHA256SUMS)
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage332-saturday-paper-${{ github.run_id }}
+          path: stage332-output/
+          retention-days: 90
+      - name: Read back verified archive
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          mkdir -p stage332-check stage332-restored
+          for delay in 0 3 6 12 24 48; do
+            sleep "$delay"
+            if gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "stage332-saturday-paper-$GITHUB_RUN_ID" --dir stage332-check; then break; fi
+          done
+          (cd stage332-check && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage332-gnupg"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt stage332-check/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage332-restored
+          python - <<'PY'
+          import hashlib,json,pathlib as P
+          r=json.loads(P.Path("stage332-check/receipt.json").read_text())
+          assert {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in P.Path("stage332-restored").iterdir()}==r["files"]
+          print("STAGE332_DURABLE_READBACK_PASS",flush=True)
+          PY
+      - name: Cleanup private source
+        if: always()
+        run: rm -rf stage332-recovered stage332-private stage332-restored stage332-clf stage332-integration "$RUNNER_TEMP/stage248-gnupg" "$RUNNER_TEMP/stage332-gnupg"
