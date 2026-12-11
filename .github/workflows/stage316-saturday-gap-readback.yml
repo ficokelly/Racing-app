@@ -1,0 +1,110 @@
+name: Stage316 - Saturday exact blocked-horse and route worklist
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage316-saturday-gap-readback.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage316-december-parallel-completion
+  cancel-in-progress: false
+jobs:
+  research:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        task: [GAP_READBACK]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      TASK: ${{ matrix.task }}
+      PYTHONPATH: .:scripts
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 1420e61f8c2c0ebd9ebf3e92197cf50438cbfe1a
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore only the required saved research outputs
+        run: |
+          set -euo pipefail
+          mkdir -p stage316-input stage316-private stage316-output
+          export GNUPGHOME="$RUNNER_TEMP/stage316-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          restore() {
+            local label="$1" aid="$2" run="$3" sha="$4" d="stage316-input/$1"
+            mkdir -p "$d/private"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$d/archive.zip"
+            echo "$sha  $d/archive.zip" | sha256sum --check
+            unzip -q "$d/archive.zip" -d "$d"
+            rm "$d/archive.zip"
+            (cd "$d" && sha256sum --check --strict SHA256SUMS)
+            gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$d/state.tar.gz.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$d/private"
+          }
+          restore saturday 16564655620 48858725502 dc5f8864bd926e36fe740a7cbe79f858fe431f5395b80838f5fd81f456bd0b7f
+      - name: Execute independent research task
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import collections as C,hashlib,json,pathlib as P
+          root=P.Path("stage316-input");out=P.Path("stage316-private");pub=P.Path("stage316-output")
+          def sha(p):
+              with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          def read(p):return json.loads(P.Path(p).read_text())
+          def save(p,z):P.Path(p).write_text(json.dumps(z,indent=2,allow_nan=False))
+          d=root/"saturday";r=read(d/"receipt.json");assert {p.name:sha(p) for p in (d/"private").iterdir()}==r["files"]
+          issues=read(d/"private/issues.json");picks=read(d/"private/race-selections.json")
+          cards=read("data/racecards.json")["runners"];fields=C.defaultdict(list)
+          for z in cards:
+              if z.get("date")=="2026-12-12":fields[z["race_id"]].append(z)
+          blocked=[]
+          for x in issues:
+              if x.get("reason")!="CLAIMED_PRIOR_FORM_WITHOUT_VERIFIED_ARCHIVE_IDENTITY":continue
+              rr=[z for z in fields[x["race_id"]] if z["horse"]==x["horse"]];assert len(rr)==1
+              z=rr[0];b={k:z.get(k) for k in ("horse","horse_id","course","race_time","race_id","form","last_run","sire","dam","age","trainer")};blocked.append(b)
+              print("STAGE316_FORM_GAP",json.dumps(b),flush=True)
+          for p in picks:
+              if p["model"] is None:print("STAGE316_NO_ROUTE",json.dumps({k:p[k] for k in ("race_id","course","race_time","category","race_name")}),flush=True)
+          counts=C.Counter(x.get("reason","") for x in issues);save(out/"form-gap-worklist.json",blocked);save(out/"source-issues.json",issues)
+          report={"status":"TARGETED_FORM_AND_ROUTE_WORKLIST_READY","blocked_horses":len(blocked),"blocked_races":len({x["race_id"] for x in blocked}),"issue_counts":dict(counts),"missing_routes":sum(x["model"] is None for x in picks),"production_changed":False,"files":{p.name:sha(p) for p in out.iterdir()}}
+          save(pub/"receipt.json",report);print("STAGE316_RECEIPT",json.dumps(report),flush=True)
+          PY
+      - name: Encrypt and preserve provisional analysis
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage316-gnupg"
+          tar -C stage316-private -czf - . | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 --output stage316-output/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          (cd stage316-output && sha256sum receipt.json state.tar.gz.gpg > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage316-${{ matrix.task }}-${{ github.run_id }}
+          path: stage316-output/
+          retention-days: 90
+      - name: Verify durable analysis
+        run: |
+          set -euo pipefail
+          mkdir -p stage316-check stage316-restored
+          for delay in 0 3 6 12 24 48; do
+            sleep "$delay"
+            if gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "stage316-${{ matrix.task }}-$GITHUB_RUN_ID" --dir stage316-check; then break; fi
+          done
+          (cd stage316-check && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage316-gnupg"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt stage316-check/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage316-restored
+          python - <<'PY'
+          import hashlib,json,pathlib as P
+          r=json.loads(P.Path("stage316-check/receipt.json").read_text())
+          assert {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in P.Path("stage316-restored").iterdir()}==r["files"]
+          print("STAGE316_DURABLE_READBACK_PASS",flush=True)
+          PY
+      - name: Clean private files
+        if: always()
+        run: rm -rf stage316-input stage316-sealed stage316-private stage316-restored "$RUNNER_TEMP/stage316-gnupg"
