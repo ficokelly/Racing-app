@@ -1,0 +1,116 @@
+name: Stage322 - Verify existing Stage318 recovery archive only
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage322-saturday-checkpoint-verify.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage322-december-parallel-completion
+  cancel-in-progress: false
+jobs:
+  research:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        task: [CHECKPOINT_VERIFY]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      TASK: ${{ matrix.task }}
+      PYTHONPATH: .:scripts
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 1420e61f8c2c0ebd9ebf3e92197cf50438cbfe1a
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore only the required saved research outputs
+        run: |
+          set -euo pipefail
+          mkdir -p stage322-input stage322-private stage322-output
+          export GNUPGHOME="$RUNNER_TEMP/stage322-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          restore() {
+            local label="$1" aid="$2" run="$3" sha="$4" d="stage322-input/$1"
+            mkdir -p "$d/private"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$d/archive.zip"
+            echo "$sha  $d/archive.zip" | sha256sum --check
+            unzip -q "$d/archive.zip" -d "$d"
+            rm "$d/archive.zip"
+            (cd "$d" && sha256sum --check --strict SHA256SUMS)
+            gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$d/state.tar.gz.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$d/private"
+          }
+          d=stage322-input/recovered
+          mkdir -p "$d/private"
+          aid=16567078094;run=48867878463;sha=8575a2ea533e97c317e27b1bf3f5546eef27a62c00d6c47ec12fe4e0161075c8
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+          curl --fail --location --show-error --retry 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$d/archive.zip" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          echo "$sha  $d/archive.zip" | sha256sum --check
+          unzip -q "$d/archive.zip" -d "$d";rm "$d/archive.zip"
+          (cd "$d" && sha256sum --check --strict SHA256SUMS)
+          cat "$d"/state.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$d/private"
+      - name: Execute independent research task
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib,json,pathlib as P,sqlite3
+          root=P.Path("stage322-input/recovered");out=P.Path("stage322-private");pub=P.Path("stage322-output")
+          def sha(p):
+              with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          def read(p):return json.loads(P.Path(p).read_text())
+          def save(p,z):P.Path(p).write_text(json.dumps(z,indent=2,allow_nan=False))
+          r=read(root/"receipt.json");assert r["target"]=="2026-12-12" and r["verified_horses"]==23 and r["held_horses"]==6 and not r["production_changed"]
+          assert {p.name:sha(p) for p in (root/"private").iterdir()}==r["files"]
+          db=root/"private/candidate.sqlite"
+          with sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True) as cx:
+              assert cx.execute("pragma quick_check").fetchone()==("ok",) and not cx.execute("pragma foreign_key_check").fetchone()
+              last,n=cx.execute("select max(race_date),count(*) from historical_races").fetchone()
+          assert last=="2026-12-09"
+          held=read(root/"private/external-validation-worklist.json")
+          verified=read(root/"private/verified-form-identities.json")
+          assert len(held)==6 and len(verified)==23 and not ({x["horse_id"] for x in held}&{x["horse_id"] for x in verified})
+          save(out/"verified-form-identities.json",verified);save(out/"external-validation-worklist.json",held)
+          for x in held:print("STAGE322_EXTERNAL_TASK",json.dumps(x),flush=True)
+          report={"status":"STAGE318_EXISTING_ARTIFACT_VERIFIED","source_run":48867878463,"source_artifact_id":16567078094,"source_digest":"sha256:8575a2ea533e97c317e27b1bf3f5546eef27a62c00d6c47ec12fe4e0161075c8","database_sha256":r["files"]["candidate.sqlite"],"verified_horses":23,"held_horses":6,"history_through":last,"historical_races":n,"production_changed":False,"files":{p.name:sha(p) for p in out.iterdir()}}
+          save(pub/"receipt.json",report);print("STAGE322_RECEIPT",json.dumps(report),flush=True)
+          PY
+      - name: Encrypt and preserve provisional analysis
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage322-gnupg"
+          tar -C stage322-private -czf - . | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 --output stage322-output/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          (cd stage322-output && sha256sum receipt.json state.tar.gz.gpg > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage322-${{ matrix.task }}-${{ github.run_id }}
+          path: stage322-output/
+          retention-days: 90
+      - name: Verify durable analysis
+        run: |
+          set -euo pipefail
+          mkdir -p stage322-check stage322-restored
+          for delay in 0 3 6 12 24 48; do
+            sleep "$delay"
+            if gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "stage322-${{ matrix.task }}-$GITHUB_RUN_ID" --dir stage322-check; then break; fi
+          done
+          (cd stage322-check && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage322-gnupg"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt stage322-check/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage322-restored
+          python - <<'PY'
+          import hashlib,json,pathlib as P
+          r=json.loads(P.Path("stage322-check/receipt.json").read_text())
+          assert {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in P.Path("stage322-restored").iterdir()}==r["files"]
+          print("STAGE322_DURABLE_READBACK_PASS",flush=True)
+          PY
+      - name: Clean private files
+        if: always()
+        run: rm -rf stage322-input stage322-sealed stage322-private stage322-restored "$RUNNER_TEMP/stage322-gnupg"
