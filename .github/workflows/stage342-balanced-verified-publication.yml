@@ -1,0 +1,120 @@
+name: Stage342 - Release verified balanced Saturday rankings
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage342-balanced-verified-publication.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: stage341-balanced-saturday
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONPATH: .:scripts
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Restore exact verified Stage341 results without rescoring
+        run: |
+          set -euo pipefail
+          mkdir -p stage341-output
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/48911263534" | jq -e '.status=="completed" and .conclusion=="success"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16587949528" | jq -e '.expired==false and .digest=="sha256:3d36a2c5649bb00636cc1502a43656956cd0cdbd69ed814894a5be52217d2972" and .workflow_run.id==48911263534' >/dev/null
+          curl --fail --location --show-error --retry 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$RUNNER_TEMP/stage341.zip" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/16587949528/zip"
+          echo "3d36a2c5649bb00636cc1502a43656956cd0cdbd69ed814894a5be52217d2972  $RUNNER_TEMP/stage341.zip" | sha256sum --check
+          unzip -q "$RUNNER_TEMP/stage341.zip" -d stage341-output
+          jq -e '.status=="TARGETED_RANKINGS_READY" and .affected==10 and .stage35_scored==7 and .b2_reused==3 and .unchanged==37 and (.probability_missing|length)==0' stage341-output/receipt.json >/dev/null
+      - name: Publish independently validated fields and withhold changed ones
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/stage342.py" <<'PY'
+          import collections as C,datetime as D,json,math,os,pathlib as P,subprocess as S
+          from scripts.rhp_runner_eligibility import active_runner
+          DAY="2026-12-12";LABEL="December Balanced hybrid"
+          def read(p):return json.loads(P.Path(p).read_text())
+          def save(p,z):P.Path(p).write_text(json.dumps(z,indent=2,ensure_ascii=False,allow_nan=False)+"\n")
+          def git(*a,cwd=None):return S.check_output(["git",*a],cwd=cwd,text=True).strip()
+          def date(s):return D.datetime.fromisoformat(s.replace("Z","+00:00"))
+          out=P.Path("stage341-output");report=read(out/"receipt.json")
+          picks=read(out/"race-selections.json");selected=read(out/"selected-rankings.json");special=read(out/"nap-nb.json")
+          assert len(picks)==47 and report["affected"]==10
+          original=json.loads(git("show","7d538f384face4fa3805941bfd1c06003a614f2c:data/strategy-december-sr.json"))
+          old={r["race_id"]:r for r in original["races"]}
+          frozen=json.loads(git("show","1420e61f8c2c0ebd9ebf3e92197cf50438cbfe1a:data/racecards.json"))
+          keys=("race_id","race_time","course","race_name","type","surface","distance_f","going","race_class","pattern","horse","horse_id","sire","dam","trainer","trainer_id","jockey","jockey_id","age","sex","lbs","draw","ofr","form","last_run","headgear","performance_rating","speed_rating","course_wins","distance_wins","course_distance_wins","last_handicap_winning_mark","course_winner","distance_winner")
+          def group(doc):
+              g=C.defaultdict(dict)
+              for h in doc["runners"]:
+                  if h.get("date")==DAY and active_runner(h):
+                      assert h["horse_id"] not in g[h["race_id"]]
+                      g[h["race_id"]][h["horse_id"]]=h
+              return g
+          def sig(g):return {i:{k:h.get(k) for k in keys} for i,h in g.items()}
+          before=group(frozen);assert set(before)==set(old)
+          path="data/strategy-combined-14d.json";snapshot="data/strategy-december-balanced.json"
+          for attempt in range(3):
+              git("fetch","origin","main");dest=P.Path(os.environ["RUNNER_TEMP"])/("stage341-publish-"+str(attempt))
+              S.run(["git","worktree","add","--detach",str(dest),"origin/main"],check=True)
+              try:
+                  feed=read(dest/path);target=[r for r in feed["races"] if r.get("date")==DAY]
+                  assert len(target)==47 and all(r.get("source_scoring_run")=="48902554350" and r.get("model")=="December SR leaders" for r in target),"Newer or different publication exists; do not overwrite"
+                  doc=read(dest/"data/racecards.json");when=D.datetime.now(D.timezone.utc)
+                  age=(when-date(doc["collected_at"])).total_seconds()
+                  if not 0<=age<3600:
+                      report.update(publication_status="BLOCKED_STALE_CARDS",cards_asof=doc["collected_at"],production_changed=False)
+                      save(out/"receipt.json",report);print("STAGE342_PUBLICATION_BLOCKED",json.dumps(report),flush=True);break
+                  current=group(doc);assert set(current)==set(before),"New or missing race; fresh assessment required"
+                  bad=[r["race_id"] for r in picks if sig(before[r["race_id"]])!=sig(current[r["race_id"]]) or date(r["race_time"])<=when]
+                  # Hold invalid fields only; independently verified races must not be blocked.
+                  assert len(bad)<len(picks),"No valid races remain"
+                  z=[]
+                  for p in picks:
+                      rid=p["race_id"];r=dict(old[rid]);rr=selected[rid];b=p["backtest"]
+                      assert set(before[rid])=={h["horse_id"] for h in rr} and rr[:2]==[p["rank1"],p["rank2"]]
+                      if rid in bad:
+                          r.update(p);r.update(model=LABEL,source_model=p["model"],requested_model=p["model"],rank1=None,rank2=None,runners=[],selection=None,selection_status="ASSESSMENT_PENDING",reason="Declarations changed or race started; targeted reassessment required",probability_estimate_status="UNAVAILABLE",nap_nb=None,nap_nb_status="STALE_FIELD",december_specials=[],alternate_status="PENDING",declaration_validation="OFF_BEFORE_APP_PUBLICATION" if date(p["race_time"])<=when else "DECLARATIONS_CHANGED",archived_paper_snapshot=True,removed_horse_ids=sorted(set(before[rid])-set(current[rid])),added_horse_ids=sorted(set(current[rid])-set(before[rid])),source_scoring_run="48911263534",source_artifact_id=16587949528)
+                          z.append(r);continue
+                      runners=[]
+                      for h in rr:
+                          c=before[rid][h["horse_id"]];prob=h.get("win_probability")
+                          assert prob is None or math.isfinite(prob) and 0<=prob<=1
+                          runners.append(dict(h,source_model=p["model"],estimated_win_probability=prob,estimated_win_pct=None if prob is None else 100*prob,research_score=h.get("score"),trainer=c.get("trainer"),jockey=c.get("jockey"),age=c.get("age"),draw=c.get("draw"),official_rating=c.get("ofr"),weight=c.get("lbs"),preoff_form=c.get("form"),december_specials=[]))
+                      top=[h.get("win_probability") for h in rr[:2]]
+                      complete=all(h.get("win_probability") is not None for h in rr) and abs(sum(h["win_probability"] for h in rr)-1)<1e-6
+                      available=all(v is not None for v in top) and sum(top)<=1+1e-8
+                      ts=[s for s in special if s.get("selection") and s["selection"]["race_id"]==rid and s["selection"]["horse_id"]==rr[0]["horse_id"]]
+                      roles={s["role"] for s in ts};role="NAP" if "NAP" in roles else "NB" if "NB" in roles else None
+                      r.update(p);r.update(model=LABEL,source_model=p["model"],requested_model=p["model"],runners=runners,backtest=b,december_backtest=b,historical_strike_rate_pct=b["sr_pct"],historical_roi_pct=b["roi_pct"],historical_races=b["n"],selection=dict(horse=rr[0]["horse"],rank=1,kind="RECORDED_PRE_OFF",pre_off_valid=True,published_at=when.isoformat()),selection_status="RESEARCH_ONLY",probability_estimate_status="AVAILABLE" if complete else "TOP_TWO_ONLY" if available else "UNAVAILABLE",nap_nb=role,nap_nb_status="ASSESSED_EXISTING_ROI_POLICIES_ONLY",december_specials=ts,app_published_at=when.isoformat(),published_at=when.isoformat(),source_scoring_run="48911263534",source_artifact_id=16587949528,source_prior_scoring_run="48902554350",research_status="retrospective_december_balanced_hybrid",model_parity_verified=False)
+                      z.append(r)
+                  feed.update(model=LABEL,day=DAY,generated_at=when.isoformat(),status="VERIFIED_RANKINGS",publication_status="PARTIAL_VERIFIED" if bad else "FULL_VERIFIED",pending_race_ids=bad,publication_run_id=os.environ["GITHUB_RUN_ID"],source_scoring_run="48911263534",source_prior_scoring_run="48902554350",source_artifact_id=16587949528,nap_nb_policies=[dict(s,selection=None,status="STALE_FIELD") if s.get("selection") and s["selection"]["race_id"] in bad else s for s in special],races=sorted([r for r in feed["races"] if r.get("date")!=DAY]+z,key=lambda r:(r.get("date",""),r.get("race_time",""))))
+                  save(dest/path,feed);save(dest/snapshot,dict(feed,races=z))
+                  html=dest/"index.html";s=html.read_text()
+                  a="race.model==='December SR leaders'";b="race?.model==='December SR leaders'"
+                  assert s.count(a)==s.count(b)==1 and "Array.isArray(runner?.december_specials)" not in s
+                  s=s.replace(a,"['December SR leaders','December Balanced hybrid'].includes(race.model)").replace(b,"['December SR leaders','December Balanced hybrid'].includes(race?.model)")
+                  html.write_text(s)
+                  git("config","user.name","github-actions[bot]",cwd=dest);git("config","user.email","41898282+github-actions[bot]@users.noreply.github.com",cwd=dest)
+                  git("add","--",path,snapshot,"index.html",cwd=dest);git("commit","-m","Stage342: release verified balanced rankings; explicitly hold changed declarations",cwd=dest)
+                  if S.run(["git","push","origin","HEAD:main"],cwd=dest).returncode:continue
+                  git("fetch","origin","main",cwd=dest);check=json.loads(git("show","origin/main:"+path,cwd=dest))
+                  assert [r for r in check["races"] if r.get("date")==DAY]==z
+                  report.update(publication_status="PARTIAL_PUBLISHED" if bad else "PUBLISHED",published_races=len(z)-len(bad),pending_races=bad,production_changed=True,commit=git("rev-parse","origin/main",cwd=dest),cards_asof=doc["collected_at"])
+                  save(out/"receipt.json",report);print("STAGE342_PUBLISHED",json.dumps(report),flush=True);break
+              finally:S.run(["git","worktree","remove","--force",str(dest)],check=False)
+          else:raise RuntimeError("Publication retries exhausted")
+          PY
+          python -m py_compile "$RUNNER_TEMP/stage342.py"
+          python -u "$RUNNER_TEMP/stage342.py"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage342-publication-${{ github.run_id }}
+          path: stage341-output/receipt.json
+          if-no-files-found: warn
