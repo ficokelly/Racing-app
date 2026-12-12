@@ -1,0 +1,336 @@
+name: Stage341 - Targeted balanced hybrid Saturday rankings
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage341-balanced-saturday-targeted.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: stage341-balanced-saturday
+  cancel-in-progress: false
+jobs:
+  target:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      REPAIR_RUN_ID: '48901641850'
+      PYTHONPATH: .:scripts
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 1420e61f8c2c0ebd9ebf3e92197cf50438cbfe1a
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Compile targeted adapters
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/stage341.py" <<'PY'
+          import collections as K,datetime as dt,hashlib,json,math,os,pathlib as P,sqlite3,subprocess as S
+          import numpy as np
+          import stage30_gap_aware_abcd as D
+          import stage38_model_dz_live as L
+          import stage34_model_d_course_research as Q
+          import stage35_model_d_going_5years as G
+          import stage36_model_d_best_chance as B
+          import stage116_verified_form_live as V
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.preprocessing import StandardScaler
+          from sklearn.pipeline import make_pipeline
+          DAY="2026-12-12"
+          def read(p):return json.loads(P.Path(p).read_text())
+          def save(p,z):P.Path(p).write_text(json.dumps(z,indent=2,ensure_ascii=False,allow_nan=False)+"\n")
+          def sha(p):
+              with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          for label in ("recovered","scored","settlement","sp"):
+              base=P.Path("stage338-"+label);r=read(base/("receipt.json" if (base/"receipt.json").exists() else "report.json"))
+              assert {p.name:sha(p) for p in (base/"private").iterdir()}==r["files"],label
+          root=P.Path("stage338-recovered");db=root/"private/candidate.sqlite"
+          receipt=read(root/"receipt.json")
+          assert receipt["target"]==DAY and receipt["model_db_matched_fields"]==483 and receipt["model_db_remaining_fields"]==receipt["remaining_people_gaps"]==0 and receipt["score_ready"]
+          src=P.Path("stage338-scored/private");picks=read(src/"race-selections.json");rankings=read(src/"rankings.json")
+          source_receipt=read("stage338-scored/receipt.json")
+          assert source_receipt["date"]==DAY and source_receipt["selected_races"]==47 and source_receipt["issues"]==0
+          S35="STAGE35:STAGE35_FROZEN_HIERARCHICAL";B2="STAGE148_B2_NATIVE_A_FEATURE_REPLAY"
+          route={"HURDLE_OPEN_HANDICAP":S35,"HURDLE_MAIDEN":B2,"HURDLE_JUVENILE_MAIDEN_HURDLE":B2,"AW_NURSERY_HANDICAP":B2}
+          affected={r["race_id"]:r for r in picks if r["category"] in route}
+          assert len(affected)==10
+          targets={rid:r for rid,r in affected.items() if route[r["category"]]==S35}
+          assert len(targets)==7
+          cards=read("data/racecards.json")
+          fields=K.defaultdict(list)
+          excluded={str(z["horse_id"]) for z in read(root/"private/prior-scope-evidence.json")["scope"] if z["classification"]=="POINT_TO_POINT_EXCLUDED" and z["earlier_rules_reviewed"] is True}
+          for h in cards["runners"]:
+              if h.get("date")==DAY and h.get("race_id") in targets and not L.nonrunner(h):
+                  r=dict(h)
+                  if str(r["horse_id"]) in excluded:r["form"]="";r["last_run"]=None
+                  fields[r["race_id"]].append(r)
+          assert set(fields)==set(targets)
+          for rid,rr in fields.items():
+              p=targets[rid];assert len(rr)==p["field_size"] and {h["horse_id"] for h in rr}=={h["horse_id"] for h in rankings[rid][p["model"]]}
+          aliases,_=V.resolve_verified(db,[r for rr in fields.values() for r in rr],DAY)
+          state=G.GroundPast()
+          # Preserve the original hierarchy and going features; only use the reviewed result-free eligibility adapter for live fields.
+          D.Past.score=lambda self,rows:L.LivePast.score(self,rows,live=True)
+          sql="""SELECT r.id,r.race_date,r.course,r.race_type,r.surface,r.distance_f,r.going,r.race_class,u.horse_name_norm,u.horse_name,u.horse_country,u.horse_source_id,u.finish_pos,u.outcome,u.trainer,u.jockey,u.official_rating,u.age,u.sire,u.dam,u.sp_decimal,u.draw,u.race_comment FROM historical_races r JOIN historical_runs u ON u.race_id=r.id WHERE r.race_date < ? ORDER BY r.race_date,r.id"""
+          with sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True) as cx:
+              assert cx.execute("SELECT max(race_date) FROM historical_races WHERE race_date<?",(DAY,)).fetchone()[0]=="2026-12-11"
+              g=[];previous=None;count=0
+              def flush(g):
+                  if g and D.track(g[0][2]) in D.TRACKS:state.update(g)
+              for x in cx.execute(sql,(DAY,)):
+                  if g and x[0]!=previous:flush(g);g=[]
+                  g.append(x);previous=x[0];count+=1
+              flush(g)
+          print("STAGE341_HISTORY_SCAN",count,flush=True)
+          unique={}
+          for h,c in state.last:
+              if h not in unique:unique[h]=c
+              elif unique[h]!=c:unique[h]=None
+          orig=read("reports/stage30/stage30-summary.json")["model_results"]["D"]
+          profiles=read("reports/stage35/stage35-frozen-profiles.json")["profiles"]
+          prior=(Q.from_pct(orig),"original_ground",float(orig["selection_margin"]))
+          for rid,rr in fields.items():
+              g=[V.apply_d_row(L.live_row(r,DAY,rid,unique),r,aliases) for r in rr]
+              race=state.score(g)
+              assert race is not None and race["winning_index"] is None and race["horse"]==[x[9] for x in g]
+              level,(w,mode,threshold)=B.base_params(race,profiles,prior)
+              active=Q.normalize(w).copy()
+              active[4 if race["kind"]=="jumps" else 7]=0
+              active/=max(1e-8,float(active.sum()))
+              mat=race["x"] if mode=="original_ground" else race["ground_mode_matrices"][mode]
+              vals=mat[:,:8]@active;order=np.argsort(-vals,kind="stable")
+              assert len(vals)==len(rr) and np.isfinite(vals).all()
+              rankings[rid][S35]=[dict(horse=rr[int(i)]["horse"],horse_id=rr[int(i)]["horse_id"],rank=j+1,score=float(vals[i]),win_probability=None,profile_scope=level,ground_mode=mode) for j,i in enumerate(order)]
+              print("STAGE341_STAGE35",rid,level,mode,rankings[rid][S35][0]["horse"],flush=True)
+          del state
+          needed={S35,B2}
+          settled=read("stage338-settlement/private/settled-selections.json")
+          sp=read("stage338-sp/private/settlement-map.json")
+          sizes=K.Counter(r["race_id"] for r in sp);wins=K.Counter(r["race_id"] for r in sp if r["finish"]==1)
+          pp=K.defaultdict(dict)
+          for r in settled:
+              if r["model"] in needed:pp[r["model"],r["race_id"]][r["rank"]]=r
+          def feat(a,b,n):
+              if a is None or b is None or not math.isfinite(a) or not math.isfinite(b) or a<b-1e-6:return None
+              gap=max(0.,a-b);return [a,b,gap,gap/max(abs(a),abs(b),.01),math.log(n)]
+          training=K.defaultdict(list)
+          for (m,rid),p in pp.items():
+              if set(p)!={1,2} or wins[rid]!=1:continue
+              a,b=p[1],p[2];x=feat(a.get("score"),b.get("score"),sizes[rid])
+              if x is not None:training[m].append((a["date"],x,0 if a["win"] else 1 if b["win"] else 2,sizes[rid]))
+          def fit(rr):
+              y=[r[2] for r in rr]
+              if len(set(y))!=3 or min(K.Counter(y).values())<5:return None
+              return make_pipeline(StandardScaler(),LogisticRegression(C=.25,max_iter=400,random_state=0)).fit([r[1] for r in rr],y)
+          def predict(f,rr):
+              p=f.predict_proba([r[1] for r in rr])
+              inv=p[:,0]<p[:,1];p[inv,:2]=p[inv,:2].mean(axis=1)[:,None]
+              for i,r in enumerate(rr):
+                  if r[3]==2:p[i,:2]/=p[i,:2].sum();p[i,2]=0
+              return p
+          def loss(p,rr):return float(-np.log(np.clip(p[np.arange(len(rr)),[r[2] for r in rr]],1e-12,1)).mean())
+          cal_audit={}
+          for m,rr in training.items():
+              dates=sorted({r[0] for r in rr});assert all(d<DAY for d in dates)
+              cut=dates[max(1,int(.8*len(dates)))] if len(dates)>=5 else None
+              tr=[r for r in rr if cut and r[0]<cut];va=[r for r in rr if cut and r[0]>=cut]
+              if len(tr)<60 or len(va)<30:continue
+              f=fit(tr)
+              if f is None:continue
+              c=np.bincount([r[2] for r in tr],minlength=3)+1;basep=np.tile(c/c.sum(),(len(va),1))
+              if basep[0,0]<basep[0,1]:basep[:,:2]=basep[:,:2].mean(axis=1)[:,None]
+              for i,r in enumerate(va):
+                  if r[3]==2:basep[i,:2]/=basep[i,:2].sum();basep[i,2]=0
+              vl=loss(predict(f,va),va);bl=loss(basep,va)
+              cal_audit[m]={"training_n":len(tr),"validation_n":len(va),"validation_logloss":vl,"rank_baseline_logloss":bl,"accepted":vl<bl-1e-6}
+              if not vl<bl-1e-6:continue
+              f=fit(rr)
+              if f is None:continue
+              for rid,vs in rankings.items():
+                  if m not in vs:continue
+                  a,b=vs[m][:2];x=feat(a["score"],b["score"],len(vs[m]))
+                  if x is not None:
+                      prob=predict(f,[(DAY,x,0,len(vs[m]))])[0]
+                      a["win_probability"]=float(prob[0]);b["win_probability"]=float(prob[1]);a["probability_basis"]=b["probability_basis"]="PRIOR_SCORE_RESEARCH_REUSED" if m in ("ABC:STAGE30_C-021-gap14","D2:D2_ENHANCED_DISCIPLINE") else "PRIOR_SCORE_RESEARCH"
+          
+          # Stage340 is the approved source of the historical metrics; use exact cohort figures.
+          metrics={
+          S35:{"model":S35,"n":452,"wins":82,"sr_pct":100*82/452,"roi_pct":-6.68337930506072,"capped_roi_pct":-11.108158066122666},
+          B2:{"model":B2,"n":212,"wins":75,"sr_pct":100*75/212,"roi_pct":2.379471894771896,"capped_roi_pct":2.379471894771896,"routing_basis":"HURDLE_MAIDEN_POOLED"}}
+          changes=[]
+          for p in picks:
+              rid=p["race_id"]
+              if rid not in affected:continue
+              m=route[p["category"]];rr=rankings[rid][m]
+              assert len(rr)==p["field_size"] and [h["rank"] for h in rr]==list(range(1,len(rr)+1))
+              assert {h["horse_id"] for h in rr}=={h["horse_id"] for h in rankings[rid][p["model"]]}
+              changes.append(dict(race_id=rid,course=p["course"],time=p["race_time"],category=p["category"],old_model=p["model"],new_model=m,old_rank1=p["rank1"],new_rank1=rr[0],new_rank2=rr[1]))
+              p.update(model=m,backtest=metrics[m],rank1=rr[0],rank2=rr[1])
+          # Reassess the four existing ROI-objective threshold policies, allowing only same-model published Rank1.
+          # Other independently researched policies are retained separately in the original snapshot; no forced badge.
+          special=read(src/"nap-nb.json");new_special=[]
+          for item in special:
+              if item["objective"]!="ROI" or not item.get("policy"):continue
+              policy=item["policy"];qualified=[]
+              for p in picks:
+                  if p["model"]!=item["model"] or p["field_size"]<5:continue
+                  a,b=p["rank1"],p["rank2"];p1,p2=a.get("win_probability"),b.get("win_probability")
+                  if p1 is None or p2 is None or p2<=0:continue
+                  gap=(p1-p2)/p2
+                  if p1>=policy["minimum_probability_pct"]/100 and gap>=policy["minimum_relative_advantage_pct"]/100:
+                      qualified.append(dict(race_id=p["race_id"],horse=a["horse"],horse_id=a["horse_id"],probability=p1,relative_advantage=gap))
+              qualified.sort(key=lambda r:(-r["probability"],-r["relative_advantage"]))
+              i=0 if item["role"]=="NAP" else 1
+              tie=lambda r:(r["probability"],r["relative_advantage"])
+              pick=qualified[i] if len(qualified)>i and not(len(qualified)>1 and tie(qualified[0])==tie(qualified[1])) and not(i and len(qualified)>2 and tie(qualified[1])==tie(qualified[2])) else None
+              new_special.append(dict(item,qualified_races=len(qualified),selection=pick,status="MATCHED_MAIN_RANK1_ROI_POLICY" if pick else "NO_SUPPORTED_QUALIFIER"))
+          out=P.Path("stage341-output");out.mkdir(exist_ok=True)
+          save(out/"race-selections.json",picks);save(out/"changes.json",changes);save(out/"nap-nb.json",new_special);save(out/"calibration.json",cal_audit)
+          # Keep only the selected ranking per race in the handoff; old archive retains all other models.
+          save(out/"selected-rankings.json",{p["race_id"]:rankings[p["race_id"]][p["model"]] for p in picks})
+          report=dict(status="TARGETED_RANKINGS_READY",date=DAY,affected=len(changes),stage35_scored=len(targets),b2_reused=len(changes)-len(targets),unchanged=len(picks)-len(changes),rank1_changed=sum(z["old_rank1"]["horse_id"]!=z["new_rank1"]["horse_id"] for z in changes),probability_missing=[p["race_id"] for p in picks if any(h.get("win_probability") is None for h in (p["rank1"],p["rank2"]))],policy_scope="Four original ROI policies only; not a new top-three-policy optimization",production_changed=False)
+          save(out/"receipt.json",report)
+          print("STAGE341_RECEIPT",json.dumps(report),flush=True)
+          for c in changes:print("STAGE341_CHANGE",json.dumps(c),flush=True)
+          PY
+          cat > "$RUNNER_TEMP/stage341-publish.py" <<'PY'
+          import collections as C,datetime as D,json,math,os,pathlib as P,subprocess as S
+          from scripts.rhp_runner_eligibility import active_runner
+          DAY="2026-12-12";LABEL="December Balanced hybrid"
+          def read(p):return json.loads(P.Path(p).read_text())
+          def save(p,z):P.Path(p).write_text(json.dumps(z,indent=2,ensure_ascii=False,allow_nan=False)+"\n")
+          def git(*a,cwd=None):return S.check_output(["git",*a],cwd=cwd,text=True).strip()
+          def date(s):return D.datetime.fromisoformat(s.replace("Z","+00:00"))
+          out=P.Path("stage341-output");report=read(out/"receipt.json")
+          picks=read(out/"race-selections.json");selected=read(out/"selected-rankings.json");special=read(out/"nap-nb.json")
+          assert len(picks)==47 and report["affected"]==10
+          original=json.loads(git("show","7d538f384face4fa3805941bfd1c06003a614f2c:data/strategy-december-sr.json"))
+          old={r["race_id"]:r for r in original["races"]}
+          frozen=json.loads(git("show","1420e61f8c2c0ebd9ebf3e92197cf50438cbfe1a:data/racecards.json"))
+          keys=("race_id","race_time","course","race_name","type","surface","distance_f","going","race_class","pattern","horse","horse_id","sire","dam","trainer","trainer_id","jockey","jockey_id","age","sex","lbs","draw","ofr","form","last_run","headgear","performance_rating","speed_rating","course_wins","distance_wins","course_distance_wins","last_handicap_winning_mark","course_winner","distance_winner")
+          def group(doc):
+              g=C.defaultdict(dict)
+              for h in doc["runners"]:
+                  if h.get("date")==DAY and active_runner(h):
+                      assert h["horse_id"] not in g[h["race_id"]]
+                      g[h["race_id"]][h["horse_id"]]=h
+              return g
+          def sig(g):return {i:{k:h.get(k) for k in keys} for i,h in g.items()}
+          before=group(frozen);assert set(before)==set(old)
+          path="data/strategy-combined-14d.json";snapshot="data/strategy-december-balanced.json"
+          for attempt in range(3):
+              git("fetch","origin","main");dest=P.Path(os.environ["RUNNER_TEMP"])/("stage341-publish-"+str(attempt))
+              S.run(["git","worktree","add","--detach",str(dest),"origin/main"],check=True)
+              try:
+                  feed=read(dest/path);target=[r for r in feed["races"] if r.get("date")==DAY]
+                  assert len(target)==47 and all(r.get("source_scoring_run")=="48902554350" and r.get("model")=="December SR leaders" for r in target),"Newer or different publication exists; do not overwrite"
+                  doc=read(dest/"data/racecards.json");when=D.datetime.now(D.timezone.utc)
+                  age=(when-date(doc["collected_at"])).total_seconds()
+                  if not 0<=age<3600:
+                      report.update(publication_status="BLOCKED_STALE_CARDS",cards_asof=doc["collected_at"],production_changed=False)
+                      save(out/"receipt.json",report);print("STAGE341_PUBLICATION_BLOCKED",json.dumps(report),flush=True);break
+                  current=group(doc);assert set(current)==set(before),"New or missing race; fresh assessment required"
+                  bad=[r["race_id"] for r in picks if sig(before[r["race_id"]])!=sig(current[r["race_id"]]) or date(r["race_time"])<=when]
+                  if bad:
+                      report.update(publication_status="BLOCKED_CHANGED_OR_OFF_FIELDS",blocked_races=bad,production_changed=False)
+                      save(out/"receipt.json",report);print("STAGE341_PUBLICATION_BLOCKED",json.dumps(report),flush=True);break
+                  z=[]
+                  for p in picks:
+                      rid=p["race_id"];r=dict(old[rid]);rr=selected[rid];b=p["backtest"]
+                      assert set(before[rid])=={h["horse_id"] for h in rr} and rr[:2]==[p["rank1"],p["rank2"]]
+                      runners=[]
+                      for h in rr:
+                          c=before[rid][h["horse_id"]];prob=h.get("win_probability")
+                          assert prob is None or math.isfinite(prob) and 0<=prob<=1
+                          runners.append(dict(h,source_model=p["model"],estimated_win_probability=prob,estimated_win_pct=None if prob is None else 100*prob,research_score=h.get("score"),trainer=c.get("trainer"),jockey=c.get("jockey"),age=c.get("age"),draw=c.get("draw"),official_rating=c.get("ofr"),weight=c.get("lbs"),preoff_form=c.get("form"),december_specials=[]))
+                      top=[h.get("win_probability") for h in rr[:2]]
+                      complete=all(h.get("win_probability") is not None for h in rr) and abs(sum(h["win_probability"] for h in rr)-1)<1e-6
+                      available=all(v is not None for v in top) and sum(top)<=1+1e-8
+                      ts=[s for s in special if s.get("selection") and s["selection"]["race_id"]==rid and s["selection"]["horse_id"]==rr[0]["horse_id"]]
+                      roles={s["role"] for s in ts};role="NAP" if "NAP" in roles else "NB" if "NB" in roles else None
+                      r.update(p);r.update(model=LABEL,source_model=p["model"],requested_model=p["model"],runners=runners,backtest=b,december_backtest=b,historical_strike_rate_pct=b["sr_pct"],historical_roi_pct=b["roi_pct"],historical_races=b["n"],selection=dict(horse=rr[0]["horse"],rank=1,kind="RECORDED_PRE_OFF",pre_off_valid=True,published_at=when.isoformat()),selection_status="RESEARCH_ONLY",probability_estimate_status="AVAILABLE" if complete else "TOP_TWO_ONLY" if available else "UNAVAILABLE",nap_nb=role,nap_nb_status="ASSESSED_EXISTING_ROI_POLICIES_ONLY",december_specials=ts,app_published_at=when.isoformat(),published_at=when.isoformat(),source_scoring_run=os.environ["GITHUB_RUN_ID"],source_artifact_id=None,source_prior_scoring_run="48902554350",research_status="retrospective_december_balanced_hybrid",model_parity_verified=False)
+                      z.append(r)
+                  feed.update(model=LABEL,day=DAY,generated_at=when.isoformat(),status="VERIFIED_RANKINGS",publication_status="FULL_VERIFIED",publication_run_id=os.environ["GITHUB_RUN_ID"],source_scoring_run=os.environ["GITHUB_RUN_ID"],source_prior_scoring_run="48902554350",source_artifact_id=None,nap_nb_policies=special,races=sorted([r for r in feed["races"] if r.get("date")!=DAY]+z,key=lambda r:(r.get("date",""),r.get("race_time",""))))
+                  save(dest/path,feed);save(dest/snapshot,dict(feed,races=z))
+                  html=dest/"index.html";s=html.read_text()
+                  a="race.model==='December SR leaders'";b="race?.model==='December SR leaders'"
+                  assert s.count(a)==s.count(b)==1 and "Array.isArray(runner?.december_specials)" not in s
+                  s=s.replace(a,"['December SR leaders','December Balanced hybrid'].includes(race.model)").replace(b,"['December SR leaders','December Balanced hybrid'].includes(race?.model)")
+                  html.write_text(s)
+                  git("config","user.name","github-actions[bot]",cwd=dest);git("config","user.email","41898282+github-actions[bot]@users.noreply.github.com",cwd=dest)
+                  git("add","--",path,snapshot,"index.html",cwd=dest);git("commit","-m","Stage341: publish approved balanced hybrid paper rankings; preserve SR snapshot",cwd=dest)
+                  if S.run(["git","push","origin","HEAD:main"],cwd=dest).returncode:continue
+                  git("fetch","origin","main",cwd=dest);check=json.loads(git("show","origin/main:"+path,cwd=dest))
+                  assert [r for r in check["races"] if r.get("date")==DAY]==z
+                  report.update(publication_status="PUBLISHED",production_changed=True,commit=git("rev-parse","origin/main",cwd=dest),cards_asof=doc["collected_at"])
+                  save(out/"receipt.json",report);print("STAGE341_PUBLISHED",json.dumps(report),flush=True);break
+              finally:S.run(["git","worktree","remove","--force",str(dest)],check=False)
+          else:raise RuntimeError("Publication retries exhausted")
+          PY
+          python -m py_compile "$RUNNER_TEMP/stage341.py" "$RUNNER_TEMP/stage341-publish.py"
+      - name: Install proven dependencies and restore only latest verified candidate
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2
+          mkdir -p stage338-recovered/private
+          d=stage338-recovered
+          run="$REPAIR_RUN_ID"
+          [[ "$run" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and (.path|startswith(".github/workflows/stage337-"))' >/dev/null
+          info=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts" | jq -ce '[.artifacts[]|select(.expired==false and (.name|startswith("stage337-repaired-candidate-")))]|select(length==1)|.[0]')
+          aid=$(jq -er '.id' <<<"$info")
+          sha=$(jq -er '.digest|select(startswith("sha256:"))|ltrimstr("sha256:")' <<<"$info")
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+          curl --fail --location --show-error --retry 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$d/archive.zip" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          echo "$sha  $d/archive.zip" | sha256sum --check
+          unzip -q "$d/archive.zip" -d "$d"; rm "$d/archive.zip"
+          (cd "$d" && sha256sum --check --strict SHA256SUMS)
+          if ! jq -e '.status=="MODEL_DATABASE_VERIFIED" and .score_ready==true and .model_db_matched_fields==483 and .model_db_remaining_fields==0 and .remaining_people_gaps==0' "$d/receipt.json" >/dev/null; then
+            echo "STAGE338_BLOCKED_INCOMPLETE_MODEL_DATABASE"; exit 1
+          fi
+          export GNUPGHOME="$RUNNER_TEMP/stage248-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          cat "$d"/state.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$d/private"
+      - name: Restore original scored rankings and settlement evidence
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage248-gnupg"
+          restore() {
+            local label="$1" aid="$2" run="$3" sha="$4" d="stage338-$1"
+            mkdir -p "$d/private"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+            curl --fail --location --show-error --retry 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$d/archive.zip" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+            echo "$sha  $d/archive.zip" | sha256sum --check
+            unzip -q "$d/archive.zip" -d "$d"
+            rm "$d/archive.zip"
+            (cd "$d" && sha256sum --check --strict SHA256SUMS)
+            gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$d/state.tar.gz.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$d/private"
+          }
+          restore settlement 16555248236 48846207276 0c83bb0e07feba68dbf6df543fd448ebd583d2ccc83604a85db06bb537e575af
+
+          restore sp 16469371377 48673793325 0a3452ebccfc37dd46146b73c6e228b4f58ca2c59772e79df63b60baa1597144
+          restore scored 16586376671 48902554350 82e0a640956398c47817292ba77abb50aeec5ba5aa2647d48245e4dd3beb4777
+      - name: Score only missing Stage35 and calibrate two affected models
+        run: python -u "$RUNNER_TEMP/stage341.py"
+      - name: Publish only if exact current declarations are fresh and all races pre-off
+        run: python -u "$RUNNER_TEMP/stage341-publish.py"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage341-balanced-targeted-${{ github.run_id }}
+          path: stage341-output/
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Clean private evidence
+        if: always()
+        run: rm -rf stage338-recovered stage338-scored stage338-settlement stage338-sp "$RUNNER_TEMP/stage248-gnupg"
