@@ -1,0 +1,160 @@
+name: Stage340 - Balanced December routing research
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage340-balanced-december-research.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage340-balanced-december-research
+  cancel-in-progress: false
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore verified original settlement and taxonomy
+        run: |
+          set -euo pipefail
+          mkdir -p stage340-input stage340-output
+          export GNUPGHOME="$RUNNER_TEMP/stage340-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          restore() {
+            local label="$1" aid="$2" run="$3" sha="$4" d="stage340-input/$1"
+            mkdir -p "$d/private"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+            curl --fail --location --show-error --retry 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$d/archive.zip" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+            echo "$sha  $d/archive.zip" | sha256sum --check
+            unzip -q "$d/archive.zip" -d "$d"
+            rm "$d/archive.zip"
+            (cd "$d" && sha256sum --check --strict SHA256SUMS)
+            gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$d/state.tar.gz.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$d/private"
+          }
+          restore settlement 16555248236 48846207276 0c83bb0e07feba68dbf6df543fd448ebd583d2ccc83604a85db06bb537e575af
+          restore taxonomy 16543067855 48822389261 2899ad0da3a1810ec0d3eca41763a64028d546ecf2cb895887811dcd7768d750
+      - name: Compare eight matched strategies and robustness sensitivity
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/stage340.py" <<'PY'
+          import collections as C, hashlib, json, math, pathlib as P, statistics as S
+          def read(p): return json.loads(P.Path(p).read_text())
+          def sha(p):
+              with p.open("rb") as f: return hashlib.file_digest(f,"sha256").hexdigest()
+          root=P.Path("stage340-input")
+          for d in root.iterdir():
+              r=read(d/("report.json" if (d/"report.json").is_file() else "receipt.json"))
+              assert {p.name:sha(p) for p in (d/"private").iterdir()}==r["files"],d
+          tax=read(root/"taxonomy/private/canonical-race-types.json")
+          rows=read(root/"settlement/private/settled-selections.json")
+          reps=sorted(min(v) for v in read(root/"settlement/private/ranking-equivalence.json"))
+          assert len(tax)==2914 and len(rows)==383486 and len(reps)==75
+          models=C.defaultdict(dict)
+          for r in rows:
+              if r["rank"]!=1: continue
+              m,rid=r["model"],r["race_id"]
+              assert rid not in models[m]
+              assert math.isfinite(r["pnl"]) and r["win"] in (0,1,True,False)
+              models[m][rid]=r
+          assert len(models)==77
+          groups=C.defaultdict(set)
+          pool={"CHASE_RATED_NOVICE":"CHASE_NOVICE_POOLED","CHASE_NOVICE":"CHASE_NOVICE_POOLED","HURDLE_JUVENILE_MAIDEN_HURDLE":"HURDLE_MAIDEN_POOLED","HURDLE_MAIDEN":"HURDLE_MAIDEN_POOLED","HURDLE_RATED_NOVICE":"HURDLE_NOVICE_POOLED","HURDLE_NOVICE":"HURDLE_NOVICE_POOLED"}
+          def category(t): return pool.get(t["canonical_type"],t["canonical_type"])
+          for rid,t in tax.items():
+              groups[(t["canonical_discipline"],category(t))].add(rid)
+          strategies=[("SR",None,0),("ROI",0,None),("V1",2,5),("V2",3,5),("V3",4,5),("V4",5,5),("V5",3,3),("V6",3,7.5)]
+          def metrics(rs):
+              if not rs:return None
+              n=len(rs);wins=[r for r in rs if r["win"]];p=[float(r["pnl"]) for r in rs];wp=sorted((float(r["pnl"]) for r in wins),reverse=True)
+              def trimmed(k):
+                  a=min(k,len(wp))
+                  return 100*(math.fsum(p)-math.fsum(wp[:a]))/(n-a) if n>a else None
+              # When exact chronological off-times are unavailable, do not report a fabricated streak.
+              def timekey(r):
+                  t=tax[r["race_id"]]
+                  for k in ("race_time","off_time","datetime","time"):
+                      v=t.get(k) or r.get(k)
+                      if isinstance(v,str) and ":" in v:return (t["date"],v[-8:] if len(v)==8 else v)
+                  return None
+              tk=[timekey(r) for r in rs]; streak=None
+              if all(tk) and len(set(tk))==len(tk):
+                  run=streak=0
+                  for _,r in sorted(zip(tk,rs),key=lambda x:x[0]):
+                      run=0 if r["win"] else run+1;streak=max(streak,run)
+              return dict(n=n,wins=len(wins),sr_pct=100*len(wins)/n,roi_pct=100*math.fsum(p)/n,profit_units=math.fsum(p),capped_roi_pct=100*math.fsum(min(float(r["pnl"]),20) if r["win"] else float(r["pnl"]) for r in rs)/n,roi_ex_biggest=trimmed(1),roi_ex_top3=trimmed(3),median_winning_net_return=S.median(wp) if wp else None,max_losing_streak=streak)
+          def candidates(ids):
+              eligible=[m for m in reps if len(ids&models[m].keys())>=30 and len(ids&models[m].keys())>=.9*len(ids)]
+              common=set.intersection(ids,*(set(models[m]) for m in eligible)) if eligible else set()
+              if len(common)<30:return [],common
+              # Training metrics are calculated on the identical race IDs for every candidate.
+              return [dict(model=m,**metrics([models[m][rid] for rid in sorted(common)])) for m in eligible],common
+          def choose(cs,w,drop,robust=False):
+              best=max(x["sr_pct"] for x in cs)
+              valid=[x for x in cs if drop is None or best-x["sr_pct"]<=drop+1e-9]
+              roi="capped_roi_pct" if robust else "roi_pct"
+              if w is None: return sorted(valid,key=lambda x:(-x["sr_pct"],-x[roi],x["model"]))[0]
+              return sorted(valid,key=lambda x:(-(w*x["sr_pct"]+x[roi]),-x["sr_pct"],-x[roi],x["model"]))[0]
+          out=P.Path("stage340-output");out.mkdir(exist_ok=True)
+          routes=[];results=[];skips=[];collected=C.defaultdict(list)
+          for fold in ("all","2024","2025","2026"):
+              for (disc,cat),ids in sorted(groups.items()):
+                  prior={r for r in ids if fold=="all" or tax[r]["date"][:4]<fold}
+                  test={r for r in ids if fold=="all" or tax[r]["date"][:4]==fold}
+                  if not test:continue
+                  cs,common=candidates(prior);basis=cat
+                  if not cs:
+                      prior_disc={r for r,t in tax.items() if t["canonical_discipline"]==disc and (fold=="all" or t["date"][:4]<fold)}
+                      cs,common=candidates(prior_disc);basis=disc+"_FALLBACK"
+                  if not cs:
+                      skips.append(dict(fold=fold,discipline=disc,category=cat,test_n=len(test),reason="INSUFFICIENT_PRIOR"));continue
+                  chosen={name:choose(cs,w,drop) for name,w,drop in strategies}
+                  # Capped-return sensitivity variant kept outside the eight primary strategies.
+                  chosen["V2_CAPPED"]=choose(cs,3,5,True)
+                  # Compare on common test races only; never choose using test results.
+                  matched=set.intersection(test,*(set(models[x["model"]]) for x in chosen.values()))
+                  if fold=="all" and basis==cat: matched &= common
+                  if not matched:
+                      skips.append(dict(fold=fold,discipline=disc,category=cat,test_n=len(test),reason="NO_COMMON_TEST"));continue
+                  for name,x in chosen.items():
+                      rs=[models[x["model"]][rid] for rid in sorted(matched)]
+                      rr=dict(fold=fold,discipline=disc,category=cat,strategy=name,model=x["model"],basis=basis,train_n=len(common),train_sr=x["sr_pct"],train_roi=x["roi_pct"],train_capped_roi=x["capped_roi_pct"],target_n=len(test),**metrics(rs))
+                      routes.append(rr)
+                      for k in ((fold,"ALL",name),(fold,disc,name)):
+                          collected[k].extend(rs)
+                      if fold!="all":
+                          for k in (("HOLDOUT","ALL",name),("HOLDOUT",disc,name)):
+                              collected[k].extend(rs)
+                  print("STAGE340_COHORT",json.dumps(dict(fold=fold,discipline=disc,category=cat,basis=basis,train_n=len(common),test_n=len(matched),target_n=len(test),models=len(cs))),flush=True)
+          for (fold,disc,name),rs in sorted(collected.items()):
+              assert len({r["race_id"] for r in rs})==len(rs)
+              target=sum(1 for t in tax.values() if (disc=="ALL" or t["canonical_discipline"]==disc) and (fold=="all" or (fold=="HOLDOUT" and t["date"][:4] in ("2024","2025","2026")) or t["date"][:4]==fold))
+              rr=dict(fold=fold,discipline=disc,strategy=name,target_n=target,**metrics(rs))
+              results.append(rr);print("STAGE340_RESULT",json.dumps(rr),flush=True)
+          for fold,disc,cat in {(r["fold"],r["discipline"],r["category"]) for r in routes}:
+              zz=[r for r in routes if (r["fold"],r["discipline"],r["category"])==(fold,disc,cat)]
+              assert len(zz)==9 and len({r["n"] for r in zz})==1
+          for r in routes:
+              if r["fold"]=="all":print("STAGE340_ROUTE",json.dumps(r),flush=True)
+          report=dict(status="RESEARCH_COMPLETE",source_races=len(tax),source_settled_rows=len(rows),model_variants=len(models),distinct_profiles=len(reps),primary_strategies=8,sensitivity_strategies=1,skips=skips,production_changed=False,note="All-period estimates in-sample; prior-year route selection is retrospective, not prospective because frozen model development can overlap holdout. 2026 source ends Dec 9. Missing common test races excluded for every strategy. Net winner return capped at 20 units; trimmed ROI drops largest winning observations and their stakes. Median winning net return reflects settlement, not necessarily quoted SP.")
+          for name,z in [("summary",results),("routes",routes),("receipt",report)]:
+              (out/(name+".json")).write_text(json.dumps(z,indent=2,allow_nan=False)+"\n")
+          print("STAGE340_RECEIPT",json.dumps(report),flush=True)
+          PY
+          python -m py_compile "$RUNNER_TEMP/stage340.py"
+          python -u "$RUNNER_TEMP/stage340.py"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage340-balanced-research-${{ github.run_id }}
+          path: stage340-output/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Clean private input
+        if: always()
+        run: rm -rf stage340-input "$RUNNER_TEMP/stage340-gnupg"
