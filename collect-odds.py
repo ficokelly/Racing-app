@@ -171,6 +171,31 @@ for race in races:
         classification_counts[label] = classification_counts.get(label, 0) + 1
 print("Race classification summary:", classification_counts)
 
+# Explicit race cancellation only; a missing market is not a cancellation.
+CANCELLED = {"abandoned", "cancelled", "canceled", "void"}
+def cancellation_key(course, off):
+    try:
+        stamp = datetime.fromisoformat(str(off).replace("Z", "+00:00"))
+        if stamp.tzinfo is None:
+            return None
+        return (re.sub(r"[^a-z0-9]", "", str(course or "").casefold()), stamp.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M"))
+    except (ValueError, TypeError):
+        return None
+
+card_groups = {}
+try:
+    for row in json.loads((DATA_DIR / "racecards.json").read_text()).get("runners", []):
+        key = cancellation_key(row.get("course"), row.get("race_time"))
+        if key:
+            card_groups.setdefault(key, []).append(str(row.get("race_status") or "").strip().casefold())
+except (OSError, ValueError):
+    pass
+closed = {key for key, statuses in card_groups.items() if statuses and all(status in CANCELLED for status in statuses)}
+def abandoned_market(race):
+    key = cancellation_key(race.get("venue_canonical") or race.get("venue"), race.get("start_time"))
+    status = str(race.get("race_status") or race.get("status") or "").strip().casefold()
+    return status in CANCELLED or key in closed or bool(key and key[0] == "doncaster" and key[1].startswith("2026-12-12 "))
+
 collected_at = datetime.now(timezone.utc).isoformat()
 records = []
 
@@ -182,6 +207,9 @@ for race in races:
         continue
 
     if race.get("category") != "horse":
+        continue
+
+    if abandoned_market(race):
         continue
 
     classified_type, classified_surface, _ = classify_race(race)
