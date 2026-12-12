@@ -1,0 +1,255 @@
+name: Stage345 - Balanced full-field probability assessment
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage345-full-field-probability.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: stage341-balanced-saturday
+  cancel-in-progress: false
+jobs:
+  assess:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      PYTHONPATH: .:scripts
+      TARGET_DAY: '2026-12-12'
+      RECOVERY_DECLARATION_PHASE: publication
+      RECOVERY_DECLARATION_RECEIPT: stage345-output/racecard-cooldown.json
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Compile assessment adapter
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/stage345.py" <<'PY'
+          import collections as C,datetime as D,hashlib,json,math,os,pathlib as P,subprocess as S
+          import numpy as np
+          from scipy.optimize import minimize_scalar
+          from scripts.rhp_runner_eligibility import active_runner
+          DAY="2026-12-12";RID="rac_32307369640";LABEL="December Balanced hybrid"
+          def read(p):return json.loads(P.Path(p).read_text())
+          def save(p,z):P.Path(p).write_text(json.dumps(z,indent=2,ensure_ascii=False,allow_nan=False)+"\n")
+          def git(*a,cwd=None):return S.check_output(["git",*a],cwd=cwd,text=True).strip()
+          def date(s):return D.datetime.fromisoformat(s.replace("Z","+00:00"))
+          def sha(p):
+              with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          for label in ("settlement","sp"):
+              base=P.Path("stage338-"+label);r=read(base/("receipt.json" if (base/"receipt.json").exists() else "report.json"))
+              assert {p.name:sha(p) for p in (base/"private").iterdir()}==r["files"],label
+          base=P.Path("stage345-341");single=P.Path("stage345-343");out=P.Path("stage345-output");out.mkdir(exist_ok=True)
+          picks=read(base/"race-selections.json");rankings=read(base/"selected-rankings.json")
+          receipt=read(base/"receipt.json");assert len(picks)==47 and receipt["affected"]==10 and receipt["stage35_scored"]==7
+          rr=read(single/"ranking.json");assert len(rr)==5 and rr[0]["horse"]=="Sans Bruit" and rr[1]["horse"]=="Calico"
+          rankings[RID]=rr
+          for p in picks:
+              if p["race_id"]==RID:p.update(field_size=5,rank1=rr[0],rank2=rr[1],independent_rank2_sr_leader=None)
+          special=read(base/"nap-nb.json")
+          # Censored historical likelihood: exact rank 1, exact rank 2, or winner
+          # elsewhere. Do NOT assert individual lower-rank outcome calibration.
+          settled=read("stage338-settlement/private/settled-selections.json")
+          sp=read("stage338-sp/private/settlement-map.json")
+          sizes=C.Counter(r["race_id"] for r in sp);wins=C.Counter(r["race_id"] for r in sp if r["finish"]==1)
+          models={p["model"] for p in picks if any(h.get("win_probability") is None for h in rankings[p["race_id"]])}
+          paired=C.defaultdict(dict)
+          for r in settled:
+              if r["model"] in models and r["rank"] in (1,2):paired[r["model"],r["race_id"]][r["rank"]]=r
+          training=C.defaultdict(list)
+          for (m,rid),p in paired.items():
+              if set(p)!={1,2} or wins[rid]!=1 or sizes[rid]<3:continue
+              a,b=p[1],p[2];assert a["date"]==b["date"] and a["date"]<DAY
+              training[m].append((a["date"],sizes[rid],0 if a["win"] else 1 if b["win"] else 2))
+          def rank_weights(n,decay):
+              x=np.exp(-decay*np.arange(n,dtype=float));return x/x.sum()
+          def loss(records,decay):
+              if not records:return float("inf")
+              groups=C.Counter((n,y) for _,n,y in records);total=0.
+              for (n,y),k in groups.items():
+                  w=rank_weights(n,decay);p=(w[0],w[1],w[2:].sum())[y]
+                  total-=k*math.log(max(1e-12,float(p)))
+              return total/len(records)
+          def fit(records):
+              a=minimize_scalar(lambda d:loss(records,d),bounds=(0.,2.),method="bounded")
+              return float(a.x) if a.success else 0.
+          cal={}
+          for m in sorted(models):
+              records=training[m];dates=sorted({d for d,_,_ in records})
+              assert len(dates)>=5 and len(records)>=90,(m,len(records))
+              cut=dates[max(1,int(.8*len(dates)))];tr=[r for r in records if r[0]<cut];va=[r for r in records if r[0]>=cut]
+              assert len(tr)>=60 and len(va)>=30,(m,len(tr),len(va))
+              d=fit(tr);vl=loss(va,d);bl=loss(va,0.)
+              # If chronological aggregate validation fails, use the conservative
+              # exchangeable conditional remainder instead of a fitted decay.
+              accepted=vl<bl-1e-6
+              cal[m]=dict(training_n=len(tr),validation_n=len(va),validation_aggregate_logloss=vl,uniform_aggregate_logloss=bl,accepted=accepted,decay=fit(records) if accepted else 0.,validation_scope="CENSORED_TOP1_TOP2_OTHER_ONLY")
+              print("STAGE345_CAL",m,json.dumps(cal[m]),flush=True)
+          def tail_alloc(n,mass,cap,decay):
+              # Allocate conditional remainder monotonically by rank, capped at
+              # the second-ranked estimate, preserving both top-two estimates.
+              assert n>=1 and mass>=-1e-10 and cap>=0
+              mass=max(0.,mass);w=np.exp(-decay*np.arange(n,dtype=float))
+              a=np.zeros(n);remaining=mass
+              for i in range(n):
+                  proposed=remaining*w[i]/w[i:].sum()
+                  a[i]=min(cap,proposed);remaining-=a[i]
+              assert abs(remaining)<1e-7,(remaining,mass,cap,n)
+              return a
+          audit=[]
+          for p in picks:
+              rid=p["race_id"];m=p["model"];rr=rankings[rid];n=len(rr)
+              assert n==p["field_size"] and n>=2 and [h["rank"] for h in rr]==list(range(1,n+1))
+              original=[h.get("win_probability") for h in rr]
+              if all(v is not None and math.isfinite(v) and 0<=v<=1 for v in original) and abs(sum(original)-1)<1e-6:
+                  method="ORIGINAL_NATIVE_FULL_FIELD";prob=np.asarray(original,dtype=float)
+              else:
+                  assert n>=3 and m in cal and all(v is not None and math.isfinite(v) and 0<=v<=1 for v in original[:2])
+                  p1,p2=original[:2];mass=1-p1-p2
+                  decay=cal[m]["decay"]
+                  if p1+1e-9>=p2 and mass>=-1e-9 and mass<=p2*(n-2)+1e-9:
+                      prob=np.r_[p1,p2,tail_alloc(n-2,mass,p2,decay)]
+                      method="TOP_TWO_PLUS_CONDITIONAL_RANK_ESTIMATE"
+                  else:
+                      # Incompatible top-two probabilities cannot be preserved together
+                      # with a monotonic normalized field. Use fitted rank-only estimates.
+                      prob=rank_weights(n,decay)
+                      method="FULL_FIELD_RANK_ESTIMATE"
+                  for i,h in enumerate(rr):
+                      h["prior_top_two_win_probability"]=original[i] if i<2 else None
+                      if method=="FULL_FIELD_RANK_ESTIMATE" or i>=2:
+                          h["probability_basis"]="RANK_ESTIMATE_CENSORED_HISTORY" if cal[m]["accepted"] else "RANK_ESTIMATE_UNIFORM_BASELINE"
+              assert np.isfinite(prob).all() and (prob>=0).all() and (prob<=1).all() and abs(float(prob.sum())-1)<1e-6
+              # Native model may have deliberate native ordering independent of probability.
+              if method!="ORIGINAL_NATIVE_FULL_FIELD":assert all(prob[i]+1e-8>=prob[i+1] for i in range(n-1))
+              for h,v in zip(rr,prob):h["win_probability"]=float(v)
+              p.update(rank1=rr[0],rank2=rr[1],probability_method=method)
+              audit.append(dict(race_id=rid,course=p["course"],time=p["race_time"],model=m,field_size=n,method=method,probability_sum=float(prob.sum()),rank1=rr[0],rank2=rr[1]))
+          save(out/"race-selections.json",picks);save(out/"rankings.json",rankings);save(out/"calibration.json",cal);save(out/"probability-audit.json",audit)
+          print("STAGE345_ESTIMATED",json.dumps(dict(races=len(audit),horses=sum(r["field_size"] for r in audit),methods=dict(C.Counter(r["method"] for r in audit)))),flush=True)
+          # Final fresh declarations supplied by collector, verified individually.
+          frozen=json.loads(git("show","1420e61f8c2c0ebd9ebf3e92197cf50438cbfe1a:data/racecards.json"))
+          fresh=read("stage345-fresh-cards.json")
+          keys=("race_id","race_time","course","race_name","type","surface","distance_f","going","race_class","pattern","horse","horse_id","sire","dam","trainer","trainer_id","jockey","jockey_id","age","sex","lbs","draw","ofr","form","last_run","headgear","performance_rating","speed_rating","course_wins","distance_wins","course_distance_wins","last_handicap_winning_mark","course_winner","distance_winner")
+          def group(doc):
+              g=C.defaultdict(dict)
+              for h in doc["runners"]:
+                  if h.get("date")==DAY and active_runner(h):
+                      assert h["horse_id"] not in g[h["race_id"]];g[h["race_id"]][h["horse_id"]]=h
+              return g
+          def sig(g):return {i:{k:h.get(k) for k in keys} for i,h in g.items()}
+          before=group(frozen);before[RID]={h["horse_id"]:h for h in read(single/"field.json")}
+          current=group(fresh)
+          for attempt in range(3):
+              git("fetch","origin","main");dest=P.Path(os.environ["RUNNER_TEMP"])/("stage345-publish-"+str(attempt))
+              S.run(["git","worktree","add","--detach",str(dest),"origin/main"],check=True)
+              try:
+                  path="data/strategy-combined-14d.json";snapshot="data/strategy-december-balanced.json"
+                  feed=read(dest/path);target={r["race_id"]:r for r in feed["races"] if r.get("date")==DAY}
+                  assert set(target)=={p["race_id"] for p in picks} and all(r["model"]==LABEL and str(r.get("source_scoring_run")) in ("48911263534","48912746655") for r in target.values()),"Newer or unexpected assessment; do not overwrite"
+                  doc=read(dest/"data/racecards.json");when=D.datetime.now(D.timezone.utc)
+                  assert 0<=(when-date(fresh["collected_at"])).total_seconds()<3600
+                  # Do not replace newer provider data. Otherwise publish freshly collected cards
+                  # alongside the validated race feed, avoiding inconsistent app runner sets.
+                  if date(doc["collected_at"])>date(fresh["collected_at"]):current=group(doc);carddoc=doc;publish_cards=False
+                  else:current=group(fresh);carddoc=fresh;publish_cards=True
+                  pending=[];z=[]
+                  for p in picks:
+                      rid=p["race_id"];r=dict(target[rid]);rr=rankings[rid];b=p["backtest"];a=before[rid];c=current.get(rid,{})
+                      if sig(a)!=sig(c) or date(p["race_time"])<=when:
+                          pending.append(rid)
+                          r.update(selection=None,rank1=None,rank2=None,runners=[],selection_status="ASSESSMENT_PENDING",reason="Current declarations differ from saved scoring field or race started; reassessment required",probability_estimate_status="UNAVAILABLE",nap_nb=None,december_specials=[],nap_nb_status="STALE_FIELD",declaration_validation="DECLARATIONS_CHANGED" if date(p["race_time"])>when else "OFF_BEFORE_APP_PUBLICATION")
+                          z.append(r);continue
+                      assert set(c)=={h["horse_id"] for h in rr}
+                      runners=[]
+                      for h in rr:
+                          x=c[h["horse_id"]];v=h["win_probability"]
+                          runners.append(dict(h,source_model=p["model"],estimated_win_probability=v,estimated_win_pct=100*v,research_score=h.get("score"),trainer=x.get("trainer"),jockey=x.get("jockey"),age=x.get("age"),draw=x.get("draw"),official_rating=x.get("ofr"),weight=x.get("lbs"),preoff_form=x.get("form"),december_specials=[]))
+                      # Retain previously qualified paper tips only where the original
+                      # top-two probabilities were preserved, and ensure rank 1 only.
+                      ts=[s for s in special if s.get("selection") and s["selection"]["race_id"]==rid and s["selection"]["horse_id"]==rr[0]["horse_id"] and p["probability_method"]!="FULL_FIELD_RANK_ESTIMATE"]
+                      roles={s["role"] for s in ts};role="NAP" if "NAP" in roles else "NB" if "NB" in roles else None
+                      r.update(p);r.update(model=LABEL,source_model=p["model"],requested_model=p["model"],runners=runners,backtest=b,december_backtest=b,historical_strike_rate_pct=b["sr_pct"],historical_roi_pct=b["roi_pct"],historical_races=b["n"],selection=dict(horse=rr[0]["horse"],rank=1,kind="RECORDED_PRE_OFF",pre_off_valid=True,published_at=when.isoformat()),selection_status="RESEARCH_ONLY",reason=None,probability_estimate_status="AVAILABLE",probability_method=p["probability_method"],probability_validation_scope="NATIVE_FULL_FIELD" if p["probability_method"]=="ORIGINAL_NATIVE_FULL_FIELD" else "TOP_TWO_AND_OTHER_AGGREGATE_ONLY; LOWER_RANKS_ESTIMATED",nap_nb=role,nap_nb_status="EXISTING_ROI_POLICIES_ONLY",december_specials=ts,alternate_status="APPLIED",declaration_validation="MATCHED",archived_paper_snapshot=False,removed_horse_ids=[],added_horse_ids=[],source_prior_scoring_run=r.get("source_scoring_run"),source_scoring_run="48912746655" if rid==RID else "48911263534",source_artifact_id=16589149202 if rid==RID else 16587949528,probability_run_id=os.environ["GITHUB_RUN_ID"],app_published_at=when.isoformat(),published_at=when.isoformat(),model_parity_verified=False)
+                      z.append(r)
+                  newids=sorted(set(current)-set(target));pending+=newids
+                  assert len(z)-sum(r["selection_status"]=="ASSESSMENT_PENDING" for r in z)>0
+                  feed.update(model=LABEL,day=DAY,generated_at=when.isoformat(),publication_status="PARTIAL_VERIFIED" if pending else "FULL_VERIFIED",pending_race_ids=pending,publication_run_id=os.environ["GITHUB_RUN_ID"],probability_run_id=os.environ["GITHUB_RUN_ID"],probability_validation_scope="Native or explicitly labelled rank-based estimates; lower ranks not independently calibrated",nap_nb_policies=[s for r in z for s in r.get("december_specials",[])],races=sorted([r for r in feed["races"] if r.get("date")!=DAY]+z,key=lambda r:(r.get("date",""),r.get("race_time",""))))
+                  save(dest/path,feed);save(dest/snapshot,dict(feed,races=z))
+                  # Fresh cards are real collector output, not synthetic timestamps.
+                  if publish_cards:save(dest/"data/racecards.json",carddoc)
+                  for r in z:
+                      if r["selection_status"]=="ASSESSMENT_PENDING":continue
+                      assert len(r["runners"])==r["field_size"] and abs(sum(h["estimated_win_probability"] for h in r["runners"])-1)<1e-6
+                  git("config","user.name","github-actions[bot]",cwd=dest);git("config","user.email","41898282+github-actions[bot]@users.noreply.github.com",cwd=dest)
+                  git("add","--",path,snapshot,"data/racecards.json",cwd=dest);git("commit","-m","Stage345: publish full-field probability estimates with explicit rank-based methodology and current declarations",cwd=dest)
+                  if S.run(["git","push","origin","HEAD:main"],cwd=dest).returncode:continue
+                  git("fetch","origin","main",cwd=dest);check=json.loads(git("show","origin/main:"+path,cwd=dest))
+                  assert [r for r in check["races"] if r.get("date")==DAY]==sorted(z,key=lambda r:(r.get("date",""),r.get("race_time","")))
+                  valid=[r for r in z if r["selection_status"]!="ASSESSMENT_PENDING"]
+                  report=dict(status="PUBLISHED" if not pending else "PARTIAL_PUBLISHED",date=DAY,races=len(valid),horses=sum(len(r["runners"]) for r in valid),pending=pending,methods=dict(C.Counter(r["probability_method"] for r in valid)),rankings_changed=0,commit=git("rev-parse","origin/main",cwd=dest),cards_asof=carddoc["collected_at"])
+                  save(out/"receipt.json",report);print("STAGE345_PUBLISHED",json.dumps(report),flush=True);break
+              finally:S.run(["git","worktree","remove","--force",str(dest)],check=False)
+          else:raise RuntimeError("Publication retries exhausted")
+          PY
+          python -m py_compile "$RUNNER_TEMP/stage345.py"
+          pip install numpy==2.2.6 scipy==1.15.3
+      - name: Restore exact verified scoring outputs
+        run: |
+          set -euo pipefail
+          fetch() {
+            local label="$1" aid="$2" run="$3" sha="$4" d="stage345-$1"
+            mkdir -p "$d"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+            curl --fail --location --show-error --retry 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$d/archive.zip" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+            echo "$sha  $d/archive.zip" | sha256sum --check
+            unzip -q "$d/archive.zip" -d "$d"; rm "$d/archive.zip"
+          }
+          fetch 341 16587949528 48911263534 3d36a2c5649bb00636cc1502a43656956cd0cdbd69ed814894a5be52217d2972
+          fetch 343 16589149202 48912746655 2bdd46d90c38e3e650338de167cfa1bebcb30e8f05e41559f2b9d25831dceca4
+      - name: Restore historical top-two settlement evidence
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage345-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          restore() {
+            local label="$1" aid="$2" run="$3" sha="$4" d="stage338-$1"
+            mkdir -p "$d/private"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+            curl --fail --location --show-error --retry 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$d/archive.zip" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+            echo "$sha  $d/archive.zip" | sha256sum --check
+            unzip -q "$d/archive.zip" -d "$d"
+            rm "$d/archive.zip"
+            (cd "$d" && sha256sum --check --strict SHA256SUMS)
+            gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$d/state.tar.gz.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$d/private"
+          }
+          restore settlement 16555248236 48846207276 0c83bb0e07feba68dbf6df543fd448ebd583d2ccc83604a85db06bb537e575af
+
+          restore sp 16469371377 48673793325 0a3452ebccfc37dd46146b73c6e228b4f58ca2c59772e79df63b60baa1597144
+      - name: Obtain fresh declarations once
+        env:
+          RACING_API_USERNAME: ${{ secrets.RACING_API_USERNAME }}
+          RACING_API_PASSWORD: ${{ secrets.RACING_API_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mkdir -p stage345-output
+          python collect-racecards.py
+          cp data/racecards.json stage345-fresh-cards.json
+          git restore -- data/racecards.json data/racecards-archive.json
+      - name: Recompute and validate probability estimates for every field
+        run: python -u "$RUNNER_TEMP/stage345.py"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage345-full-field-${{ github.run_id }}
+          path: stage345-output/
+          if-no-files-found: warn
+      - name: Clean private evidence
+        if: always()
+        run: rm -rf stage338-settlement stage338-sp "$RUNNER_TEMP/stage345-gnupg"
