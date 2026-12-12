@@ -1,0 +1,106 @@
+name: Stage344 - Fresh declaration check and Cheltenham publication only
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage344-cheltenham-publication-only.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: stage341-balanced-saturday
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONPATH: .:scripts
+      TARGET_DAY: '2026-12-12'
+      RECOVERY_DECLARATION_PHASE: publication
+      RECOVERY_DECLARATION_RECEIPT: stage343-output/racecard-cooldown.json
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore successful scoring from Stage343
+        run: |
+          set -euo pipefail
+          mkdir -p stage343-output
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/16589149202" | jq -e '.expired==false and .digest=="sha256:2bdd46d90c38e3e650338de167cfa1bebcb30e8f05e41559f2b9d25831dceca4" and .workflow_run.id==48912746655' >/dev/null
+          curl --fail --location --show-error --retry 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$RUNNER_TEMP/stage343.zip" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/16589149202/zip"
+          echo "2bdd46d90c38e3e650338de167cfa1bebcb30e8f05e41559f2b9d25831dceca4  $RUNNER_TEMP/stage343.zip" | sha256sum --check
+          unzip -q "$RUNNER_TEMP/stage343.zip" -d stage343-output
+          jq -e 'length==5 and .[0].horse=="Sans Bruit" and .[1].horse=="Calico"' stage343-output/ranking.json >/dev/null
+      - name: Refresh declarations once with existing collector
+        env:
+          RACING_API_USERNAME: ${{ secrets.RACING_API_USERNAME }}
+          RACING_API_PASSWORD: ${{ secrets.RACING_API_PASSWORD }}
+        run: |
+          set -euo pipefail
+          python collect-racecards.py
+          cp data/racecards.json stage344-fresh-cards.json
+          git restore -- data/racecards.json data/racecards-archive.json
+      - name: Publish only the validated saved assessment
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/stage344.py" <<'PY'
+          import datetime as D,json,math,os,pathlib as P,subprocess as S
+          from scripts.rhp_runner_eligibility import active_runner
+          RID="rac_32307369640";DAY="2026-12-12";MODEL="STAGE99_E_BALANCED_NH_REPLAY"
+          out=P.Path("stage343-output")
+          def read(p):return json.loads(P.Path(p).read_text())
+          def save(p,z):P.Path(p).write_text(json.dumps(z,indent=2,ensure_ascii=False,allow_nan=False)+"\n")
+          def git(*a,cwd=None):return S.check_output(["git",*a],cwd=cwd,text=True).strip()
+          def date(s):return D.datetime.fromisoformat(s.replace("Z","+00:00"))
+          rr=read(out/"ranking.json")
+          keys=("race_id","race_time","course","race_name","type","surface","distance_f","going","race_class","pattern","horse","horse_id","sire","dam","trainer","trainer_id","jockey","jockey_id","age","sex","lbs","draw","ofr","form","last_run","headgear","performance_rating","speed_rating","course_wins","distance_wins","course_distance_wins","last_handicap_winning_mark","course_winner","distance_winner")
+          def field(doc):return {h["horse_id"]:h for h in doc["runners"] if h.get("date")==DAY and h.get("race_id")==RID and active_runner(h)}
+          def sig(g):return {i:{k:h.get(k) for k in keys} for i,h in g.items()}
+          before={h["horse_id"]:h for h in read(out/"field.json")}
+          fresh=read("stage344-fresh-cards.json")
+          assert sig(before)==sig(field(fresh)),"Fresh provider field differs from scored field: reassessment needed"
+          assert set(before)=={h["horse_id"] for h in rr} and len(rr)==5
+          for attempt in range(3):
+              git("fetch","origin","main");dest=P.Path(os.environ["RUNNER_TEMP"])/("stage343-publish-"+str(attempt))
+              S.run(["git","worktree","add","--detach",str(dest),"origin/main"],check=True)
+              try:
+                  path="data/strategy-combined-14d.json";snapshot="data/strategy-december-balanced.json"
+                  feed=read(dest/path)
+                  r=next(z for z in feed["races"] if z.get("race_id")==RID and z.get("date")==DAY)
+                  assert r["model"]=="December Balanced hybrid" and r["selection_status"]=="ASSESSMENT_PENDING" and r["source_model"]==MODEL,"Balanced publication not ready or newer race assessment exists"
+                  doc=read(dest/"data/racecards.json");when=D.datetime.now(D.timezone.utc)
+                  age=(when-date(fresh["collected_at"])).total_seconds()
+                  assert 0<=age<3600 and date(r["race_time"])>when and sig(before)==sig(field(doc))==sig(field(fresh)),"Fresh declarations or app field changed; do not publish"
+                  runners=[]
+                  for h in rr:
+                      c=before[h["horse_id"]];prob=h.get("win_probability")
+                      assert prob is None or math.isfinite(prob) and 0<=prob<=1
+                      runners.append(dict(h,source_model=MODEL,estimated_win_probability=prob,estimated_win_pct=None if prob is None else 100*prob,research_score=h.get("score"),trainer=c.get("trainer"),jockey=c.get("jockey"),age=c.get("age"),draw=c.get("draw"),official_rating=c.get("ofr"),weight=c.get("lbs"),preoff_form=c.get("form"),december_specials=[]))
+                  assert sum(h["win_probability"] for h in rr[:2])<=1+1e-8
+                  r.update(rank1=rr[0],rank2=rr[1],field_size=len(rr),runners=runners,selection=dict(horse=rr[0]["horse"],rank=1,kind="RECORDED_PRE_OFF",pre_off_valid=True,published_at=when.isoformat()),selection_status="RESEARCH_ONLY",reason=None,probability_estimate_status="TOP_TWO_ONLY",nap_nb=None,nap_nb_status="NO_MATCHING_ROI_POLICY",december_specials=[],alternate_status="APPLIED",declaration_validation="MATCHED",archived_paper_snapshot=False,removed_horse_ids=[],added_horse_ids=[],source_scoring_run="48912746655",source_artifact_id=16589149202,source_prior_scoring_run="48911263534",app_published_at=when.isoformat(),published_at=when.isoformat(),independent_rank2_sr_leader=None)
+                  pending=[z["race_id"] for z in feed["races"] if z.get("date")==DAY and z.get("selection_status")=="ASSESSMENT_PENDING"]
+                  feed.update(pending_race_ids=pending,publication_status="PARTIAL_VERIFIED" if pending else "FULL_VERIFIED",generated_at=when.isoformat(),publication_run_id=os.environ["GITHUB_RUN_ID"])
+                  save(dest/path,feed);save(dest/snapshot,dict(feed,races=[z for z in feed["races"] if z.get("date")==DAY]))
+                  git("config","user.name","github-actions[bot]",cwd=dest);git("config","user.email","41898282+github-actions[bot]@users.noreply.github.com",cwd=dest)
+                  git("add","--",path,snapshot,cwd=dest);git("commit","-m","Stage344: publish saved Cheltenham reassessment after fresh provider field verification",cwd=dest)
+                  if S.run(["git","push","origin","HEAD:main"],cwd=dest).returncode:continue
+                  git("fetch","origin","main",cwd=dest);check=json.loads(git("show","origin/main:"+path,cwd=dest))
+                  assert next(z for z in check["races"] if z.get("race_id")==RID and z.get("date")==DAY)==r
+                  report=dict(status="PUBLISHED",race_id=RID,rank1=rr[0],rank2=rr[1],pending=pending,commit=git("rev-parse","origin/main",cwd=dest))
+                  save(out/"receipt.json",report);print("STAGE344_PUBLISHED",json.dumps(report),flush=True);break
+              finally:S.run(["git","worktree","remove","--force",str(dest)],check=False)
+          else:raise RuntimeError("Publication retries exhausted")
+          PY
+          python -m py_compile "$RUNNER_TEMP/stage344.py"
+          python -u "$RUNNER_TEMP/stage344.py"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage344-publication-${{ github.run_id }}
+          path: stage343-output/
+          if-no-files-found: warn
