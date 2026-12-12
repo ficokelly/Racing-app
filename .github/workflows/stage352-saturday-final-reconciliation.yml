@@ -1,0 +1,231 @@
+name: Stage352 Saturday - final results reconciliation
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage352-saturday-final-reconciliation.yml']
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: stage352-sunday-external-reconciliation
+  cancel-in-progress: false
+jobs:
+  reconcile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      RACING_API_USERNAME: ${{ secrets.RACING_API_USERNAME }}
+      RACING_API_PASSWORD: ${{ secrets.RACING_API_PASSWORD }}
+      PUNTERSEDGE_API_KEY: ${{ secrets.PUNTERSEDGE_API_KEY }}
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      TARGET_DAY: '2026-12-13'
+      ASKED_DATE: '2026-12-13'
+      RESULT_DAY: '2026-12-12'
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore exact Stage351 candidate once
+        run: |
+          set -euo pipefail
+          mkdir -p stage352-input stage352-output
+          export GNUPGHOME="$RUNNER_TEMP/stage352-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          aid=16626219921;run=48998115771;sha=3f353d6f9b341c374f4fad1424d16e3a3c478d6f17b501a3c79a9f769569a1f7
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+          curl --fail --location --show-error --retry 2 --connect-timeout 15 --max-time 1200 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output stage352-input/archive.zip "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          echo "$sha  stage352-input/archive.zip" | sha256sum --check
+          unzip -q stage352-input/archive.zip -d stage352-input
+          rm stage352-input/archive.zip
+          (cd stage352-input && sha256sum --check --strict SHA256SUMS)
+          cat stage352-input/state.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz
+          rm stage352-input/state.tar.gz.gpg.part-*
+          python -m pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7' 'beautifulsoup4>=4.12,<5'
+      - name: Reconcile verified final fields and preserve prior history
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import collections as C,copy,datetime as D,json,os,pathlib as P,sqlite3,subprocess
+          from scripts import stage248_form_hpr as R,stage248_incremental_results as J,stage203c_consolidated_history as V
+          T=R.T;T.VIEWS=("shared",)
+          day=R.PREV;assert day=="2026-12-12" and R.TARGET=="2026-12-13"
+          db=R.DB/"shared/candidate.sqlite";ref=R.DB/"shared/candidate-reference.csv"
+          m=T.read(R.DB/"manifest.json");prior=T.read(P.Path("stage352-input/summary.json"))
+          assert prior["remaining_gaps"]==0 and prior["active_runners"]==286 and prior["historical_through"]=="2026-12-11"
+          assert T.sha(db)==m["views"]["shared"]["database_sha256"] and T.sha(ref)==m["views"]["shared"]["reference_sha256"]
+          def pinned(commit,file):
+              return json.loads(subprocess.check_output(["git","show",commit+":"+file],text=True))
+          def ck(s):return J.course(s)
+          def slot(r):
+              t=J.moment(r.get("off_dt") or r.get("race_time"))
+              return ck(r["course"]),t.strftime("%H:%M")
+          original=J.rows_from(pinned("1420e61f8c2c0ebd9ebf3e92197cf50438cbfe1a","data/racecards.json"))
+          pinnedgroups=J.census(day,[],[],original)
+          ids={rid for rid,g in pinnedgroups.items() if ck(g[0]["course"])!="doncaster"}
+          assert len(ids)==40
+          fresh=J.rows_from(J.read(J.DATA/"racecards.json",{})); archive=J.rows_from(J.read(J.DATA/"racecards-archive.json",{}))
+          groups={rid:g for rid,g in J.census(day,original,archive,fresh).items() if rid in ids}
+          assert set(groups)==ids
+          bykey={slot(g[0]):rid for rid,g in groups.items()};assert len(bykey)==40
+          baseline=[r for r in pinned("75ae4ba1236d896cfefcf24518babd4cf07c3cb5","data/race-results.json")["races"] if r.get("date")==day and r.get("status")=="final" and ck(r["course"])!="doncaster"]
+          assert len(baseline)==37
+          results={slot(r):copy.deepcopy(r) for r in baseline};assert len(results)==37
+          actions=[];held=[];errors=[]
+          def note(kind,**x):actions.append({"kind":kind,**x})
+          chel="https://www.horseracing.net/results/cheltenham/12-12-26"
+          patches=[
+          ("Cheltenham","12:40","PU","Bill Joyce",chel),
+          ("Cheltenham","13:15","UR","Mighty Fleur",chel),
+          ("Cheltenham","13:15","PU","Lady Tadita|Bobbi's Beauty",chel),
+          ("Cheltenham","13:50","PU","Twinjets",chel),
+          ("Cheltenham","14:25","F","Matterhorn",chel),
+          ("Cheltenham","15:00","F","Hitintheheadlines",chel),
+          ("Fairyhouse","11:30","F","Arcadian Emperor","https://stadiro.com/horse-racing/fairyhouse/2026-12-12/1130/"),
+          ("Fairyhouse","13:05","F","Frontier Rose","https://www.sportinglife.com/racing/results/2026-12-12/fairyhouse/953218/william-hill-challenge-series-handicap-hurdle-0-100"),
+          ("Fairyhouse","13:37","PU","Clifton Hill|Inthelineoffire|Life Goes On|Miracle Mile|The Goose's Acre|Water Mill|Glendaars Fortune|Risen Tide|Easter Snow|Miss Corlay","https://www.irishracing.com/raceresults/Sat-12th-Dec-2026/Fairyhouse/1337"),
+          ("Fairyhouse","14:10","PU","Juke Box Rock|Santa Paula","https://www.racingtv.com/results/2026-12-12/fairyhouse/1410"),
+          ("Fairyhouse","14:47","PU","Booklight|Chosen Diamond|G N Jefferson|Fairy Meadow|Madame Masque|Glendaars Crystal","https://www.sportinglife.com/racing/results/2026-12-12/fairyhouse/953221/william-hill-challenge-series-handicap-hurdle-0-100-div-2"),
+          ("Lingfield","11:40","PU","Sopran Thor|Getaway Tothe Wood","https://racingbrief.com/results/2026-12-12/lingfield/11-40"),
+          ("Lingfield","12:12","PU","Le Lempriere","https://racingbrief.com/results/2026-12-12/lingfield/12-12"),
+          ("Lingfield","13:22","PU","Ventara|Josh Central|T R Five|Lakeview Lass","https://www.sportinglife.com/racing/results/2026-12-12/lingfield/953090/download-the-at-the-races-app-novices-limited-handicap-hurdle"),
+          ("Lingfield","13:57","PU","Classic Anthem","https://www.sportinglife.com/racing/results/2026-12-12/lingfield/953091/tenerife-weather-forum-handicap-chase-gbb-race"),
+          ("Lingfield","14:32","F","No Tackle","https://www.sportinglife.com/racing/results/2026-12-12/lingfield/953092/elevation-scaffold-group-handicap-hurdle"),
+          ("Lingfield","15:05","UR","Thorgath|Risk It All","https://betsandhorses.co.uk/results/lingfield/2026-12-12/3-05/")]
+          for co,t,st,names,url in patches:
+              key=(ck(co),t);r=results.get(key)
+              if not r:
+                  held.append({"slot":key,"reason":"PATCH_FIELD_MISSING","source":url});continue
+              for name in names.split("|"):
+                  hits=[h for h in r["runners"] if J.horse(h["horse"])==J.horse(name)]
+                  if len(hits)!=1 or J.outcome(hits[0])[0] not in ("UNKNOWN",st):
+                      held.append({"slot":key,"horse":name,"reason":"PATCH_IDENTITY_OR_OUTCOME_CONFLICT","source":url});continue
+                  hits[0].update(position=None,status=st)
+                  hits[0]["outcome_evidence"]=url
+                  note("external_terminal",slot=key,horse=name,status=st,source=url)
+          late=[
+          ("Wolverhampton","18:30","https://www.sportinglife.com/racing/results/2026-12-12/wolverhampton/953566/arc-all-weather-bonus-is-back-handicap","",[
+          "Palliser|A Watson|L Morris|3/1","Anton Mauve|K Frost|Paddy Bradley|12/1","Ubetterseethis|R Burdon|Alexandra Egan (5)|10/3","Q T Pie|Tom Dascombe|William Carson|22/1","Credit Forgedd It|A W Carroll|Jack Doughty|9/2","Aerial Silk|Oli Rix|Jonny Peate|10/3","Zipwire|J S Moore|S C Cronin (3)|14/1","Akrivos|Ian Williams|Tyler Heard|22/1","Amber Hamur|E Bethell|Jason Watson|20/1"]),
+          ("Newcastle","18:45","https://www.sportinglife.com/racing/results/2026-12-12/newcastle/953063/midnite-built-for-2026-not-2006-handicap","Fifty Nifty",[
+          "Saffron Dandy|R Hannon|Joe Leavy|50/1","Zain Primus|J Butler|R Havlin|7/2","Beale Street|B Smart|P Mulrennan|4/1","Yes I'm Mali|D O'Meara|Mark Winn|17/2","Grand Traverse|G A Harker|Shane Gray|9/1","Hunky Dory|Miss L A Perratt|Tom Kiely-Marshall (3)|12/1","Juan Les Pins|M Appleby|Jason Hart|11/2","Diligent Resdev|M & D Easterby|Joanna Mason|4/1","Wicket Keeper|A Brittain|Ethan Tindall (5)|8/1"]),
+          ("Newcastle","19:15","https://www.sportinglife.com/racing/results/2026-12-12/newcastle/953064/awc-finals-day-at-newcastle-hands-and-heels-apprentice-handicap","",[
+          "Asian Journey|S England|Joe Bradnam|3/1","Enola Grey|G Tutty|Oliver Hoodless (3)|7/1","Signcastle City|R Hannon|Ben Pollard (3)|10/3","Tasever|P Morris|Hope Regan (3)|6/1","Ardaddy|M Appleby|Jude Maher (5)|18/1","Be Frank|Ian Williams|James Glennon (5)|11/2","Archangel Josepi|K Scott|Cara Tuke|16/1","Sanafi Zabeel|J S Goldie|Isobelle Chalmers|14/1","Supreme Dancer|R A Fahey|Molly Keegan-Price (3)|12/1"])]
+          for co,t,url,nr,lines in late:
+              rr=[]
+              for i,line in enumerate(lines,1):
+                  name,tr,jk,sp=line.split("|")
+                  rr.append(dict(horse=name,trainer=tr,jockey=jk,position=i,status="ran",sp=sp,person_evidence={"trainer":url,"jockey":url}))
+              if nr:rr.append(dict(horse=nr,position=None,status="NR"))
+              key=(ck(co),t);assert key not in results
+              results[key]=dict(date=day,course=co,off_dt=day+"T"+t+":00+00:00",status="final",runners=rr,source=url,region="GB")
+              note("external_final_field",slot=key,starters=len(lines),source=url)
+          assert len(results)==40 and set(results)==set(bykey)
+          now=D.datetime.now(D.timezone.utc)
+          # Only documented result APIs. Do not retry denied endpoints or scrape publisher pages.
+          provider=[]
+          try:provider+=J.official_today_results(day,groups,now,errors)
+          except Exception as e:errors.append("OFFICIAL_"+type(e).__name__)
+          key=os.getenv("PUNTERSEDGE_API_KEY","")
+          if key:
+              for qday in (day,R.TARGET):
+                  try:
+                      raw,err=J.PE.get_date(key,qday)
+                      if err:
+                          errors.append(err)
+                          if err in ("HTTP_401","HTTP_402","HTTP_403","HTTP_406","HTTP_429"):break
+                          continue
+                      for z in raw:
+                          if isinstance(z,dict):
+                              q=J.provider_result(z)
+                              if q and q["date"]==day:provider.append(q)
+                  except Exception as e:
+                      errors.append("PROVIDER_"+type(e).__name__);break
+          else:errors.append("NO_PUNTERSEDGE_CREDENTIAL")
+          accepted=[];outcome_ok=0;matched=0
+          for k,r in sorted(results.items()):
+              rid=bykey[k];g=groups[rid];h0=g[0]
+              declared={J.horse(h["horse"]):h for h in g}
+              v=J.validate(r,g,now)
+              if v:
+                  held.append(dict(slot=k,race_id=rid,reason=v,missing=sorted(set(declared)-{J.horse(h["horse"]) for h in r["runners"]})))
+                  continue
+              outcome_ok+=1
+              comparable=[]
+              for q in provider:
+                  if ck(q["course"])!=k[0]:continue
+                  if J.validate(q,g,now) is not None:continue
+                  comparable.append(q)
+              if any(J.signature(q)!=J.signature(r) for q in comparable):
+                  held.append(dict(slot=k,race_id=rid,reason="PROVIDER_OUTCOME_CONFLICT"));continue
+              same=[q for q in comparable if J.signature(q)==J.signature(r)]
+              same.sort(key=lambda q:("authenticated" in q.get("source",""),sum(bool(h.get("trainer") and h.get("jockey")) for h in q["runners"])),reverse=True)
+              byprovider=[{J.horse(h["horse"]):h for h in q["runners"]} for q in same]
+              merged=[];missing=[]
+              for h in r["runners"]:
+                  st,pos=J.outcome(h)
+                  if st=="NR":continue
+                  n=J.horse(h["horse"]);c=declared[n]
+                  row={**{f:c.get(f) for f in ("horse_id","sire","dam","age","sex","draw","ofr","lbs")},**h,"horse":c["horse"],"horse_id":c["horse_id"],"sire":c.get("sire"),"dam":c.get("dam"),"position":pos,"status":"ran" if pos is not None else st}
+                  for f in ("trainer","jockey","sp","overall_beaten","comment"):
+                      vals=[(b[n][f],q.get("source")) for b,q in zip(byprovider,same) if n in b and b[n].get(f) not in (None,"")]
+                      if vals:
+                          # Official exact-ID result, then documented provider. Manual source is retained in result ledger.
+                          row[f]=vals[0][0]
+                          if f in ("trainer","jockey"):row.setdefault("person_evidence",{})[f]=vals[0][1]
+                  if not row.get("trainer") or not row.get("jockey") or not row.get("sire") or not row.get("dam"):
+                      missing.append(c["horse"])
+                  merged.append(row)
+              if missing:
+                  held.append(dict(slot=k,race_id=rid,reason="MISSING_VERIFIED_PERSON_OR_PEDIGREE",horses=missing));continue
+              going=h0.get("going") or {"cheltenham":"Good","lingfield":"Good To Soft","newcastle":"Standard","wolverhampton":"Standard"}.get(k[0])
+              rich={**r,"race_id":rid,"course":h0["course"],"race_name":h0["race_name"],"type":h0["type"],"surface":h0["surface"],"dist_f":h0["distance_f"],"going":going,"race_class":h0.get("race_class"),"field_size":len(merged),"runners":merged}
+              data,why=V.build_archive(rich,{}, {})
+              if not data or not T.valid_field(data):
+                  held.append(dict(slot=k,race_id=rid,reason="BUILD_FIELD_"+str(why)));continue
+              try:
+                  status=T.merge_field(db,ref,data)
+                  with sqlite3.connect(db) as con:
+                      full=T.get_full(con,data[0][0])
+                  if not full or {tuple(x[2:]) for x in full[1]}!={tuple(x[2:]) for x in data[1]}:
+                      held.append(dict(slot=k,race_id=rid,reason="EXACT_DB_READBACK_NOT_MATCHED",merge_status=status));continue
+                  matched+=1;accepted.append(rich)
+                  note("database_field",slot=k,race_id=rid,starters=len(merged),status=status,provider_sources=[q.get("source") for q in same])
+              except Exception as e:
+                  held.append(dict(slot=k,race_id=rid,reason="MERGE_EXCEPTION",error=type(e).__name__+":"+str(e)[:200]))
+          with sqlite3.connect(db) as c:
+              assert c.execute("pragma quick_check").fetchone()==("ok",) and not c.execute("pragma foreign_key_check").fetchone()
+              last,n=c.execute("select max(race_date),count(*) from historical_races").fetchone();assert last<R.TARGET
+          complete=matched==40 and not held
+          report={"target":R.TARGET,"result_day":day,"expected_races":40,"saved_final_fields":37,"external_final_fields":3,"terminal_corrections":sum(x["kind"]=="external_terminal" for x in actions),"validated_outcome_fields":outcome_ok,"database_exact_fields":matched,"remaining_fields":40-matched,"held":held,"provider_errors":errors,"historical_through":last,"historical_races":n,"previous_historical_coverage":100.0,"saturday_results":"COMPLETE" if complete else "PENDING_FINAL_RECONCILIATION","score_ready":False,"production_changed":False}
+          T.dump(R.OUT/"stage352-saturday-result-ledger.json",{"results":list(results.values()),"accepted":accepted,"actions":actions,"held":held})
+          T.dump("stage352-output/summary.json",report);T.dump("stage352-output/actions.json",actions);T.dump("stage352-output/remaining.json",held)
+          m["views"]["shared"].update({"through":last,"races":n,"database_sha256":T.sha(db),"reference_sha256":T.sha(ref)})
+          m["score_ready"]=False;T.dump(R.DB/"manifest.json",m)
+          print("STAGE352_SUMMARY",json.dumps(report),flush=True)
+          PY
+      - name: Preserve checkpoint
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage352-gnupg"
+          tar -cf - stage239-work/restored stage239-output | gzip -1 | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 3<<<"$HISTORY_BACKUP_PASSPHRASE" | split -b 256M -d -a 3 - stage352-output/state.tar.gz.gpg.part-
+          (cd stage352-output && sha256sum summary.json actions.json remaining.json state.tar.gz.gpg.part-* > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage352-saturday-reconciled-${{ github.run_id }}
+          path: stage352-output/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Clean private files
+        if: always()
+        run: rm -rf stage352-input stage239-work stage239-output "$RUNNER_TEMP/stage352-gnupg"
