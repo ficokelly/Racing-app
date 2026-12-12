@@ -60,6 +60,11 @@ for day in ("today", "tomorrow"):
             if race.get("region") not in ("GB", "IRE"):
                 continue
             metadata = {field: race.get(field) for field in RACE_FIELDS}
+            # Preserve an externally confirmed abandonment even when the API is stale.
+            if str(race.get("date"))[:10] == "2026-12-12" and str(race.get("course") or "").strip().casefold() == "doncaster":
+                metadata["race_status"] = "abandoned"
+            elif str(race.get("race_status") or race.get("status") or "").strip().casefold() in {"abandoned", "cancelled", "canceled", "void"}:
+                metadata["race_status"] = "abandoned"
             for runner in race.get("runners", []):
                 item = {
                     "date": race.get("date"),
