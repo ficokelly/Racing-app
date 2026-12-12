@@ -22,12 +22,17 @@ def sp(s):
  except (ValueError,TypeError,ZeroDivisionError):return None
 def nr(h):return norm(h.get('status')) in ('nr','nonrunner','withdrawn','scratched','dns','didnotstart')
 def read(p,default):return json.loads(p.read_text()) if p.is_file() else default
+# Confirmed date-specific abandonment; stale declarations must not reverse it.
+CONFIRMED_ABANDONED={('2026-12-12','doncaster')}
+def abandoned(r):return (str(r.get('date') or r.get('race_time') or '')[:10],course(r.get('course'))) in CONFIRMED_ABANDONED
+
 def settle(r,result):
  rr=sorted(r['runners'],key=lambda x:int(x['rank']));assert len(rr)>=2
  pub=r.get('selection',{}).get('published_at') or r.get('published_at') or r.get('verified_at')
  if not pub or stamp(pub)>=stamp(r['race_time']):return None
  row={k:r.get(k) for k in ('date','course','time','race_time','race_id','race_type','race_group','source_model','requested_model','alternate_status','nap_nb')}
  row.update(model='Combined 14D',horse=rr[0]['horse'],original_rank1=rr[0]['horse'],rank2=rr[1]['horse'],published_at=pub,status='Pending',position=None,sp=None,pl_units=None,promoted=False)
+ if abandoned(r):row['status']='Void';row['result_source']='Racing TV: confirmed meeting abandonment';return row
  if not result:return row
  if norm(result.get('status')) in ('void','abandoned','cancelled','canceled'):row['status']='Void';return row
  if result.get('status')!='final':return row
@@ -51,7 +56,7 @@ def settle(r,result):
  return row
 def main():
  feed=read(FEED,{'races':[]});old=read(OUT,{'selections':[]})
- rows={key(r):r for r in old['selections']}
+ rows={key(r):({**r,'status':'Void','position':None,'sp':None,'pl_units':None,'result_source':'Racing TV: confirmed meeting abandonment'} if abandoned(r) else r) for r in old['selections']}
  results={}
  for day in {r['date'] for r in feed['races']}:
   doc=read(DATA/'racing-results'/(day+'.json'),{})
