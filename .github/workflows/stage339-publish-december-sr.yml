@@ -1,0 +1,141 @@
+name: Stage339 - Publish verified December SR rankings to Hot Pots
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage339-publish-december-sr.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: stage339-december-sr-publication
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      PYTHONPATH: .:scripts
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore exact verified completed scoring artifact
+        run: |
+          set -euo pipefail
+          mkdir -p stage339-source/private stage339-report
+          export GNUPGHOME="$RUNNER_TEMP/stage339-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/48902554350" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .path==".github/workflows/stage338-saturday-complete-rescore.yml"' >/dev/null
+          aid=16586376671; sha=82e0a640956398c47817292ba77abb50aeec5ba5aa2647d48245e4dd3beb4777
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" '.expired==false and .digest==$sha and .workflow_run.id==48902554350' >/dev/null
+          curl --fail --location --show-error --retry 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output stage339-source/archive.zip "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          echo "$sha  stage339-source/archive.zip" | sha256sum --check
+          unzip -q stage339-source/archive.zip -d stage339-source
+          (cd stage339-source && sha256sum --check --strict SHA256SUMS)
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt stage339-source/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage339-source/private
+      - name: Validate and publish target date only using the existing app feed
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import collections as C, datetime as D, hashlib, json, math, os, pathlib as P, subprocess as S
+          from scripts.rhp_runner_eligibility import active_runner
+          DAY="2026-12-12";RUN="48902554350";AID=16586376671
+          root=P.Path("stage339-source");private=root/"private"
+          def read(p):return json.loads(P.Path(p).read_text())
+          def save(p,z):P.Path(p).write_text(json.dumps(z,indent=2,ensure_ascii=False,allow_nan=False)+"\n")
+          def sha(p):return hashlib.sha256(P.Path(p).read_bytes()).hexdigest()
+          def git(*args,cwd=None):return S.check_output(["git",*args],cwd=cwd,text=True).strip()
+          def dt(x):return D.datetime.fromisoformat(x.replace("Z","+00:00"))
+          receipt=read(root/"receipt.json");assert {p.name:sha(p) for p in private.iterdir()}==receipt["files"]
+          assert receipt["date"]==DAY and receipt["selected_races"]==receipt["eligible_races"]==47 and receipt["people_coverage_complete"] and receipt["people_unmatched"]==receipt["blocked_form_races"]==receipt["issues"]==0 and receipt["recent_races"]["2026-12-11"]==37 and receipt["history_through"]=="2026-12-11"
+          picks=read(private/"race-selections.json");rankings=read(private/"rankings.json");special=read(private/"nap-nb.json")
+          assert len(picks)==47 and len({r["race_id"] for r in picks})==47 and len(special)==6 and all(s["selection"] for s in special)
+          frozen=json.loads(git("show","1420e61f8c2c0ebd9ebf3e92197cf50438cbfe1a:data/racecards.json"))
+          keys=("race_id","race_time","course","race_name","type","surface","distance_f","going","race_class","pattern","horse","horse_id","sire","dam","trainer","trainer_id","jockey","jockey_id","age","sex","lbs","draw","ofr","form","last_run","headgear","performance_rating","speed_rating","course_wins","distance_wins","course_distance_wins","last_handicap_winning_mark","course_winner","distance_winner")
+          def grouped(doc):
+              g=C.defaultdict(dict)
+              for h in doc["runners"]:
+                  if h.get("date")==DAY and active_runner(h):
+                      assert h["horse_id"] not in g[h["race_id"]]
+                      g[h["race_id"]][h["horse_id"]]=h
+              return g
+          def signature(g):return {i:{k:h.get(k) for k in keys} for i,h in g.items()}
+          old=grouped(frozen)
+          assert set(old)=={r["race_id"] for r in picks}
+          tips=C.defaultdict(list)
+          for s in special:tips[s["selection"]["race_id"]].append(s)
+          now=D.datetime.now(D.timezone.utc)
+          def row(p,current,when):
+              rid=p["race_id"];b=p["backtest"];rr=rankings[rid][p["model"]];before=old[rid];after=current.get(rid,{})
+              assert len(rr)==len(before)==p["field_size"] and {h["horse_id"] for h in rr}==set(before) and [h["rank"] for h in rr]==list(range(1,len(rr)+1))
+              assert rr[:2]==[p["rank1"],p["rank2"]]
+              assert all(h.get("win_probability") is None or math.isfinite(h["win_probability"]) and 0<=h["win_probability"]<=1 for h in rr)
+              assert all(h.get("win_probability") is not None for h in rr[:2]) and sum(h["win_probability"] for h in rr[:2])<=1+1e-8
+              complete=all(h.get("win_probability") is not None for h in rr) and abs(sum(h["win_probability"] for h in rr)-1)<1e-6
+              exact=signature(before)==signature(after);late=dt(p["race_time"])<=when
+              valid=exact and not late
+              reason="MATCHED" if valid else ("OFF_BEFORE_APP_PUBLICATION" if late else "DECLARATIONS_CHANGED")
+              t=tips[rid];ts={h["selection"]["horse_id"]:[s for s in t if s["selection"]["horse_id"]==h["selection"]["horse_id"]] for h in t}
+              runners=[]
+              for h in rr:
+                  c=before[h["horse_id"]];prob=h.get("win_probability")
+                  runners.append(dict(h,source_model=p["model"],estimated_win_probability=prob,estimated_win_pct=None if prob is None else 100*prob,research_score=h.get("score"),trainer=c.get("trainer"),jockey=c.get("jockey"),age=c.get("age"),draw=c.get("draw"),official_rating=c.get("ofr"),weight=c.get("lbs"),preoff_form=c.get("form"),december_specials=ts.get(h["horse_id"],[]) if valid else []))
+              main_roles={s["role"] for s in ts.get(rr[0]["horse_id"],[])}
+              role="NAP" if "NAP" in main_roles else "NB" if "NB" in main_roles else None
+              return dict(p,model="December SR leaders",source_model=p["model"],requested_model=p["model"],race_type=p["category"],race_group="aw" if p["code"]=="AW" else "jumps",time=p["race_time"][11:16],runners=runners,selection={"horse":rr[0]["horse"],"rank":1,"kind":"RECORDED_PRE_OFF","pre_off_valid":True,"published_at":when.isoformat()} if valid else None,selection_status="RESEARCH_ONLY" if valid else "ASSESSMENT_PENDING",reason=None if valid else "Saved forecast: declarations changed or race started; fresh assessment pending",probability_estimate_status=("AVAILABLE" if complete else "TOP_TWO_ONLY") if valid else "UNAVAILABLE",historical_strike_rate_pct=b["sr_pct"],historical_roi_pct=b["roi_pct"],historical_races=b["n"],december_backtest=b,alternate_status="APPLIED" if valid else "PENDING",nap_nb=role if valid else None,nap_nb_status="ASSESSED" if valid else "STALE_FIELD",december_specials=t if valid else [],source_scoring_run=RUN,source_artifact_id=AID,app_published_at=when.isoformat(),published_at=when.isoformat(),declaration_validation=reason,model_parity_verified=False,research_status="retrospective_december_cohort",archived_paper_snapshot=not valid,removed_horse_ids=sorted(set(before)-set(after)),added_horse_ids=sorted(set(after)-set(before)))
+          # Preserve legacy UI and historical dates; only enable top-two estimates and paper policy flags for this explicit new feed.
+          def patch_html(p):
+              s=p.read_text()
+              def once(a,b):
+                  nonlocal s
+                  if b in s:return
+                  assert s.count(a)==1,("HTML anchor",a,s.count(a))
+                  s=s.replace(a,b,1)
+              once(" if(!race||!runner||race.probability_estimate_status!=='AVAILABLE')return null;"," if(!race||!runner)return null;\n if(race.model==='December SR leaders'&&race.probability_estimate_status==='TOP_TWO_ONLY'){const f=race.runners||[],top=f.filter(h=>Number(h.rank)<=2);if(f.length!==race.field_size||top.length!==2||top.some(h=>!Number.isFinite(h.estimated_win_probability)||h.estimated_win_probability<0||h.estimated_win_probability>1)||top.reduce((a,h)=>a+h.estimated_win_probability,0)>1.000001||rhpCFieldChanged(race,race.course,race.date,race.time||clock(race.race_time)))return null;return Number(runner.rank)<=2&&Number.isFinite(runner.estimated_win_probability)?runner.estimated_win_probability:null;}\n if(race.probability_estimate_status!=='AVAILABLE')return null;")
+              once("function rhp244TipBadge(race,runner){\n const tip=rhp244Tip(race,runner);","function rhp244TipBadge(race,runner){\n if(race?.model==='December SR leaders'&&Array.isArray(runner?.december_specials)){return [...new Set(runner.december_specials.map(s=>s.role))].filter(t=>['NAP','NB'].includes(t)).map(t=>'<span class=\"rhp244-tip rhp244-'+t.toLowerCase()+'\" title=\"December retrospective paper policy\">'+t+'</span>').join('');}\n const tip=rhp244Tip(race,runner);")
+              once("const shown=available.filter(r=>rhpMatches(rhpTipFilter,String(r.nap_nb||'').trim().toUpperCase())&&","const shown=available.filter(r=>(rhpMatches(rhpTipFilter,String(r.nap_nb||'').trim().toUpperCase())||(r.model==='December SR leaders'&&(r.december_specials||[]).some(s=>rhpMatches(rhpTipFilter,s.role))))&&")
+              once(" function rhpSimulationPerformance(race){\n  if(!race?.source_model"," function rhpSimulationPerformance(race){\n  if(race?.model==='December SR leaders'&&race.december_backtest){const b=race.december_backtest;return '<div class=\"rhp-history\"><strong>'+safe(race.source_model)+'</strong><p><b>SR '+b.sr_pct.toFixed(2)+'%</b><b>ROI '+(b.roi_pct>0?'+':'')+b.roi_pct.toFixed(2)+'%</b><span>'+b.n+' races</span></p><small>December retrospective · Rank 1 · paper model</small></div>';}\n  if(!race?.source_model")
+              p.write_text(s)
+          path="data/strategy-combined-14d.json";snapshot="data/strategy-december-sr.json"
+          for attempt in range(3):
+              git("fetch","origin","main");dest=P.Path(os.environ["RUNNER_TEMP"])/("stage339-publish-"+str(attempt))
+              S.run(["git","worktree","add","--detach",str(dest),"origin/main"],check=True)
+              try:
+                  doc=read(dest/"data/racecards.json");when=D.datetime.now(D.timezone.utc)
+                  assert 0<=(when-dt(doc["collected_at"])).total_seconds()<3600,"Current declarations stale: refresh before publication"
+                  current=grouped(doc);z=[row(p,current,when) for p in picks]
+                  valid=[r for r in z if r["declaration_validation"]=="MATCHED"];pending=[r for r in z if r["declaration_validation"]!="MATCHED"]
+                  newids=sorted(set(current)-set(old))
+                  prior=read(dest/path)
+                  # Never replace a newer assessment for the target day with the older artifact.
+                  assert not any(r.get("date")==DAY and r.get("source_scoring_run")!=RUN and str(r.get("app_published_at") or r.get("published_at") or "")>"2026-12-12T00:26:16.119148+00:00" for r in prior.get("races",[])),"Newer target-day assessment exists"
+                  feed={**prior,"model":"December SR leaders","day":DAY,"generated_at":when.isoformat(),"status":"VERIFIED_RANKINGS","publication_status":"FULL_VERIFIED" if not pending and not newids else "SAVED_SNAPSHOT_WITH_DECLARATION_CHANGES","publication_run_id":os.environ["GITHUB_RUN_ID"],"source_scoring_run":RUN,"source_artifact_id":AID,"model_parity_verified":False,"input_coverage_status":"RECENT_483_OF_483_VERIFIED","pending_race_ids":[r["race_id"] for r in pending]+newids,"races":sorted([r for r in prior.get("races",[]) if r.get("date")!=DAY]+z,key=lambda r:(r.get("date",""),r.get("race_time",""))),"nap_nb_policies":special}
+                  save(dest/path,feed);save(dest/snapshot,{**feed,"races":z})
+                  patch_html(dest/"index.html")
+                  git("config","user.name","github-actions[bot]",cwd=dest);git("config","user.email","41898282+github-actions[bot]@users.noreply.github.com",cwd=dest)
+                  git("add","--",path,snapshot,"index.html",cwd=dest)
+                  if S.run(["git","diff","--cached","--quiet"],cwd=dest).returncode:git("commit","-m","Stage339: publish verified December SR paper rankings and supported win estimates",cwd=dest)
+                  if S.run(["git","push","origin","HEAD:main"],cwd=dest).returncode:continue
+                  git("fetch","origin","main",cwd=dest);check=json.loads(git("show","origin/main:"+path,cwd=dest))
+                  assert [r for r in check["races"] if r.get("date")==DAY]==z and check["source_scoring_run"]==RUN
+                  report={"status":"PUBLISHED","target":DAY,"source_run":RUN,"publication_run_id":os.environ["GITHUB_RUN_ID"],"commit":git("rev-parse","origin/main",cwd=dest),"published_snapshot_races":len(z),"current_verified_races":len(valid),"pending_races":[{k:r[k] for k in ("race_id","course","time","declaration_validation","removed_horse_ids","added_horse_ids")} for r in pending],"new_unscored_races":newids,"paper_only":True,"cards_asof":doc["collected_at"]}
+                  save("stage339-report/publication.json",report);print("STAGE339_PUBLISHED",json.dumps(report),flush=True);break
+              finally:S.run(["git","worktree","remove","--force",str(dest)],check=False)
+          else:raise RuntimeError("Publication retries exhausted")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage339-publication-${{ github.run_id }}
+          path: stage339-report/
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Clean private evidence
+        if: always()
+        run: rm -rf stage339-source "$RUNNER_TEMP/stage339-gnupg"
