@@ -1,0 +1,122 @@
+name: Stage384 - Test compact Hot Pots and Top Gaps
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage384-hot-pots-compact.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check syntax and probability handling
+        run: |
+          node --check scripts/hot_pots_all_runners.js
+          node <<'JS'
+          const assert=require('node:assert/strict');
+          global.rhpIsWithdrawnRunner=h=>h.non_runner===true;
+          const {assess}=require('./scripts/hot_pots_all_runners.js');
+          const cards=[1,2,3].map(i=>({horse_id:String(i)}));
+          const r={field_size:3,runners:[.6,.3,.1].map((p,i)=>({horse_id:String(i+1),rank:i+1,win_probability:p}))};
+          let x=assess(r,cards);
+          assert.equal(x.gap,30);assert.equal(x.relative,100);
+          x=assess(r,[{...cards[0],non_runner:true},...cards.slice(1)]);
+          assert.equal(x.runners[0].horse_id,'2');assert.equal(x.runners[0].rank,1);
+          assert.ok(Math.abs(x.runners.reduce((s,h)=>s+h.p,0)-1)<1e-8);
+          assert.equal(assess(r,[...cards,{horse_id:'4',number:'R4'}]).runners.length,3);
+          assert.equal(assess(r,[...cards,{horse_id:'4'}]).runners.length,0);
+          console.log('STAGE384_UNIT_PASS');
+          JS
+      - name: Test mobile rendering against existing app CSS
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/rhp-browser" playwright --no-audit --no-fund
+          export NODE_PATH="$RUNNER_TEMP/rhp-browser/node_modules"
+          export CHROME_BIN="$(command -v google-chrome || command -v chromium || true)"
+          if [ -z "$CHROME_BIN" ]; then
+            "$RUNNER_TEMP/rhp-browser/node_modules/.bin/playwright" install chromium
+          fi
+          node <<'JS'
+          const {chromium}=require('playwright');
+          const fs=require('node:fs'),assert=require('node:assert/strict');
+          (async()=>{
+            const browser=await chromium.launch({headless:true,...(process.env.CHROME_BIN?{executablePath:process.env.CHROME_BIN}:{}),args:['--no-sandbox']});
+            const page=await browser.newPage({viewport:{width:375,height:812},isMobile:true,hasTouch:true});
+            const errors=[];page.on('pageerror',e=>errors.push(String(e)));
+            const html=fs.readFileSync('index.html','utf8');
+            const css=[...html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/gi)].map(x=>x[1]).join('\n');
+            await page.setContent('<!doctype html><html data-rhp-theme="white"><head><meta name="viewport" content="width=device-width,initial-scale=1"><style>'+css+'</style></head><body><main><section id="powerview"><div class="panel rhp-strategy-panel">Original selections</div><div class="rhp-strategy-items">Original list</div></section></main></body></html>');
+            await page.evaluate(()=>{
+              const day='2026-12-14';
+              const cards=[],races=[];
+              for(const [id,t,ps] of [['a','11:42',[.5,.3,.2]],['b','12:12',[.65,.2,.15]]]){
+                const r={race_id:id,date:day,course:'Lingfield (AW)',race_time:day+'T'+t+':00Z',time:t,category:'AW_NOVICE',code:'AW',field_size:3,source_model:'LEGACY_C_V2_NATIVE_HISTORICAL',backtest:{sr_pct:34.34,roi_pct:-13.73,n:166},probability_method:'ORIGINAL_NATIVE_FULL_FIELD',runners:[]};
+                ps.forEach((p,i)=>{const h={horse_id:id+i,horse:i===0?'Long horse name for testing alignment':i===1?'Short name':'Third horse',rank:i+1,win_probability:p};r.runners.push(h);cards.push({...h,race_id:id,date:day,course:r.course,race_time:r.race_time,trainer:'Trainer',jockey:'Jockey'})});races.push(r)
+              }
+              Object.assign(window,{rhpIsWithdrawnRunner:()=>false,renderStrategySelections:()=>{},renderPower:()=>{},activeTab:'power',strategyDay:'today',rhp250DefaultDay:()=>{},strategyDate:()=>day,rhpGlobalBook:'Paddy Power',rhpLiveCards:{runners:cards},racecardRunners:cards,stage38D:{races},rhpIsAbandoned:()=>false,resultForRace:()=>null,dateKey:s=>s.slice(0,10),clock:s=>s.slice(11,16),courseMatchKey:s=>s,horseMatchKey:s=>s,rows:cards.map((c,i)=>({day,time:c.race_time.slice(11,16),course:c.course,horse:c.horse,bookmaker:'Paddy Power',current:i===2?101:2.75})),safe:s=>String(s??'').replace(/[&<>"']/g,x=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[x]),rhp249People:()=>'<p>Trainer and jockey</p>',rcForm:()=> '63',rcField:()=>null,rcGearText:()=>'',rcHorseExtra:()=>'',fmt:String,hotSpark:()=>'',rhpSelectedHorseComment:()=>'',rhpRaceRunnerCard:()=>'<p>Full racecard</p>'});
+            });
+            await page.addScriptTag({path:'scripts/hot_pots_all_runners.js'});
+            assert.equal(await page.locator('#rhp-ar-tabs button').count(),3);
+            assert.ok(await page.locator('#rhp-ar-original').isVisible());
+            await page.locator('#rhp-ar-tab-all').click();
+            assert.ok(await page.locator('#rhp-all-runners').isVisible());
+            assert.equal(await page.locator('[data-ar-card]').count(),1);
+            assert.equal(await page.locator('[data-ar-horse]').count(),3);
+            await page.locator('[data-ar-race="b"]').click();
+            assert.equal(await page.locator('[data-ar-card]').getAttribute('data-ar-card'),'b');
+            const coords=await page.locator('.ar-win').evaluateAll(nodes=>nodes.map(n=>n.getBoundingClientRect().right));
+            assert.ok(coords.every(x=>Math.abs(x-coords[0])<1),'Win percentages must align');
+            const xy=await page.locator('.ar-metrics').evaluate(e=>{const q=e.children;return [q[1].getBoundingClientRect().left,q[4].getBoundingClientRect().left]});
+            assert.ok(Math.abs(xy[0]-xy[1])<1,'Relative advantage must align below ROI');
+            await page.locator('[data-ar-horse]').first().locator('summary').click();
+            await page.locator('.ar-details').first().getByText('Trainer and jockey').waitFor();
+            await page.locator('#rhp-ar-tab-gaps').click();
+            assert.equal(await page.locator('[data-ar-card]').count(),2);
+            assert.equal(await page.locator('[data-ar-horse]').count(),2);
+            assert.equal(await page.locator('[data-ar-card]').first().getAttribute('data-ar-card'),'b');
+            assert.ok(!(await page.locator('.ar-sticky').isVisible()));
+            await page.locator('[data-ar-open-race="a"]').click();
+            assert.equal(await page.locator('[data-ar-card]').count(),1);
+            assert.equal(await page.locator('[data-ar-card]').getAttribute('data-ar-card'),'a');
+            await page.locator('#rhp-ar-tab-picks').click();
+            assert.ok(await page.locator('#rhp-ar-original').isVisible());
+            assert.deepEqual(errors,[]);
+            await browser.close();console.log('STAGE384_MOBILE_PASS');
+          })().catch(e=>{console.error(e);process.exit(1)});
+          JS
+      - name: Publish new cache version after tests
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          for attempt in 1 2 3; do
+            git fetch origin main
+            git reset --hard origin/main
+            python - <<'PY'
+          from pathlib import Path
+          p=Path('index.html');s=p.read_text()
+          old='scripts/hot_pots_all_runners.js?v=382'
+          new='scripts/hot_pots_all_runners.js?v=384'
+          assert 'RHP_STAGE383_HOT_POTS_VISIBILITY' in s
+          if old in s:
+              assert s.count(old)==1
+              p.write_text(s.replace(old,new))
+          assert new in p.read_text()
+          PY
+            git add index.html
+            if ! git diff --cached --quiet; then
+              git commit -m 'Stage384 activate tested compact Hot Pots and Top Gaps'
+              if ! git push origin HEAD:main; then sleep 3; continue; fi
+            fi
+            echo STAGE384_PUBLISHED
+            exit 0
+          done
+          exit 1
