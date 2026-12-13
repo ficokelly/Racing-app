@@ -1,0 +1,136 @@
+name: Stage360 - Sunday current declaration release audit
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage360-sunday-release-audit.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage360-sunday-release-audit
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      TARGET_DAY: '2026-12-13'
+      RECOVERY_DECLARATION_PHASE: publication
+      RECOVERY_DECLARATION_RECEIPT: stage360-output/racecard-cooldown.json
+      PYTHONPATH: .:scripts
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore only completed scoring artifact
+        run: |
+          set -euo pipefail
+          mkdir -p stage360-input/private stage360-output
+          aid=16671005856;run=49100159315;sha=30eda969fd493ba7ecf634bb30eeab431b5fa1fbf905c3ddd839efeb481c1697
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+          curl --fail --location --show-error --retry 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output stage360-input/archive.zip "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          echo "$sha  stage360-input/archive.zip" | sha256sum --check
+          unzip -q stage360-input/archive.zip -d stage360-input
+          rm stage360-input/archive.zip
+          (cd stage360-input && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage360-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt stage360-input/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage360-input/private
+      - name: Collect current declarations once
+        env:
+          RACING_API_USERNAME: ${{ secrets.RACING_API_USERNAME }}
+          RACING_API_PASSWORD: ${{ secrets.RACING_API_PASSWORD }}
+        run: |
+          set -euo pipefail
+          python collect-racecards.py
+          cp data/racecards.json stage360-input/fresh.json
+          git restore -- data/racecards.json data/racecards-archive.json
+      - name: Verify field changes and prepare release candidates without rescoring
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import collections as C,datetime as D,hashlib,json,math,pathlib as P
+          from scripts.rhp_runner_eligibility import active_runner,eligibility
+          from scripts.horse_identity_policy import key
+          DAY="2026-12-13";base=P.Path("stage360-input/private");out=P.Path("stage360-output")
+          def read(p):return json.loads(P.Path(p).read_text())
+          def save(p,z):P.Path(p).write_text(json.dumps(z,indent=2,allow_nan=False)+"\n")
+          def date(s):return D.datetime.fromisoformat(s.replace("Z","+00:00"))
+          r=read("stage360-input/receipt.json")
+          assert r["selected_races"]==r["eligible_races"]==27 and r["issues"]==0 and r["people_unmatched"]==0
+          assert {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in base.iterdir()}==r["files"]
+          picks=read(base/"race-selections.json");rankings=read(base/"rankings.json")
+          frozen=read(base/"scoring-cards.json");fresh=read("stage360-input/fresh.json")
+          now=D.datetime.now(D.timezone.utc)
+          assert 0<=(now-date(fresh["collected_at"])).total_seconds()<3600
+          def group(doc,active_only=True):
+              g=C.defaultdict(dict)
+              for h in doc["runners"]:
+                  if h.get("date")==DAY and (not active_only or active_runner(h)):
+                      assert h["horse_id"] not in g[h["race_id"]]
+                      g[h["race_id"]][h["horse_id"]]=h
+              return g
+          before=group(frozen);current=group(fresh);all_current=group(fresh,False)
+          assert len(before)==27 and sum(map(len,before.values()))==286
+          # External evidence observed 10:43 UTC; no inference of withdrawals merely from missing data.
+          external=[("Carlisle","15:18","Chiquita Milano"),("Southwell","12:25","Eastern Shores"),("Carlisle","12:32","Emid'io Pepe"),("Southwell","12:25","Lady Pacifico"),("Navan","12:10","Mo Ghille Mar"),("Carlisle","13:33","Oh Clare"),("Wincanton","15:36","Pooroldmackley"),("Navan","12:40","Rusheen"),("Navan","13:42","Stoneyford Lady"),("Carlisle","14:43","Unspeakable")]
+          evidence={}
+          for co,t,n in external:
+              matches=[(rid,hid) for rid,rr in before.items() for hid,h in rr.items() if h["course"]==co and h["race_time"][11:16]==t and key(h["horse"])==key(n)]
+              if len(matches)==1:
+                  rid,hid=matches[0];evidence.setdefault(rid,{})[hid]=n
+          keys=("race_id","race_time","course","race_name","type","surface","distance_f","going","race_class","pattern","horse","horse_id","sire","dam","trainer","trainer_id","jockey","jockey_id","age","sex","lbs","draw","ofr","form","last_run","headgear","performance_rating","speed_rating","course_wins","distance_wins","course_distance_wins","last_handicap_winning_mark","course_winner","distance_winner")
+          audit=[];candidates=[]
+          for p in picks:
+              rid=p["race_id"];a=before[rid];c=current.get(rid,{});rr=rankings[rid]
+              assert {h["horse_id"] for h in rr}==set(a) and abs(sum(h["win_probability"] for h in rr)-1)<1e-6
+              removed=set(a)-set(c);added=set(c)-set(a)
+              verified_nr={i for i in removed if i in evidence.get(rid,{}) or (i in all_current.get(rid,{}) and eligibility(all_current[rid][i])=="NON_RUNNER")}
+              conflict=set(c)&set(evidence.get(rid,{}))
+              changes=[]
+              for i in sorted(set(a)&set(c)):
+                  delta={k:[a[i].get(k),c[i].get(k)] for k in keys if a[i].get(k)!=c[i].get(k)}
+                  if delta:changes.append({"horse":a[i]["horse"],"changes":delta})
+              issues=[]
+              if date(p["race_time"])<=now:issues.append("RACE_ALREADY_OFF")
+              if added:issues.append("NEW_ACTIVE_RUNNERS")
+              if removed-verified_nr:issues.append("UNVERIFIED_REMOVALS")
+              if conflict:issues.append("EXTERNAL_NR_PROVIDER_CONFLICT")
+              if changes:issues.append("SCORING_FEATURE_CHANGES")
+              if len(c)<2:issues.append("FIELD_TOO_SMALL_OR_MISSING")
+              row={"race_id":rid,"course":p["course"],"time":p["race_time"],"original":len(a),"current":len(c),"removed":[a[i]["horse"] for i in sorted(removed)],"added":[c[i]["horse"] for i in sorted(added)],"external_conflicts":[a[i]["horse"] for i in sorted(conflict)],"feature_changes":changes,"issues":issues}
+              if not issues:
+                  remain=[dict(h) for h in rr if h["horse_id"] in c];total=sum(h["win_probability"] for h in remain)
+                  assert total>0 and len(remain)==len(c)
+                  for rank,h in enumerate(remain,1):
+                      h["original_rank"]=h["rank"];h["rank"]=rank
+                      h["original_probability"]=h["win_probability"];h["win_probability"]/=total
+                      h["estimated_win_probability"]=h["win_probability"];h["estimated_win_pct"]=100*h["win_probability"]
+                      h["source_model"]=p["model"];h["trainer"]=c[h["horse_id"]].get("trainer");h["jockey"]=c[h["horse_id"]].get("jockey")
+                      if removed:h["probability_basis"]="CONDITIONAL_ON_VERIFIED_WITHDRAWALS_NOT_RESCORED"
+                  assert abs(sum(h["win_probability"] for h in remain)-1)<1e-6
+                  row["status"]="UNCHANGED" if not removed else "VERIFIED_NR_ONLY"
+                  row["rank1"]=remain[0]["horse"];row["rank2"]=remain[1]["horse"]
+                  candidates.append({**p,"field_size":len(remain),"rank1":remain[0],"rank2":remain[1],"runners":remain,"nap_nb":None,"declaration_validation":row["status"],"selection_status":"PROVISIONAL_RESEARCH_ONLY","probability_method":p.get("probability_method") if not removed else "CONDITIONAL_ON_VERIFIED_WITHDRAWALS","historical_strike_rate_pct":p["backtest"]["sr_pct"],"historical_roi_pct":p["backtest"]["roi_pct"],"historical_races":p["backtest"]["n"]})
+              else:row["status"]="HELD"
+              audit.append(row);print("STAGE360_FIELD",json.dumps(row),flush=True)
+          checks=[{"name":"Dan Skelton","database":[23,100],"external":[23,100],"status":"MATCH","url":"https://www.racingpost.com/profile/trainer/16270/dan-skelton/"},{"name":"Gordon Elliott","database":[9,71],"external":[9,71],"status":"MATCH","url":"https://www.redlinestatistics.com/stats?code=all&days=14&sort=runs&who=trainer"},{"name":"Jack Kennedy","database":[6,29],"external":[6,28],"status":"ONE_RIDE_DIFFERENCE_WINDOW_NOT_CONFIRMED","url":"https://www.redlinestatistics.com/stats?code=all&days=14&sort=roi_sp&who=jockey"}]
+          summary={"date":DAY,"scored":27,"current_races":len(current),"current_active":sum(map(len,current.values())),"unchanged":sum(r["status"]=="UNCHANGED" for r in audit),"withdrawals_only":sum(r["status"]=="VERIFIED_NR_ONLY" for r in audit),"held":sum(r["status"]=="HELD" for r in audit),"fresh_asof":fresh["collected_at"],"spot_matches":2,"spot_checks":checks,"external_nr_source":"https://racecards.uk/non-runners","external_nr_asof":"2026-12-13T10:43:00+00:00","production_changed":False,"publication_status":"HELD_PENDING_EXTERNAL_JOCKEY_CHECK_AND_FIELD_VALIDATION"}
+          save(out/"summary.json",summary);save(out/"field-audit.json",audit);save(out/"release-candidates.json",candidates)
+          print("STAGE360_SUMMARY",json.dumps(summary),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage360-release-audit-${{ github.run_id }}
+          path: stage360-output/
+          retention-days: 7
+      - name: Cleanup private evidence
+        if: always()
+        run: rm -rf stage360-input "$RUNNER_TEMP/stage360-gnupg"
