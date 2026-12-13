@@ -1,0 +1,187 @@
+name: Stage361 - Sunday saved selections release
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage361-sunday-saved-release.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: stage361-sunday-release
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore only the sealed scoring and completed field audit
+        run: |
+          set -euo pipefail
+          mkdir -p stage361-input/private stage361-input/audit stage361-output
+          get_artifact() {
+            local aid="$1" run="$2" sha="$3" d="$4"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+            curl --fail --location --show-error --retry 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$d/archive.zip" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+            echo "$sha  $d/archive.zip" | sha256sum --check
+            unzip -q "$d/archive.zip" -d "$d"
+            rm "$d/archive.zip"
+          }
+          get_artifact 16671005856 49100159315 30eda969fd493ba7ecf634bb30eeab431b5fa1fbf905c3ddd839efeb481c1697 stage361-input
+          get_artifact 16670762783 49101853452 5629a05acd65fe733be041a22463de448e4587b3292c3cca6b03049c4ada86a0 stage361-input/audit
+          (cd stage361-input && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage361-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt stage361-input/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage361-input/private
+      - name: Prepare all 27 saved rankings and finalize existing threshold policies
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/stage361.py" <<'PY'
+          import collections as C,datetime as D,hashlib,json,math,os,pathlib as P,subprocess as S
+          DAY="2026-12-13"; LABEL="December Balanced hybrid"
+          base=P.Path("stage361-input/private"); audit=P.Path("stage361-input/audit");out=P.Path("stage361-output")
+          def read(p):return json.loads(P.Path(p).read_text())
+          def save(p,z):P.Path(p).write_text(json.dumps(z,indent=2,ensure_ascii=False,allow_nan=False)+"\n")
+          def date(s):return D.datetime.fromisoformat(s.replace("Z","+00:00"))
+          def git(*args,cwd=None):return S.check_output(["git",*args],cwd=cwd,text=True).strip()
+          receipt=read("stage361-input/receipt.json")
+          assert receipt["selected_races"]==receipt["eligible_races"]==27 and receipt["issues"]==0
+          assert {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in base.iterdir()}==receipt["files"]
+          picks=read(base/"race-selections.json"); rankings=read(base/"rankings.json")
+          frozen=read(base/"scoring-cards.json")
+          from scripts.rhp_runner_eligibility import active_runner,eligibility
+          original=C.defaultdict(dict)
+          for h in frozen["runners"]:
+              if h.get("date")==DAY and active_runner(h):original[h["race_id"]][h["horse_id"]]=h
+          ar={r["race_id"]:r for r in read(audit/"field-audit.json")}
+          summary=read(audit/"summary.json")
+          assert len(picks)==len(ar)==len(original)==27 and sum(map(len,original.values()))==286
+          assert summary["current_active"]==277
+          saved_candidates={r["race_id"]:r for r in read(audit/"release-candidates.json")}
+          assert len(saved_candidates)==25
+          output=[];changes=[]
+          for p in picks:
+              rid=p["race_id"];a=ar[rid];cards=original[rid];rr=rankings[rid]
+              assert p["date"]==DAY and set(cards)=={h["horse_id"] for h in rr}
+              assert [h["rank"] for h in rr]==list(range(1,len(rr)+1))
+              assert not a["added"] and not a["external_conflicts"]
+              assert not (set(a["issues"])-{"SCORING_FEATURE_CHANGES"}),a
+              if a["status"]=="HELD":
+                  assert all(set(c["changes"])<={"trainer","jockey","trainer_id","jockey_id"} for c in a["feature_changes"])
+              removed={hid for hid,h in cards.items() if h["horse"] in a["removed"]}
+              assert len(removed)==len(a["removed"])
+              remain=[dict(h) for h in rr if h["horse_id"] not in removed]
+              assert len(remain)==a["current"]>=2
+              total=sum(h["win_probability"] for h in remain)
+              assert total>0 and all(math.isfinite(h["win_probability"]) and 0<=h["win_probability"]<=1 for h in remain)
+              for i,h in enumerate(remain,1):
+                  c=cards[h["horse_id"]];prob=h["win_probability"]
+                  h.update(original_rank=h["rank"],original_probability=prob,rank=i,win_probability=prob/total,estimated_win_probability=prob/total,estimated_win_pct=100*prob/total,source_model=p["model"],research_score=h.get("score"),trainer=c.get("trainer"),jockey=c.get("jockey"),age=c.get("age"),draw=c.get("draw"),official_rating=c.get("ofr"),weight=c.get("lbs"),preoff_form=c.get("form"),december_specials=[])
+                  if removed:h["probability_basis"]="CONDITIONAL_ON_VERIFIED_WITHDRAWALS_NOT_RESCORED"
+              assert abs(sum(h["win_probability"] for h in remain)-1)<1e-6
+              if rid in saved_candidates:
+                  q=saved_candidates[rid]
+                  assert [h["horse_id"] for h in remain]==[h["horse_id"] for h in q["runners"]]
+                  assert all(abs(h["win_probability"]-v["win_probability"])<1e-9 for h,v in zip(remain,q["runners"]))
+              b=p["backtest"];r=dict(p)
+              alt=r.get("independent_rank2_sr_leader")
+              if alt and alt.get("selection") and alt["selection"].get("horse_id") in removed:r["independent_rank2_sr_leader"]=None
+              r.update(model=LABEL,source_model=p["model"],requested_model=p["model"],race_type=p["category"],race_group="jumps",time=p["race_time"][11:16],field_size=len(remain),rank1=remain[0],rank2=remain[1],runners=remain,backtest=b,december_backtest=b,historical_strike_rate_pct=b["sr_pct"],historical_roi_pct=b["roi_pct"],historical_races=b["n"],selection_status="RESEARCH_ONLY",reason=None,probability_estimate_status="AVAILABLE",probability_method="CONDITIONAL_ON_VERIFIED_WITHDRAWALS" if removed else p.get("probability_method"),probability_validation_scope="TOP_TWO_AND_OTHER_AGGREGATE_ONLY; LOWER_RANKS_ESTIMATED",nap_nb=None,december_specials=[],alternate_status="APPLIED",declaration_validation="STAGE360_WITHDRAWALS_APPLIED_ORIGINAL_FEATURES_RETAINED",declarations_asof=summary["fresh_asof"],trainer_jockey_audit_status="USER_APPROVED_ORIGINAL_SCORING_INPUTS_RETAINED",archived_paper_snapshot=False,removed_horse_ids=sorted(removed),added_horse_ids=[],source_scoring_run="49100159315",source_artifact_id=16671005856,probability_run_id="49100159315",model_parity_verified=False,research_status="retrospective_december_balanced_hybrid")
+              output.append(r)
+              if [h["horse_id"] for h in rr[:2]]!=[h["horse_id"] for h in remain[:2]]:changes.append({"race_id":rid,"course":p["course"],"time":p["race_time"],"old":[h["horse"] for h in rr[:2]],"new":[h["horse"] for h in remain[:2]]})
+          assert len(output)==27 and sum(r["field_size"] for r in output)==277
+          # Match the existing Stage341 ROI-objective main-rank-1 threshold rules.
+          # Keep SR or independent model policies in research evidence, not as unsupported main-model badges.
+          policies=[]
+          for item in read(base/"nap-nb.json"):
+              if item.get("objective")!="ROI" or not item.get("policy"):continue
+              rule=item["policy"];qualified=[]
+              for r in output:
+                  if r["source_model"]!=item["model"] or r["field_size"]<5:continue
+                  a,b=r["rank1"],r["rank2"];p1,p2=a["win_probability"],b["win_probability"]
+                  if p2<=0:continue
+                  gap=(p1-p2)/p2
+                  if p1>=rule["minimum_probability_pct"]/100 and gap>=rule["minimum_relative_advantage_pct"]/100:
+                      qualified.append(dict(race_id=r["race_id"],horse=a["horse"],horse_id=a["horse_id"],probability=p1,relative_advantage=gap))
+              qualified.sort(key=lambda r:(-r["probability"],-r["relative_advantage"]))
+              i=0 if item["role"]=="NAP" else 1
+              tie=lambda r:(r["probability"],r["relative_advantage"])
+              pick=qualified[i] if len(qualified)>i and not(len(qualified)>1 and tie(qualified[0])==tie(qualified[1])) and not(i and len(qualified)>2 and tie(qualified[1])==tie(qualified[2])) else None
+              policies.append(dict(item,qualified_races=len(qualified),selection=pick,status="MATCHED_MAIN_RANK1_ROI_POLICY" if pick else "NO_SUPPORTED_QUALIFIER"))
+          for r in output:
+              matches=[p for p in policies if p.get("selection") and p["selection"]["race_id"]==r["race_id"] and p["selection"]["horse_id"]==r["rank1"]["horse_id"]]
+              roles={p["role"] for p in matches}
+              r.update(nap_nb="NAP" if "NAP" in roles else "NB" if "NB" in roles else None,nap_nb_status="ASSESSED_EXISTING_ROI_POLICIES_ONLY",december_specials=matches)
+          save(out/"release-candidates.json",output);save(out/"nap-nb.json",policies);save(out/"promotions.json",changes)
+          for r in output:
+              print("STAGE361_SELECTION",json.dumps(dict(time=r["time"],course=r["course"],model=r["source_model"],rank1=r["rank1"]["horse"],p1=r["rank1"]["estimated_win_pct"],rank2=r["rank2"]["horse"],p2=r["rank2"]["estimated_win_pct"],sr=r["historical_strike_rate_pct"],roi=r["historical_roi_pct"],n=r["historical_races"],nap_nb=r["nap_nb"])),flush=True)
+          print("STAGE361_READY",json.dumps(dict(races=len(output),runners=sum(r["field_size"] for r in output),promotions=changes,policies=policies)),flush=True)
+          PY
+          python -m py_compile "$RUNNER_TEMP/stage361.py"
+          python -u "$RUNNER_TEMP/stage361.py"
+      - name: Publish using the existing app feed schema and verify remote
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/stage361-publish.py" <<'PY'
+          import datetime as D,json,os,pathlib as P,subprocess as S
+          DAY="2026-12-13"; LABEL="December Balanced hybrid"
+          out=P.Path("stage361-output")
+          def read(p):return json.loads(P.Path(p).read_text())
+          def save(p,z):P.Path(p).write_text(json.dumps(z,indent=2,ensure_ascii=False,allow_nan=False)+"\n")
+          def git(*args,cwd=None):return S.check_output(["git",*args],cwd=cwd,text=True).strip()
+          def date(s):return D.datetime.fromisoformat(s.replace("Z","+00:00"))
+          output=read(out/"release-candidates.json");policies=read(out/"nap-nb.json")
+          path="data/strategy-combined-14d.json";snapshot="data/strategy-december-balanced.json"
+          for attempt in range(3):
+              git("fetch","origin","main");dest=P.Path(os.environ["RUNNER_TEMP"])/("stage361-publish-"+str(attempt))
+              S.run(["git","worktree","add","--detach",str(dest),"origin/main"],check=True)
+              try:
+                  feed=read(dest/path)
+                  assert feed.get("day","")<=DAY
+                  existing=[r for r in feed["races"] if r.get("date")==DAY]
+                  assert not existing,"Sunday already has a publication; do not overwrite"
+                  now=D.datetime.now(D.timezone.utc)
+                  rows=[];late=[]
+                  for p in output:
+                      r=dict(p)
+                      preoff=date(r["race_time"])>now
+                      if not preoff:
+                          late.append(r["race_id"])
+                          continue
+                      r.update(selection=dict(horse=r["rank1"]["horse"],rank=1,kind="RECORDED_PRE_OFF",pre_off_valid=True,published_at=now.isoformat()),app_published_at=now.isoformat(),published_at=now.isoformat())
+                      rows.append(r)
+                  assert rows,"No pre-off races remain"
+                  feed.update(day=DAY,model=LABEL,generated_at=now.isoformat(),status="VERIFIED_RANKINGS",publication_status="FULL_VERIFIED" if not late else "PARTIAL_VERIFIED",publication_run_id=os.environ["GITHUB_RUN_ID"],source_scoring_run="49100159315",source_artifact_id=16671005856,source_prior_scoring_run="49100159315",probability_run_id="49100159315",probability_validation_scope="TOP_TWO_AND_OTHER_AGGREGATE_ONLY; LOWER_RANKS_ESTIMATED",pending_race_ids=late,nap_nb_policies=policies,issues=[],abandoned_races=[],input_coverage_status="SAVED_SCORED_INPUTS",races=sorted(feed["races"]+rows,key=lambda r:(r.get("date",""),r.get("race_time",""))))
+                  save(dest/path,feed);save(dest/snapshot,dict(feed,races=rows))
+                  git("config","user.name","github-actions[bot]",cwd=dest);git("config","user.email","41898282+github-actions[bot]@users.noreply.github.com",cwd=dest)
+                  git("add","--",path,snapshot,cwd=dest)
+                  git("commit","-m","Stage361: publish saved Sunday rankings after approved withdrawal-only promotion",cwd=dest)
+                  if S.run(["git","push","origin","HEAD:main"],cwd=dest).returncode:continue
+                  git("fetch","origin","main",cwd=dest)
+                  check=json.loads(git("show","origin/main:"+path,cwd=dest))
+                  assert [r for r in check["races"] if r.get("date")==DAY]==rows
+                  report=dict(status="PUBLISHED",races=len(rows),runners=sum(r["field_size"] for r in rows),late=late,nap_nb=[dict(time=r["time"],course=r["course"],horse=r["rank1"]["horse"],role=r["nap_nb"]) for r in rows if r.get("nap_nb")],commit=git("rev-parse","origin/main",cwd=dest))
+                  save(out/"receipt.json",report);print("STAGE361_PUBLISHED",json.dumps(report),flush=True);break
+              finally:S.run(["git","worktree","remove","--force",str(dest)],check=False)
+          else:raise RuntimeError("Publication retries exhausted")
+          PY
+          python -m py_compile "$RUNNER_TEMP/stage361-publish.py"
+          python -u "$RUNNER_TEMP/stage361-publish.py"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage361-sunday-release-${{ github.run_id }}
+          path: stage361-output/
+          retention-days: 7
+      - name: Cleanup private evidence
+        if: always()
+        run: rm -rf stage361-input "$RUNNER_TEMP/stage361-gnupg"
