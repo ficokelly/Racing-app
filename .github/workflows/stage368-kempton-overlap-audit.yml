@@ -1,0 +1,67 @@
+name: Stage368 - Kempton exact overlap audit
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage368-kempton-overlap-audit.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - name: Restore authenticated Stage367 checkpoint and read exact field
+        run: |
+          set -euo pipefail
+          mkdir -p input private output
+          export GNUPGHOME="$RUNNER_TEMP/stage368-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          aid=16690127161;run=49147033264;sha=c11f0c21d448dff4f9f3364bbeac9c5b16c36b332162a0cb359f7a44e4d88677
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+          curl --fail --location --show-error --retry 2 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" -o input/archive.zip "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          echo "$sha  input/archive.zip" | sha256sum --check
+          unzip -q input/archive.zip -d input
+          rm input/archive.zip
+          (cd input && sha256sum --check --strict SHA256SUMS)
+          cat input/state.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C private --wildcards 'stage239-work/restored/shared/candidate.sqlite' 'stage239-work/restored/shared/candidate-reference.csv' 'stage239-work/restored/manifest.json'
+          python - <<'PY'
+          import sqlite3,json,csv,hashlib,pathlib as P,re
+          base=P.Path("private/stage239-work/restored")
+          db=base/"shared/candidate.sqlite";ref=base/"shared/candidate-reference.csv"
+          m=json.loads((base/"manifest.json").read_text())["views"]["shared"]
+          def sha(p):
+              with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          assert sha(db)==m["database_sha256"] and sha(ref)==m["reference_sha256"]
+          def norm(s):return re.sub(r"[^a-z0-9]","",re.sub(r"\s*\((GB|IRE|FR|USA|GER)\)$","",str(s or ""),flags=re.I).lower())
+          expected={norm(n):i for i,n in enumerate(["Rogue Crusader","Peaberry","Celtic Storm","Huwa Baree","Arlecchino's Moon","Lunar Blossom","Phantom Knight","Tojoannie","Rock Show","Kiril","Tarn Hows","Shorien"],1)}
+          refs={}
+          with ref.open(encoding="utf-8-sig",newline="") as f:
+              for r in csv.DictReader(f):
+                  if r.get("date")=="2026-09-04" and "kempton" in r.get("course","").lower():refs[r["stage2_race_id"]]=r
+          fields=[]
+          with sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True) as c:
+              c.row_factory=sqlite3.Row
+              for race in c.execute("select * from historical_races where race_date=? and lower(course) like ?",("2026-09-04","%kempton%")):
+                  r=dict(race);rid=r["id"]
+                  runs=[dict(x) for x in c.execute("select * from historical_runs where race_id=? order by finish_pos,runner_key",(rid,))]
+                  names={norm(x["horse_name"]) for x in runs}
+                  fields.append({"race":r,"reference":refs.get(rid),"expected_overlap":len(names&set(expected)),"missing":sorted(set(expected)-names),"extra":sorted(names-set(expected)),"runs":[{k:x.get(k) for k in ("runner_key","horse_source_id","horse_name","sire","dam","finish_pos","outcome","sp")} for x in runs]})
+          result={"date":"2026-09-04","expected":expected,"fields":fields,"database_writes":0}
+          P.Path("output/overlap.json").write_text(json.dumps(result,indent=2))
+          for f in fields:print("STAGE368_FIELD",json.dumps(f),flush=True)
+          print("STAGE368_RECEIPT",json.dumps({"fields":len(fields),"database_writes":0}),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage368-kempton-overlap-${{ github.run_id }}
+          path: output/
+          retention-days: 7
+      - name: Clean
+        if: always()
+        run: rm -rf input private "$RUNNER_TEMP/stage368-gnupg"
