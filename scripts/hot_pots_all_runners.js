@@ -59,7 +59,8 @@ style.textContent+=`
 #rhp-all-runners .ar-leader-title .ar-number{text-align:right;font-variant-numeric:tabular-nums}
 #rhp-all-runners .ar-leader-title small{display:block;font-size:10px;color:var(--theme-muted,inherit)}
 #rhp-all-runners .ar-gap-detail summary{font-size:12px}
-#rhp-all-runners .ar-sticky[hidden]{display:none!important}
+#rhp-all-runners .ar-sticky[hidden],#rhp-all-runners .ar-filters label[hidden]{display:none!important}
+#rhp-all-runners .ar-sticky{top:env(safe-area-inset-top,0px)}
 #rhp-all-runners .ar-basis{font-size:10px;margin:6px 0 0}
 @media(max-width:350px){#rhp-all-runners .ar-columns{grid-template-columns:14px minmax(0,1fr) 56px 41px 12px;gap:4px}#rhp-all-runners .ar-win{font-size:13px}#rhp-all-runners .ar-metrics strong{font-size:14px}}
 `;
@@ -103,6 +104,7 @@ function render(){
  selected.sort((a,b)=>{let d=filters.sort==='time'?0:filters.sort==='odds'?n(a.runners[0]?.quote?.current,Infinity)-n(b.runners[0]?.quote?.current,Infinity):filters.sort==='relative'?n(b.relative,-Infinity)-n(a.relative,-Infinity):filters.sort==='win'?n(b.runners[0]?.p,-Infinity)-n(a.runners[0]?.p,-Infinity):n(b.gap,-Infinity)-n(a.gap,-Infinity);return d||chrono(a,b)});
  const chronological=[...selected].sort(chrono);if(!selected.some(r=>r.id===chosen))chosen=chronological.find(r=>Date.parse(r.race_time)>Date.now())?.id||chronological[0]?.id||'';
  panel.querySelector('.ar-sticky').hidden=mode==='gaps';
+ el('ar-sort').closest('label').hidden=mode!=='gaps';
  const strip=el('ar-times'),left=strip.scrollLeft;strip.innerHTML=chronological.map(r=>'<button type="button" class="ar-chip ar-time" data-ar-race="'+safe(r.id)+'" aria-pressed="'+(r.id===chosen)+'"><b>'+safe(r.time)+'</b><small>'+safe(r.course.replace(' (AW)',''))+'</small></button>').join('');strip.scrollLeft=left;
  const displayed=mode==='gaps'?selected.filter(r=>r.runners.length>=2):chronological.filter(r=>r.id===chosen);
  const index=chronological.findIndex(r=>r.id===chosen);
@@ -135,7 +137,6 @@ renderStrategySelections=function(){if(mode!=='picks'){render();return}return pr
 renderPower=renderStrategySelections;
 tabs.addEventListener('click',e=>{const b=e.target.closest('button');if(b)switchMode(b.id.replace('rhp-ar-tab-',''))});
 panel.addEventListener('click',e=>{const d=e.target.closest('[data-ar-day]');if(d){day=d.dataset.arDay;chosen='';opened.clear();for(const k of ['meeting','time','type'])filters[k].clear();panel.querySelectorAll('.ar-checks').forEach(x=>{delete x.dataset.sig});render();return}const b=e.target.closest('[data-ar-race]');if(b){chosen=b.dataset.arRace;render();return}const link=e.target.closest('[data-ar-open-race]');if(link){chosen=link.dataset.arOpenRace;switchMode('all');panel.scrollIntoView({block:'start',behavior:'auto'});return}const step=e.target.closest('[data-ar-prev],[data-ar-next]');if(step){const times=[...panel.querySelectorAll('[data-ar-race]')];const i=times.findIndex(x=>x.dataset.arRace===chosen)+(step.hasAttribute('data-ar-prev')?-1:1);if(times[i]){chosen=times[i].dataset.arRace;render();const activeTime=[...panel.querySelectorAll('[data-ar-race]')].find(x=>x.dataset.arRace===chosen);activeTime?.scrollIntoView({block:'nearest',inline:'nearest'});panel.querySelector('[data-ar-card]')?.scrollIntoView({block:'start',behavior:'auto'})}return}if(e.target.closest('#ar-reset')){for(const k of ['meeting','time','type','discipline'])filters[k].clear();Object.assign(filters,{sort:'gap',minGap:'',minRelative:'',minWin:'',odds:'all',minOdds:'',maxOdds:'',tip:'all',status:'upcoming'});panel.querySelectorAll('.ar-checks').forEach(x=>{delete x.dataset.sig});for(const k of ['sort','minGap','minRelative','minWin','odds','minOdds','maxOdds','tip','status'])el('ar-'+k).value=filters[k];render()}});
-function stripSelect(){panel.querySelectorAll('[data-ar-race]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.arRace===chosen)))}
 panel.addEventListener('change',e=>{const t=e.target,k=t.dataset.arFilter;if(k){if(t.checked)filters[k].add(t.value);else filters[k].delete(t.value)}else if(t.id.startsWith('ar-')&&Object.hasOwn(filters,t.id.slice(3)))filters[t.id.slice(3)]=t.value;else return;render()});
 original.hidden=mode!=='picks';panel.hidden=mode==='picks';panel.setAttribute('aria-labelledby','rhp-ar-tab-'+mode);for(const k of ['picks','all','gaps'])el('rhp-ar-tab-'+k).setAttribute('aria-selected',String(mode===k));if(mode!=='picks'&&activeTab==='power')render();
 })();
