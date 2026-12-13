@@ -1,0 +1,240 @@
+name: Stage366 Monday - verified complete field metadata recovery
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage366-monday-field-metadata-repair.yml']
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: stage366-monday-external-reconciliation
+  cancel-in-progress: false
+jobs:
+  reconcile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      TARGET_DAY: '2026-12-14'
+      ASKED_DATE: '2026-12-14'
+      RESULT_DAY: '2026-12-13'
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore exact Stage365 candidate once
+        run: |
+          set -euo pipefail
+          mkdir -p stage366-input stage366-output
+          export GNUPGHOME="$RUNNER_TEMP/stage366-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          aid=16686861511;run=49138548205;sha=552ef833f9bcf9ef3dfb344973647caf545edecce9a67b1d242f0175b33ed81a
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+          curl --fail --location --show-error --retry 2 --connect-timeout 15 --max-time 1200 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output stage366-input/archive.zip "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          echo "$sha  stage366-input/archive.zip" | sha256sum --check
+          unzip -q stage366-input/archive.zip -d stage366-input
+          rm stage366-input/archive.zip
+          (cd stage366-input && sha256sum --check --strict SHA256SUMS)
+          cat stage366-input/state.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz
+          rm stage366-input/state.tar.gz.gpg.part-*
+          python -m pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7' 'beautifulsoup4>=4.12,<5'
+      - name: Reconcile exact dated identities and preserve successful repairs
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import collections as C,csv,json,sqlite3,shutil,pathlib as P,datetime as D,subprocess
+          from scripts import stage248_form_hpr as R,horse_identity_policy as I
+          T=R.T;T.VIEWS=("shared",)
+          T.S.M.TERMINAL.update({"rr":"REF","refusedtorace":"REF"})
+          db=R.DB/"shared/candidate.sqlite";ref=R.DB/"shared/candidate-reference.csv"
+          m=T.read(R.DB/"manifest.json");assert m["target"]==R.TARGET=="2026-12-14"
+          assert T.sha(db)==m["views"]["shared"]["database_sha256"] and T.sha(ref)==m["views"]["shared"]["reference_sha256"]
+          active=T.read(R.OUT/"historical-declaration-snapshot.json")["runners"]
+          cards={str(x["horse_id"]):x for x in active};assert len(cards)==336
+          prior=T.read(P.Path("stage366-input/summary.json"));assert prior["remaining_gaps"]==5
+          oldmonthly=T.read(R.OUT/"shared-monthly-source-audit.json")
+          evidence=T.read(R.OUT/"stage365-external-evidence.json")
+          actions=[]
+          def note(kind,**x):
+              row={"kind":kind,**x};actions.append(row);print("STAGE366_ACTION",json.dumps(row,default=str),flush=True)
+          fields=[["936653","2026-09-04","Kempton (AW)",1074,"Rogue Crusader|Peaberry|Celtic Storm|Huwa Baree|Arlecchino's Moon|Lunar Blossom|Phantom Knight|Tojoannie|Rock Show|Kiril|Tarn Hows|Shorien",{},"https://www.racingpost.com/results/1079/kempton-aw/2026-09-04/925984/"],["946930","2026-11-04","Musselburgh",855,"Rich Belief|Galahad Threepwood|Queen Roslyn|Quercus Robur|Storm On Jura|Bollin Neil|Neddies Boy|Ned Broy|Sugarpiehoneybunch|Charlie Darling|Nothingbutadream",{},"https://www.racingpost.com/results/16/musselburgh/2026-11-04/930681/"],["946934","2026-11-04","Nottingham",765,"Campenaerts|Vince L'Amour|Maharajas Express|Sergeant Mayer|Rambuso Creek|Bear Rock|Fantasy Master|Emperor Caradoc|Smart Vision|Sonic Si",{},"https://www.racingpost.com/results/40/nottingham/2026-11-04/930688/"]]
+          pins={"2026-09-04":[],"2026-11-04":[]}
+          def name(n):return T.V.n(n)
+          # Authenticate pre-off snapshots and the full independently reviewed starter sets BEFORE database writes.
+          snapshots={}
+          for day in pins:
+              hashes=pins[day]+subprocess.check_output(["git","log","--all","--since="+day+"T00:00:00Z","--until="+day+"T23:59:59Z","--format=%H","--","data/racecards.json"],text=True).splitlines()
+              docs=[]
+              for sha in dict.fromkeys(hashes):
+                  try:
+                      z=json.loads(subprocess.check_output(["git","show",sha+":data/racecards.json"],stderr=subprocess.DEVNULL))
+                      stamp=D.datetime.fromisoformat(z["collected_at"].replace("Z","+00:00"))
+                      if stamp.date().isoformat()!=day:continue
+                      races=C.defaultdict(list)
+                      for h in z["runners"]:
+                          if h.get("date")==day:races[h["race_id"]].append(h)
+                      docs.append((sha,stamp,races))
+                  except (subprocess.CalledProcessError,ValueError,KeyError):continue
+              snapshots[day]=docs
+          preflight=[]
+          for raw,d,co,off,order,terminal,url in fields:
+              exp={name(n):("FINISHED",i) for i,n in enumerate(order.split("|"),1)}
+              exp.update({name(n):T.S.state({"position":v}) for n,v in terminal.items()})
+              assert T.rank_complete(exp),(raw,exp)
+              options=[]
+              for sha,stamp,races in snapshots[d]:
+                  for rid,g in races.items():
+                      h=g[0]
+                      if T.venue(h["course"])!=T.venue(co) or T.off(h)!=off:continue
+                      t=D.datetime.fromisoformat(h["race_time"].replace("Z","+00:00"))
+                      if stamp>=t:continue
+                      by={name(x["horse"]):x for x in g}
+                      if len(by)!=len(g) or not set(exp)<=set(by):continue
+                      if not all(all(by[n].get(k) for k in ("horse_id","sire","dam")) for n in exp):continue
+                      options.append((sha,stamp,rid,by))
+              if not options:
+                  note("preflight",raw=raw,status="HELD_NO_PREOFF_DECLARATION",source=url);continue
+              if len({x[2] for x in options})!=1 or any(len({(q[3][n]["horse_id"],I.key(q[3][n]["sire"]),I.key(q[3][n]["dam"])) for q in options})!=1 for n in exp):
+                  note("preflight",raw=raw,status="HELD_DECLARATION_IDENTITY_CONFLICT",source=url);continue
+              sha,stamp,rid,by=max(options,key=lambda x:x[1])
+              preflight.append((raw,d,co,off,exp,url,sha,rid,by))
+              note("preflight",raw=raw,status="FULL_PREOFF_DECLARATIONS_VERIFIED",race_id=rid,commit=sha,starters=len(exp),source=url)
+          # One targeted read of retained V135 for actual result metadata (not a career re-import).
+          src=R.retained_kaggle_source();assert (R.W/"retained-kaggle"/"verified").read_text().endswith("/135")
+          keys={(d,T.venue(co),raw) for raw,d,co,off,exp,url,sha,rid,by in preflight}
+          groups,meta=R.jumps_source_fields(src,keys)
+          bykey=C.defaultdict(list)
+          for rid,mm in meta.items():
+              a=mm[0];bykey[(a[1],T.venue(a[2]),str(a[10]))].append(rid)
+          plans=[]
+          for raw,d,co,off,exp,url,sha,drid,by in preflight:
+              ids=bykey[(d,T.venue(co),raw)]
+              if len(ids)!=1:note("field",raw=raw,status="HELD_SOURCE_RACE",matches=len(ids));continue
+              rid=ids[0];race,md=T.V.merge_values(meta[rid])
+              # Original pre-off field supplies exact race metadata absent from monthly CSV.
+              h0=next(iter(by.values()))
+              if not all(h0.get(k) for k in ("race_id","race_name","type","surface","distance_f")):
+                  note("metadata",raw=raw,status="HELD_MISSING_DECLARATION_METADATA",missing=[k for k in ("race_id","race_name","type","surface","distance_f") if not h0.get(k)]);continue
+              assert T.venue(h0["course"])==T.venue(race[2]) and h0["date"]==d
+              original_meta=list(race)
+              for i,v in ((3,h0["type"]),(4,h0["surface"]),(5,T.I.distance_f(h0["distance_f"],"distance_f")),(6,h0.get("going")),(7,h0.get("race_class")),(9,h0["race_name"])):
+                  if T.blank(race[i]) and not T.blank(v):race[i]=v
+              # Newbury official result corroborated by public final result, not a pre-off guess.
+              if False:
+                  race[6]="Good To Soft"
+                  note("going",raw=raw,source="https://www.horseracinguk.co.uk/racecards/2026-11-27/newbury/1535/",going=race[6])
+              note("metadata",raw=raw,before=original_meta[3:10],after=race[3:10],scope=T.Scope.classify(race[3],race[9],T.R.region(race[2])))
+              source={n:vv for n,vv in T.A.source_field(groups,rid).items() if any(T.V.st(x)[0]!="NR" for x in vv)}
+              if set(source)!=set(exp):note("field",raw=raw,status="HELD_SOURCE_STARTER_SET",source_only=sorted(set(source)-set(exp)),review_only=sorted(set(exp)-set(source)));continue
+              rows=[];issues=[]
+              for n,vv in source.items():
+                  c=by[n]
+                  row,diffs=T.V.merge_values(vv,ignore=(7,8))
+                  optional={5,6,11,12,13,14,15,16,19,20,21,22}
+                  for j in set(diffs)&optional:row[j]=None
+                  if set(diffs)-optional-{1,2}:issues.append((n,"source_variants",diffs));continue
+                  if any(I.conflict(c,T.V.aid(v)) or I.conflict_value(c["horse"],v[3]) for v in vv):issues.append((n,"pedigree_conflict"));continue
+                  if any(T.V.st(v)[0]!="UNKNOWN" and T.V.st(v)!=exp[n] for v in vv):issues.append((n,"outcome_conflict"));continue
+                  # A full unique dated field supplies identities, even if the historical source has blank IDs.
+                  if any(not v[17] or not v[18] for v in vv) and not any(I.exact(c,T.V.aid(v)) for v in vv):
+                      issues.append((n,"missing_pedigree_link"));continue
+                  row[2]=c["horse_id"];row[1]="id:"+c["horse_id"]
+                  row[3]=c["horse"];row[4]=T.I.normname(row[3]);row[17]=c["sire"];row[18]=c["dam"];row[8],row[7]=exp[n]
+                  if not row[9] or not row[10]:issues.append((n,"actual_trainer_jockey_missing"));continue
+                  rows.append(row)
+              data=(race[:9],sorted(rows,key=lambda x:x[1]),race[9],race[10])
+              if md or issues or len(rows)!=len(exp) or not T.valid_field(data):
+                  note("field",raw=raw,status="HELD_COMPLETE_FIELD_VALIDATION",issues=issues,metadata=md,race=race[:10],complete_rank=T.rank_complete({name(x[3]):T.V.st(x) for x in rows}),missing_runner_metadata={str(i):sum(not x[i] for x in rows) for i in (2,9,10,17,18)},unique_ids=len({x[2] for x in rows}),rows=len(rows));continue
+              wanted={str(x["horse_id"]) for x in oldmonthly for q in x.get("missing_starts",[]) if str(q.get("source_race_id"))==raw}
+              if not all(sum(I.exact(cards[h],T.V.aid(x)) for x in rows)==1 for h in wanted):
+                  note("field",raw=raw,status="HELD_TARGET_IDENTITY");continue
+              plans.append((raw,d,co,exp,url,drid,by,data))
+          # Apply independently validated fields; if already present, correct only exact original field references.
+          for raw,d,co,exp,url,drid,by,data in plans:
+              try:
+                  race,rows,title,sourceid=data
+                  incoming={name(x[3]):x for x in rows}
+                  refs=T.refmap(ref);matches=[]
+                  with sqlite3.connect(db) as c:
+                      for rid,course in c.execute("select id,course from historical_races where race_date=?",(d,)):
+                          if T.venue(course)!=T.venue(co):continue
+                          full=T.get_full(c,rid);old={name(x[3]):x for x in full[1] if T.V.st(x)[0]!="NR"}
+                          if set(old)==set(exp) and len(old)==sum(T.V.st(x)[0]!="NR" for x in full[1]):
+                              matches.append((rid,full[0],old))
+                  if len(matches)>1:note("field",raw=raw,status="HELD_DUPLICATE_EXISTING_FIELD");continue
+                  if matches:
+                      rid,oldrace,old=matches[0]
+                      if not all(I.exact(T.V.aid(x),T.V.aid(incoming[n])) and T.V.st(x) in (exp[n],("UNKNOWN",None)) for n,x in old.items()):
+                          note("field",raw=raw,status="HELD_EXISTING_IDENTITY_OR_OUTCOME");continue
+                      # Update exact missing outcomes/metadata via existing merge. Metadata is retained rather than overwritten.
+                      aligned_race=[rid,*oldrace[1:]]
+                      for i in range(3,8):
+                          if T.blank(aligned_race[i]):aligned_race[i]=race[i]
+                      aligned=(aligned_race,[[rid,*x[1:]] for x in rows],title,sourceid)
+                      status=T.merge_field(db,ref,aligned)
+                      if status not in ("ALREADY_PRESENT","REPAIRED_EXISTING_FIELD"):
+                          note("field",raw=raw,status=status);continue
+                      # Restore only verified eligible scope, no invented race or duplicate.
+                      if not T.eligible_ref(T.refmap(ref).get(rid)):
+                          with ref.open(encoding="utf-8-sig",newline="") as f:reader=csv.DictReader(f);headers=reader.fieldnames;records=list(reader)
+                          rr=[x for x in records if x["stage2_race_id"]==rid]
+                          if len(rr)!=1:note("field",raw=raw,status="HELD_REFERENCE_NOT_UNIQUE");continue
+                          rr[0].update(race_type=race[3],race_name=title,region_scope=T.R.region(race[2]),source_race_id=sourceid)
+                          if not T.eligible_ref(rr[0]):note("field",raw=raw,status="HELD_SCOPE");continue
+                          with ref.open("w",encoding="utf-8",newline="") as f:writer=csv.DictWriter(f,fieldnames=headers);writer.writeheader();writer.writerows(records)
+                          status="EXACT_EXISTING_REFERENCE_REPAIRED"
+                  else:
+                      status=T.merge_field(db,ref,data)
+                  note("field",raw=raw,status=status,source=url,declaration_race=drid)
+              except Exception as e:note("field",raw=raw,status="HELD_EXCEPTION",error=type(e).__name__+": "+str(e)[:250])
+          h=cards["hrs_17396902803"]
+          assert h["horse"]=="Clear Folly" and I.key(h["sire"])==I.key("Crystal Ocean") and I.key(h["dam"])==I.key("Folie Dancer")
+          urls=["https://m.attheraces.com/festivals/jumps/form/horse/Clear-Folly/3961875?raceid=1633138","https://www.sportinglife.com/racing/profiles/horse/1248562"]
+          evidence.setdefault("scope",[]).append({**{k:h[k] for k in ("horse","horse_id","sire","dam")},"date":R.TARGET,"classification":"VERIFIED_DEBUTANT","verified_by":"external_review","sources":urls})
+          note("scope",horse=h["horse"],status="VERIFIED_DEBUTANT",sources=urls)
+          previous=T.grouped(T.read(T.DATA/"racecards-archive.json",{}).get("runners",[]),R.PREV)
+          ov=T.overlap(active,previous)
+          index=T.read(R.DB/"stage248-monthly-source-index.json")
+          monthly=R.monthly_compare(active,index)
+          reviews=R.monthly_gate(R.reviews(active,ov,evidence),monthly)["shared"]
+          remaining={str(x["horse_id"]) for x in reviews if R.gap(x) or x["status"]=="PENDING_SAME_DAY_RESULT"}|{str(x["horse_id"]) for x in monthly["shared"] if x.get("missing_starts") or x.get("conflicts") or x.get("richer_source_fields")}
+          with sqlite3.connect(db) as c:
+              assert c.execute("pragma quick_check").fetchone()==("ok",) and not c.execute("pragma foreign_key_check").fetchone()
+              last,n=c.execute("select max(race_date),count(*) from historical_races").fetchone();assert last<R.TARGET
+          report={"target":R.TARGET,"active_runners":len(active),"original_gaps":5,"remaining_gaps":len(remaining),"coverage":round(100*(len(active)-len(remaining))/len(active),2),"remaining_horses":[cards[x]["horse"] for x in sorted(remaining)],"status_counts":dict(C.Counter(x["status"] for x in reviews)),"historical_through":last,"historical_races":n,"sunday_results":"PENDING_FINAL_RECONCILIATION","score_ready":False,"production_changed":False}
+          T.dump(R.OUT/"shared-form-review.json",reviews);T.dump(R.OUT/"shared-monthly-source-audit.json",monthly["shared"])
+          T.dump(R.OUT/"stage365-external-evidence.json",evidence)
+          T.dump("stage366-output/summary.json",report);T.dump("stage366-output/actions.json",actions)
+          T.dump("stage366-output/remaining.json",{"form":[x for x in reviews if str(x["horse_id"]) in remaining],"monthly":[x for x in monthly["shared"] if str(x["horse_id"]) in remaining]})
+          m["views"]["shared"].update({"through":last,"races":n,"database_sha256":T.sha(db),"reference_sha256":T.sha(ref)})
+          m["score_ready"]=False;T.dump(R.DB/"manifest.json",m)
+          shutil.rmtree(R.W/"retained-kaggle",ignore_errors=True)
+          print("STAGE366_SUMMARY",json.dumps(report),flush=True)
+          PY
+      - name: Preserve checkpoint
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage366-gnupg"
+          tar -cf - stage239-work/restored stage239-output | gzip -1 | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 3<<<"$HISTORY_BACKUP_PASSPHRASE" | split -b 256M -d -a 3 - stage366-output/state.tar.gz.gpg.part-
+          (cd stage366-output && sha256sum summary.json actions.json remaining.json state.tar.gz.gpg.part-* > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage366-monday-reconciled-${{ github.run_id }}
+          path: stage366-output/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Clean private files
+        if: always()
+        run: rm -rf stage366-input stage239-work stage239-output "$RUNNER_TEMP/stage366-gnupg"
