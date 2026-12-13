@@ -1,0 +1,49 @@
+name: Stage376 - Monday targeted scoring issue readback
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage376-monday-scoring-readback.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - name: Read verified saved scoring issue list without rescoring
+        run: |
+          set -euo pipefail
+          mkdir -p input/private
+          export GNUPGHOME="$RUNNER_TEMP/stage376-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          aid=16698743110;run=49165280671;sha=40f53c83e9c07b8c3f32e45dee433cbb1d05de66c4d15aa035ad7a1109276ba2
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+          curl --fail --location --show-error --retry 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output input/archive.zip "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          echo "$sha  input/archive.zip" | sha256sum --check
+          unzip -q input/archive.zip -d input
+          (cd input && sha256sum --check --strict SHA256SUMS)
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt input/state.tar.gz.gpg 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C input/private
+          python - <<'PY'
+          import json,hashlib,pathlib as P
+          root=P.Path("input/private");r=json.loads(P.Path("input/receipt.json").read_text())
+          assert r["date"]=="2026-12-14" and r["selected_races"]==26 and r["eligible_races"]==33
+          assert {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in root.iterdir()}==r["files"]
+          issues=json.loads((root/"issues.json").read_text())
+          for i in issues:print("STAGE376_ISSUE",json.dumps(i),flush=True)
+          picks=json.loads((root/"race-selections.json").read_text())
+          for p in picks:
+              if not p["rank1"]:print("STAGE376_PENDING",json.dumps({k:p[k] for k in ("race_id","course","race_time","category","field_size")}),flush=True)
+          cards=json.loads((root/"scoring-cards.json").read_text())
+          for h in cards["runners"]:
+              if h["race_id"]=="rac_32307543970":print("STAGE376_PLUMPTON",json.dumps({k:h.get(k) for k in ("horse","horse_id","form","sire","dam","last_run")}),flush=True)
+          print("STAGE376_SUMMARY",json.dumps({"target":r["date"],"saved_rankings":26,"issues":len(issues),"read_only":True}),flush=True)
+          PY
+      - name: Clean private files
+        if: always()
+        run: rm -rf input "$RUNNER_TEMP/stage376-gnupg"
