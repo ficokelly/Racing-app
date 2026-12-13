@@ -1,0 +1,114 @@
+name: Stage362 - December Balanced absolute PP gap research
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage362-december-pp-gap-research.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - name: Restore verified probability and taxonomy archives
+        run: |
+          set -euo pipefail
+          mkdir -p inputs output
+          export GNUPGHOME="$RUNNER_TEMP/stage362-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          restore() {
+            local label="$1" aid="$2" run="$3" sha="$4" d="inputs/$1"
+            mkdir -p "$d/private"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+            curl --fail --location --show-error --retry 2 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" -o "$d/archive.zip" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+            echo "$sha  $d/archive.zip" | sha256sum --check
+            unzip -q "$d/archive.zip" -d "$d"
+            (cd "$d" && sha256sum --check --strict SHA256SUMS)
+            gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$d/state.tar.gz.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$d/private"
+          }
+          restore probability 16558263349 48850928386 18e22e309383539aa3a2e27e023be5e8423ef8137caf58ee22afc221386e0b49
+          restore taxonomy 16543067855 48822389261 2899ad0da3a1810ec0d3eca41763a64028d546ecf2cb895887811dcd7768d750
+      - name: Calculate absolute probability gap bands on exact approved routes
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, pathlib as P, hashlib, collections as C, math, csv
+          def read(p): return json.loads(P.Path(p).read_text())
+          for d in P.Path("inputs").iterdir():
+              receipt=read(d/("report.json" if (d/"report.json").is_file() else "receipt.json"))
+              assert {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in (d/"private").iterdir()}==receipt["files"]
+          cal=read("inputs/probability/private/horse-probability-calibration.json")
+          tax=read("inputs/taxonomy/private/canonical-race-types.json")
+          assert len(cal)==191743 and len(tax)==2914
+          routes={"CHASE_BEGINNERS_CHASE":"D2:D2_ENHANCED_DISCIPLINE","CHASE_OPEN_HANDICAP":"STAGE99_E_BALANCED_NH_REPLAY","CHASE_RATED_NOVICE":"D2_ENHANCED_BOTH_DISCIPLINE","HURDLE_JUVENILE_HURDLE":"D2_ENHANCED_RANK2_SUBTYPE","HURDLE_MAIDEN":"STAGE148_B2_NATIVE_A_FEATURE_REPLAY","HURDLE_JUVENILE_MAIDEN_HURDLE":"STAGE148_B2_NATIVE_A_FEATURE_REPLAY","CHASE_NOVICE_HANDICAP":"D2_STAGE52_TRENDS_BOTH_DISCIPLINE","HURDLE_NOVICE":"LEGACY_A_NATIVE_HISTORICAL","HURDLE_OPEN_HANDICAP":"STAGE35:STAGE35_FROZEN_HIERARCHICAL","HURDLE_NOVICE_HANDICAP":"D2_STAGE52_TRENDS_BOTH_DISCIPLINE","AW_OPEN_HANDICAP":"LEGACY_A_NATIVE_HISTORICAL","AW_NOVICE":"LEGACY_C_V2_NATIVE_HISTORICAL","NH_FLAT_BUMPER_OPEN":"ABC:STAGE30_C-021-gap14","AW_CLASSIFIED_STAKES":"LEGACY_A_NATIVE_HISTORICAL","AW_MAIDEN":"LEGACY_A_NATIVE_HISTORICAL"}
+          # Exact Saturday published route map, reused by Sunday, no inferred routes.
+          ix={(r["model"],r["race_id"]):r for r in cal}
+          assert len(ix)==len(cal)
+          excluded=C.Counter(); eligible=[]; coverage=C.defaultdict(C.Counter)
+          for rid,t in tax.items():
+              cat=t["canonical_type"];m=routes.get(cat)
+              if not m:
+                  excluded[cat]+=1;continue
+              c=coverage[cat];c["target"]+=1
+              r=ix.get((m,rid))
+              if r is None:c["missing_model"]+=1;continue
+              if r["p1"] is None or r["p2"] is None:c["missing_probability"]+=1;continue
+              assert all(math.isfinite(float(r[k])) for k in ("p1","p2","rank1_pnl","rank2_pnl"))
+              assert 0<=r["p1"]<=1 and 0<=r["p2"]<=1
+              gap=(r["p1"]-r["p2"])*100
+              assert abs(gap-100*r["probability_gap"])<1e-6
+              c["available"]+=1
+              c[r["probability_basis"]]+=1
+              eligible.append(dict(r,category=cat,canonical_discipline=t["canonical_discipline"],gap_pp=gap))
+          assert len({r["race_id"] for r in eligible})==len(eligible)
+          def metrics(rs):
+              n=len(rs)
+              if not n:return dict(n=0,w1=0,w2=0,sr1=None,roi1=None,sr2=None,roi2=None,top2_sr=None,both_roi=None,profit1=0,capped_roi1=None)
+              w1=sum(int(r["rank1_win"]) for r in rs);w2=sum(int(r["rank2_win"]) for r in rs)
+              p1=math.fsum(r["rank1_pnl"] for r in rs);p2=math.fsum(r["rank2_pnl"] for r in rs)
+              return dict(n=n,w1=w1,w2=w2,sr1=100*w1/n,roi1=100*p1/n,sr2=100*w2/n,roi2=100*p2/n,top2_sr=100*(w1+w2)/n,both_roi=50*(p1+p2)/n,profit1=p1,capped_roi1=100*math.fsum(min(r["rank1_pnl"],20) for r in rs)/n)
+          bounds=[0,5,10,15,20,25,30,math.inf]
+          out=[]
+          def emit(dimension,group,rs):
+              for i,(lo,hi) in enumerate(zip(bounds,bounds[1:])):
+                  band=f"{lo}-{hi}" if math.isfinite(hi) else "30+"
+                  z=[r for r in rs if lo<=r["gap_pp"]<hi]
+                  out.append(dict(dimension=dimension,group=group,kind="band",gap=band,**metrics(z)))
+              for lo in bounds[:-1]:
+                  out.append(dict(dimension=dimension,group=group,kind="minimum",gap=str(lo),**metrics([r for r in rs if r["gap_pp"]>=lo])))
+              neg=[r for r in rs if r["gap_pp"]<0]
+              if neg:out.append(dict(dimension=dimension,group=group,kind="negative",gap="<0",**metrics(neg)))
+          emit("overall","ALL",eligible)
+          for dim in ("category","canonical_discipline","model","probability_basis"):
+              for group in sorted({r[dim] for r in eligible}):
+                  emit(dim,group,[r for r in eligible if r[dim]==group])
+          for yr in sorted({r["date"][:4] for r in eligible}):
+              emit("year",yr,[r for r in eligible if r["date"].startswith(yr)])
+          # Fixed thresholds by category and year, to assess retrospective stability.
+          for cat in sorted(routes):
+              for yr in sorted({r["date"][:4] for r in eligible if r["category"]==cat}):
+                  emit("category_year",cat+" "+yr,[r for r in eligible if r["category"]==cat and r["date"].startswith(yr)])
+          report=dict(status="COMPLETE",archive_pairs=len(cal),source_races=len(tax),eligible=len(eligible),coverage=coverage,unmapped_types=excluded,routes=routes,production_changed=False,limitations=["Fixed current route map applied retrospectively, not prospective validation; selected models may overlap development periods.","Unsupported probabilities excluded; native and score-calibrated probability results reported separately.","Gap is absolute percentage points, not relative advantage. Negative gaps reported separately. No inferred routes."])
+          P.Path("output/receipt.json").write_text(json.dumps(report,indent=2))
+          P.Path("output/gap-summary.json").write_text(json.dumps(out,indent=2,allow_nan=False))
+          with open("output/gap-summary.csv","w",newline="") as f:
+              w=csv.DictWriter(f,fieldnames=list(out[0]));w.writeheader();w.writerows(out)
+          print("STAGE362_RECEIPT",json.dumps(report),flush=True)
+          for row in out:
+              if row["dimension"] in ("overall","category","probability_basis","canonical_discipline","year"):
+                  print("STAGE362_RESULT",json.dumps(row),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage362-december-pp-gap-summary-${{ github.run_id }}
+          path: output/
+          retention-days: 30
+          if-no-files-found: error
+      - name: Clean private source archives
+        if: always()
+        run: rm -rf inputs "$RUNNER_TEMP/stage362-gnupg"
