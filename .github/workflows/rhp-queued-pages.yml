@@ -1,0 +1,178 @@
+name: Racing Hot Pots - Queued website deployment
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Publish even if the public files have not changed
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - '*.html'
+      - '*.png'
+      - '*.webmanifest'
+      - 'OneSignalSDK*Worker.js'
+      - 'scripts/*.js'
+      - 'data/*.json'
+      - 'data/odds-archive/chart-history.json'
+      - 'data/model-performance/**'
+      - 'data/strike-rates-by-date/**'
+      - 'data/strategy-commentary-archive/**'
+      - 'data/racing-results/**'
+      - 'data/daily-models/**'
+      - '.github/workflows/rhp-queued-pages.yml'
+  schedule:
+    # Also pick up data commits made with GITHUB_TOKEN, which may not trigger push workflows.
+    - cron: '3,13,23,33,43,53 * * * *'
+concurrency:
+  group: rhp-website-production
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      pages: read
+    outputs:
+      publish: ${{ steps.package.outputs.publish }}
+      commit: ${{ steps.package.outputs.commit }}
+      fingerprint: ${{ steps.package.outputs.fingerprint }}
+    steps:
+      - name: Checkout latest main snapshot (public website files only)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*.html
+            /*.png
+            /*.webmanifest
+            /OneSignalSDK*Worker.js
+            /scripts/*.js
+            /data/aw2-track-stats.json
+            /data/combined-14d-route-map.json
+            /data/form-results.json
+            /data/form-price-*.json
+            /data/latest-odds.json
+            /data/odds-history.json
+            /data/power-favs-results.json
+            /data/race-results.json
+            /data/racecards*.json
+            /data/strike-rates.json
+            /data/strategy-*.json
+            /data/model-*.json
+            /data/nonrunner-monitor.json
+            /data/roi-notifications.json
+            /data/value-*.json
+            /data/odds-archive/chart-history.json
+            /data/model-performance/
+            /data/strike-rates-by-date/
+            /data/strategy-commentary-archive/
+            /data/racing-results/
+            /data/daily-models/
+      - name: Package and validate static browser files
+        id: package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force || false }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib,json,os,pathlib as P,shutil,subprocess
+          root=P.Path(".")
+          dest=P.Path("_site");dest.mkdir()
+          patterns=["*.html","*.png","*.webmanifest","OneSignalSDK*Worker.js","scripts/*.js",
+                    "data/aw2-track-stats.json","data/combined-14d-route-map.json","data/form-results.json",
+                    "data/form-price-*.json","data/latest-odds.json","data/odds-history.json",
+                    "data/power-favs-results.json","data/race-results.json","data/racecards*.json",
+                    "data/strike-rates.json","data/strategy-*.json","data/model-*.json",
+                    "data/nonrunner-monitor.json","data/roi-notifications.json","data/value-*.json",
+                    "data/odds-archive/chart-history.json","data/model-performance/**/*.json",
+                    "data/strike-rates-by-date/**/*.json","data/strategy-commentary-archive/**/*.json",
+                    "data/racing-results/**/*.json","data/daily-models/**/*.json"]
+          files=sorted({p for pat in patterns for p in root.glob(pat) if p.is_file() and not p.is_symlink()})
+          required=["index.html","combined-14d.html","form-price.html","model-z.html","price-aware.html",
+                    "manifest.webmanifest","racing-icon.png","racing-icon-512.png",
+                    "OneSignalSDKWorker.js","OneSignalSDKUpdaterWorker.js",
+                    "scripts/hot_pots_all_runners.js","scripts/stage154_notification_ui.js",
+                    "data/latest-odds.json","data/odds-history.json","data/odds-archive/chart-history.json",
+                    "data/racecards.json","data/racecards-archive.json","data/race-results.json",
+                    "data/strike-rates.json","data/strategy-combined-14d.json","data/strategy-combined-14d-results.json",
+                    "data/roi-notifications.json","data/form-price-opportunities.json","data/form-price-paper-history.json",
+                    "data/model-z-status.json","data/model-z-strategies.json","data/value-opportunities.json","data/value-paper-history.json"]
+          assert set(map(P.Path,required))<=set(files),("Missing required public files",sorted(set(map(P.Path,required))-set(files)))
+          h=hashlib.sha256();size=0
+          for p in files:
+              b=p.read_bytes()
+              if p.suffix==".json":json.loads(b)
+              size+=len(b);h.update(str(p).encode()+b"\0"+hashlib.sha256(b).digest())
+              out=dest/p;out.parent.mkdir(parents=True,exist_ok=True);out.write_bytes(b)
+          assert size<500_000_000,("Static site too large",size)
+          commit=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip()
+          fp=h.hexdigest()
+          (dest/".nojekyll").touch()
+          (dest/"rhp-deploy-manifest.json").write_text(json.dumps({"commit":commit,"fingerprint":fp,"files":len(files),"bytes":size},sort_keys=True)+"\n")
+          with open(os.environ["GITHUB_OUTPUT"],"a") as o:o.write(f"commit={commit}\nfingerprint={fp}\n")
+          print("RHP_STATIC_SITE_VALIDATED",json.dumps({"commit":commit,"fingerprint":fp,"files":len(files),"bytes":size}))
+          PY
+          node --check _site/scripts/hot_pots_all_runners.js
+          node --check _site/scripts/stage154_notification_ui.js
+          # Never modify repository Pages settings from this workflow.
+          source_type=$(gh api "repos/$GITHUB_REPOSITORY/pages" --jq .build_type 2>/dev/null || echo unknown)
+          if [ "$source_type" != workflow ]; then
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Static site validated. Set Settings > Pages > Source to GitHub Actions to activate the queued deployment."
+            exit 0
+          fi
+          fingerprint=$(python -c 'import json;print(json.load(open("_site/rhp-deploy-manifest.json"))["fingerprint"])')
+          live=$(curl -fsSL --max-time 15 "https://ficokelly.github.io/Racing-app/rhp-deploy-manifest.json?v=$GITHUB_RUN_ID" | jq -r '.fingerprint // empty' || true)
+          if [ "$FORCE" != true ] && [ "$live" = "$fingerprint" ]; then
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "RHP_NO_CHANGE: latest public website files already deployed"
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Configure existing GitHub Pages site
+        if: steps.package.outputs.publish == 'true'
+        uses: actions/configure-pages@v5
+      - name: Upload validated website artifact
+        if: steps.package.outputs.publish == 'true'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+  deploy:
+    needs: build
+    if: needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy validated snapshot
+        id: deployment
+        uses: actions/deploy-pages@v4
+      - name: Verify published manifest
+        env:
+          EXPECTED: ${{ needs.build.outputs.fingerprint }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4 5 6; do
+            actual=$(curl -fsSL --max-time 15 "https://ficokelly.github.io/Racing-app/rhp-deploy-manifest.json?v=$GITHUB_RUN_ID-$attempt" | jq -r '.fingerprint // empty' || true)
+            if [ "$actual" = "$EXPECTED" ]; then
+              echo "RHP_LIVE_DEPLOYMENT_VERIFIED $EXPECTED"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::Pages reported deployment complete, but live manifest could not yet be verified."
+          exit 1
