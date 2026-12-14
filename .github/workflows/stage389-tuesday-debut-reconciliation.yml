@@ -1,0 +1,122 @@
+name: Stage389 Tuesday - consolidated externally reviewed reconciliation
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage389-tuesday-debut-reconciliation.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage389-tuesday-debut-reconciliation
+  cancel-in-progress: false
+jobs:
+  reconcile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      TARGET_DAY: '2026-12-15'
+      ASKED_DATE: '2026-12-15'
+      RESULT_DAY: '2026-12-14'
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore exact Stage387 candidate once
+        run: |
+          set -euo pipefail
+          mkdir -p stage389-input stage389-output
+          export GNUPGHOME="$RUNNER_TEMP/stage389-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          aid=16800382699;run=49371594161;sha=70e0ec5dc5aeadeb6319ec03971025d65918abaee0fff464b820918ebdd9a6cc
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+          curl --fail --location --show-error --retry 2 --connect-timeout 15 --max-time 1200 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output stage389-input/archive.zip "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          echo "$sha  stage389-input/archive.zip" | sha256sum --check
+          unzip -q stage389-input/archive.zip -d stage389-input
+          rm stage389-input/archive.zip
+          (cd stage389-input && sha256sum --check --strict SHA256SUMS)
+          cat stage389-input/state.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz
+          rm stage389-input/state.tar.gz.gpg.part-*
+          python -m pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7' 'beautifulsoup4>=4.12,<5'
+      - name: Apply all four externally reviewed debutant identities
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import collections as C, csv,json,sqlite3,shutil,pathlib as P
+          from scripts import stage248_form_hpr as R
+          T=R.T;T.VIEWS=("shared",)
+          db=R.DB/"shared/candidate.sqlite";ref=R.DB/"shared/candidate-reference.csv"
+          m=T.read(R.DB/"manifest.json");assert m["target"]==R.TARGET=="2026-12-15"
+          assert T.sha(db)==m["views"]["shared"]["database_sha256"] and T.sha(ref)==m["views"]["shared"]["reference_sha256"]
+          active=T.read(R.OUT/"historical-declaration-snapshot.json")["runners"]
+          cards={str(x["horse_id"]):x for x in active};assert len(cards)==93
+          before=T.read(R.OUT/"shared-form-review.json"); oldmonthly=T.read(R.OUT/"shared-monthly-source-audit.json")
+          original=T.read(P.Path("stage389-input/gap-worklist.json"))
+          gapids={str(x["horse_id"]) for rows in original.values() for x in rows};assert len(gapids)==4
+          evidence=R.evidence(); actions=[]
+          reviewed=[
+              ("hrs_17395641816","Mohave Desert","Frankel","Toinette",["https://m.attheraces.com/form/horse/Mohave-Desert/IRE/3956224?raceid=1637905","https://www.sportinglife.com/racing/profiles/horse/1245838"]),
+              ("hrs_17396579473","Moonlight Romance","Starspangledbanner","Moon Palace",["https://m.attheraces.com/racecard/Wolverhampton/15-December-2026/1700","https://www.racingpost.com/profile/horse/10116807/moonlight-romance/form/"]),
+              ("hrs_17396963297","Galactic Force","Starspangledbanner","Guavia",["https://paddocksense.com/races/2026-12-15/wolverhampton-aw/1700/","https://www.racingpost.com/racecards/513/wolverhampton-aw/2026-12-15/","https://www.racingtv.com/profiles/horse/galactic-force-germany"]),
+              ("hrs_17396966426","Holy Roman Star","Holy Roman Emperor","Imminent",["https://www.proformracing.com/horse/1038374/holy-roman-star","https://m.attheraces.com/racecard/Wolverhampton/15-December-2026/1730"])
+          ]
+          assert {x[0] for x in reviewed}==gapids
+          old={str(x["horse_id"]):x for x in before}
+          monthly_old={str(x["horse_id"]):x for x in oldmonthly}
+          for hid,name,sire,dam,urls in reviewed:
+              h=cards[hid];v=old[hid];q=monthly_old[hid]
+              assert h["horse"]==name and h["sire"]==sire and h["dam"]==dam
+              assert v["status"]=="POSSIBLE_DEBUT" and v["eligible_starts"]==0 and v["exact_pedigree_starts"]==0
+              assert not any(q[k] for k in ("missing_starts","conflicts","richer_source_fields"))
+              e={**{k:h[k] for k in ("horse","horse_id","sire","dam")},"date":R.TARGET,"classification":"VERIFIED_DEBUTANT","verified_by":"external_review","sources":urls}
+              evidence.setdefault("scope",[]).append(e);actions.append(e)
+              print("STAGE389_ACTION",json.dumps(e),flush=True)
+          amended=set()
+          # Audit saved census and existing index, no repeated career import.
+          index=T.read(R.DB/"stage248-monthly-source-index.json")
+          assert index["version"]==135
+          previous=T.grouped(T.read(T.DATA/"racecards-archive.json",{}).get("runners",[]),R.PREV)
+          ov=T.overlap(active,previous)
+          monthly=R.monthly_compare(active,index)
+          reviews=R.monthly_gate(R.reviews(active,ov,evidence),monthly)["shared"]
+          remaining={str(x["horse_id"]) for x in reviews if R.gap(x) or x["status"]=="PENDING_SAME_DAY_RESULT"}|{str(x["horse_id"]) for x in monthly["shared"] if x.get("missing_starts") or x.get("conflicts") or x.get("richer_source_fields")}
+          with sqlite3.connect(db) as c:
+              assert c.execute("pragma quick_check").fetchone()==("ok",) and not c.execute("pragma foreign_key_check").fetchone()
+              last,n=c.execute("select max(race_date),count(*) from historical_races").fetchone();assert last<R.TARGET
+          report={"target":R.TARGET,"active_runners":len(active),"original_gaps":4,"remaining_gaps":len(remaining),"cleared_original":len(gapids-remaining),"coverage":round(100*(len(active)-len(remaining))/len(active),2),"remaining_horses":[cards[x]["horse"] for x in sorted(remaining)],"status_counts":dict(C.Counter(x["status"] for x in reviews)),"amended_races_verified":sorted(amended),"historical_through":last,"historical_races":n,"monday_results":"PENDING_FINAL_RECONCILIATION","score_ready":False,"production_changed":False}
+          T.dump(R.OUT/"shared-form-review.json",reviews);T.dump(R.OUT/"shared-monthly-source-audit.json",monthly["shared"])
+          T.dump(R.OUT/"stage389-external-evidence.json",evidence)
+          T.dump("stage389-output/summary.json",report);T.dump("stage389-output/actions.json",actions)
+          T.dump("stage389-output/remaining.json",[x for x in reviews if str(x["horse_id"]) in remaining])
+          m["views"]["shared"].update({"through":last,"races":n,"database_sha256":T.sha(db),"reference_sha256":T.sha(ref)})
+          m["score_ready"]=False;T.dump(R.DB/"manifest.json",m)
+          shutil.rmtree(R.W/"retained-kaggle",ignore_errors=True)
+          print("STAGE389_SUMMARY",json.dumps(report),flush=True)
+          assert not remaining,remaining
+          PY
+      - name: Preserve checkpoint
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage389-gnupg"
+          tar -cf - stage239-work/restored stage239-output | gzip -1 | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 3<<<"$HISTORY_BACKUP_PASSPHRASE" | split -b 256M -d -a 3 - stage389-output/state.tar.gz.gpg.part-
+          (cd stage389-output && sha256sum summary.json actions.json remaining.json state.tar.gz.gpg.part-* > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage389-tuesday-reconciled-${{ github.run_id }}
+          path: stage389-output/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Clean private files
+        if: always()
+        run: rm -rf stage389-input stage239-work stage239-output "$RUNNER_TEMP/stage389-gnupg"
