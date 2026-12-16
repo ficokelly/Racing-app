@@ -1,0 +1,123 @@
+name: Stage406 - Promote confirmed withdrawals in Wednesday rankings
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage406-wednesday-withdrawals.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: stage406-wednesday-withdrawals
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Promote explicitly withdrawn runners only; verify feed readback
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/stage406.py" <<'PY'
+          import json, datetime as D, pathlib as P, collections as C
+          from scripts.rhp_runner_eligibility import active_runner, eligibility
+          DAY="2026-12-16"
+          now=D.datetime.now(D.timezone.utc)
+          assert now.date().isoformat()==DAY
+          stamp=now.isoformat()
+          def read(p):return json.loads(P.Path(p).read_text())
+          def save(p,x):P.Path(p).write_text(json.dumps(x,indent=2,ensure_ascii=False,allow_nan=False)+"\n")
+          def date(x):return D.datetime.fromisoformat(x.replace("Z","+00:00"))
+          cards=read("data/racecards.json")
+          assert 0<=(now-date(cards["collected_at"])).total_seconds()<=7200,"STALE_DECLARATIONS"
+          grouped=C.defaultdict(dict)
+          for h in cards["runners"]:
+              if h.get("date")==DAY:grouped[h["race_id"]][str(h["horse_id"])]=h
+          feed_path=P.Path("data/strategy-combined-14d.json");daily_path=P.Path("data/strategy-december-balanced.json")
+          feed=read(feed_path);daily=read(daily_path)
+          assert daily["day"]==DAY and daily["races"]
+          archive={r["race_id"]:r for r in feed["races"] if r.get("date")==DAY}
+          assert set(archive)=={r["race_id"] for r in daily["races"]}
+          changed={};report=[];holds=[]
+          for r in daily["races"]:
+              rid=r["race_id"];rr=sorted(r["runners"],key=lambda h:h["rank"])
+              if date(r["race_time"])<=now:continue
+              current=grouped.get(rid,{})
+              ids={str(h["horse_id"]) for h in rr}
+              removed=[h for h in rr if str(h["horse_id"]) in current and eligibility(current[str(h["horse_id"])])=="NON_RUNNER"]
+              if not removed:continue
+              removed_ids={str(h["horse_id"]) for h in removed}
+              active={i for i,h in current.items() if active_runner(h)}
+              if active!=ids-removed_ids or len(active)<2:
+                  holds.append({"race_id":rid,"reason":"OTHER_FIELD_CHANGE"});continue
+              assert archive[rid]["rank1"]["horse_id"]==r["rank1"]["horse_id"]
+              assert archive[rid]["rank2"]["horse_id"]==r["rank2"]["horse_id"]
+              old_top=[h["horse"] for h in rr[:2]]
+              old_selection=r.get("selection")
+              remain=[dict(h) for h in rr if str(h["horse_id"]) not in removed_ids]
+              total=sum(h["win_probability"] for h in remain)
+              assert total>0 and abs(sum(h["win_probability"] for h in rr)-1)<1e-6
+              for i,h in enumerate(remain,1):
+                  h.setdefault("original_rank",h["rank"]);h.setdefault("original_probability",h["win_probability"])
+                  h.setdefault("probability_basis_before_withdrawals",h.get("probability_basis"))
+                  h.update(rank=i,win_probability=h["win_probability"]/total,probability_basis="CONDITIONAL_ON_VERIFIED_WITHDRAWALS_NOT_RESCORED")
+                  h.update(estimated_win_probability=h["win_probability"],estimated_win_pct=100*h["win_probability"])
+              assert abs(sum(h["win_probability"] for h in remain)-1)<1e-6
+              new_top=[h["horse"] for h in remain[:2]]
+              if old_selection and old_top[0]!=new_top[0]:
+                  r["pre_withdrawal_selection"]=old_selection
+                  r["selection"]={**old_selection,"horse":new_top[0],"rank":1,"published_at":stamp,"pre_off_valid":True}
+                  r["published_at"]=stamp
+              if r.get("nap_nb") and old_top[0]!=new_top[0]:
+                  r["nap_nb"]=None;r["december_specials"]=[]
+              r.update(runners=remain,rank1=remain[0],rank2=remain[1],field_size=len(remain),declaration_validation="VERIFIED_NR_ONLY",probability_method="CONDITIONAL_ON_VERIFIED_WITHDRAWALS",race_status_corrected_at=stamp,removed_horse_ids=sorted(set(r.get("removed_horse_ids",[]))|removed_ids))
+              e={"race_id":rid,"course":r["course"],"time":r["time"],"withdrawn":[h["horse"] for h in removed],"previous_top_two":old_top,"current_top_two":new_top,"as_of":cards["collected_at"]}
+              r.setdefault("withdrawal_updates",[]).append(e);report.append(e);changed[rid]=r
+          if changed:
+              feed["races"]=[changed.get(r["race_id"],r) if r.get("date")==DAY else r for r in feed["races"]]
+              for doc in (feed,daily):
+                  doc["race_status_corrected_at"]=stamp
+                  doc["generated_at"]=stamp
+                  doc.setdefault("withdrawal_updates",[]).extend(report)
+              save(feed_path,feed);save(daily_path,daily)
+          save(P.Path("stage406-receipt.json"),{"target":DAY,"changed":report,"holds":holds,"races":len(daily["races"]),"cards_asof":cards["collected_at"]})
+          print("STAGE406_WITHDRAWALS",json.dumps({"changed":report,"holds":holds,"races":len(daily["races"])}),flush=True)
+          PY
+          python -m py_compile "$RUNNER_TEMP/stage406.py"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          for attempt in 1 2 3; do
+            git fetch origin main
+            git reset --hard origin/main
+            PYTHONPATH=. python "$RUNNER_TEMP/stage406.py"
+            git add data/strategy-combined-14d.json data/strategy-december-balanced.json
+            if ! git diff --cached --quiet; then
+              git commit -m 'Stage406 promote confirmed non-runners without changing remaining model rank order'
+              if ! git push origin HEAD:main; then sleep 3;continue;fi
+            fi
+            git fetch origin main
+            git show origin/main:data/strategy-december-balanced.json > "$RUNNER_TEMP/published.json"
+            python - <<'PY'
+          import json,pathlib as P,os
+          r=json.loads(P.Path("stage406-receipt.json").read_text())
+          feed=json.loads((P.Path(os.environ["RUNNER_TEMP"])/"published.json").read_text())
+          rows={x["race_id"]:x for x in feed["races"]}
+          for e in r["changed"]:
+              x=rows[e["race_id"]]
+              assert [x["rank1"]["horse"],x["rank2"]["horse"]]==e["current_top_two"]
+              assert not set(e["withdrawn"])&{h["horse"] for h in x["runners"]}
+          print("STAGE406_PUBLICATION_VERIFIED",json.dumps(r),flush=True)
+          PY
+            exit 0
+          done
+          exit 1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage406-withdrawals-${{ github.run_id }}
+          path: stage406-receipt.json
