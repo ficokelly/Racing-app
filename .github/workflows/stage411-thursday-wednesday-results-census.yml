@@ -1,0 +1,173 @@
+name: Stage411 Thursday - reconcile Wednesday results and retain outstanding census
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage411-thursday-wednesday-results-census.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage411-thursday-wednesday-results-census
+  cancel-in-progress: false
+jobs:
+  reconcile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      TARGET_DAY: '2026-12-17'
+      ASKED_DATE: '2026-12-17'
+      RESULT_DAY: '2026-12-16'
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore exact Stage410 candidate once
+        run: |
+          set -euo pipefail
+          mkdir -p stage411-input stage411-output
+          export GNUPGHOME="$RUNNER_TEMP/stage411-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          aid=17018146309;run=49834090336;sha=5e4d1356bc25af545ecbc022efc340febb84a269e741a86d0e29baea8a2ce6c6
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+          curl --fail --location --show-error --retry 2 --connect-timeout 15 --max-time 1200 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output stage411-input/archive.zip "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          echo "$sha  stage411-input/archive.zip" | sha256sum --check
+          unzip -q stage411-input/archive.zip -d stage411-input
+          rm stage411-input/archive.zip
+          (cd stage411-input && sha256sum --check --strict SHA256SUMS)
+          cat stage411-input/state.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz
+          rm stage411-input/state.tar.gz.gpg.part-*
+          python -m pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7' 'beautifulsoup4>=4.12,<5'
+      - name: Restore newest completed Wednesday verified result intake
+        run: |
+          set -euo pipefail
+          for day in 2026-12-16; do
+            mkdir -p "stage411-intake/$day"
+            gh api --paginate "repos/$GITHUB_REPOSITORY/actions/artifacts?name=stage248-intake-$day&per_page=100" --jq '.artifacts[] | select(.expired==false) | [.id,.workflow_run.id,.created_at,.digest] | @tsv' | sort -rk3 > "$RUNNER_TEMP/stage411-$day.tsv"
+            while IFS=$'\t' read -r aid run stamp digest; do
+              [ -n "$aid" ] || continue
+              if ! gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .path==".github/workflows/stage248-incremental-results.yml"' >/dev/null; then continue; fi
+              if ! curl --fail --location --show-error --retry 2 --connect-timeout 15 --max-time 120 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "stage411-intake/$day/archive.zip" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"; then continue; fi
+              if [[ "$digest" != sha256:* ]]; then continue; fi
+              echo "${digest#sha256:}  stage411-intake/$day/archive.zip" | sha256sum --check
+              unzip -q "stage411-intake/$day/archive.zip" -d "stage411-intake/$day"
+              rm "stage411-intake/$day/archive.zip"
+              test -s "stage411-intake/$day/checkpoint.json"
+              echo "STAGE411_INTAKE_ARTIFACT $day run=$run artifact=$aid"
+              break
+            done < "$RUNNER_TEMP/stage411-$day.tsv"
+          done
+      - name: Reconcile verified elapsed Wednesday results and identify each outstanding race
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import collections as C, datetime as D, json, sqlite3, pathlib as P
+          from scripts import stage248_form_hpr as R
+          T=R.T; J=R.Intake; T.VIEWS=("shared",)
+          db=R.DB/"shared/candidate.sqlite"; ref=R.DB/"shared/candidate-reference.csv"
+          m=T.read(R.DB/"manifest.json"); assert m["target"]==R.TARGET=="2026-12-17" and R.PREV=="2026-12-16"
+          assert T.sha(db)==m["views"]["shared"]["database_sha256"] and T.sha(ref)==m["views"]["shared"]["reference_sha256"]
+          prior=T.read("stage411-input/summary.json")
+          assert prior["target"]==R.TARGET and prior["active_runners"]==453 and prior["remaining_gaps"]==0 and prior["coverage"]==100
+          active=T.read(R.OUT/"historical-declaration-snapshot.json")["runners"];assert len(active)==453
+          reviews=T.read(R.OUT/"shared-form-review.json"); assert len(reviews)==453 and all(not R.gap(x) for x in reviews)
+          day=R.PREV; folder=P.Path("stage411-intake")/day; now=D.datetime.now(J.TZ)
+          archive=T.read(T.DATA/"racecards-archive.json",{}).get("runners",[])
+          retained=J.census(day,[],archive,[])
+          # Cross-checked independently against the 16 December published programme.
+          expected={"newbury":7,"ayr":7,"southwell":9,"kempton":9,"dundalk":8}
+          external_sources=["https://paddocksense.com/racing/2026-12-16/","https://racingcards.co.uk/todays-racing-cards/","https://racelab.uk/racecards"]
+          actions=[]
+          def note(kind,**x):
+              entry={"kind":kind,**x};actions.append(entry);print("STAGE411_ACTION",json.dumps(entry,default=str),flush=True)
+          merged=[]; profiles={}; held=[]; verified={}; abandoned=set(); mismatches=[]; state={}; summary={}; doc={"date":day,"results":[]}
+          groups=retained
+          if (folder/"checkpoint.json").is_file():
+              state=T.read(folder/"checkpoint.json");summary=T.read(folder/"state.json");doc=T.read(folder/"verified-results.json")
+              assert state["schema"]=="stage248-intake-v1" and state["result_day"]==day and doc["date"]==day
+              assert state["payload_sha256"]==J.digest(state["payload"])
+              groups=J.census(day,state["payload"]["declarations"],[],[])
+              note("intake_census",declared=len(groups),checked_at=summary.get("checked_at"),status=summary.get("status"),retained_only=sorted(set(retained)-set(groups)),intake_only=sorted(set(groups)-set(retained)))
+              # Complete result fields and actual people are independently validated by
+              # the intake and matching declaration, then merged conservatively.
+              merged,profiles,held=R.ingest(folder)
+              ok={x["race_id"] for x in merged if all(not s.startswith("HELD") for s in x["status"].values())}
+              refs=T.refmap(ref)
+              for q in doc["results"]:
+                  ids=[rid for rid,g in groups.items() if J.validate(q,g,now) is None]
+                  if len(ids)!=1:
+                      mismatches.append({"course":q.get("course"),"off":q.get("off_dt"),"matched_races":ids});continue
+                  rid=ids[0]
+                  if rid not in ok:continue
+                  a=groups[rid];by={J.horse(h["horse"]):h for h in a}
+                  target={T.V.n(h["horse"]):h for h in q["runners"] if J.outcome(h)[0]!="NR"}
+                  expected_outcomes={n:J.outcome(h) for n,h in target.items()}
+                  found=[]
+                  with sqlite3.connect(db) as c:
+                      for oldid,co in c.execute("select id,course from historical_races where race_date=?",(day,)):
+                          if T.venue(co)!=T.venue(a[0]["course"]) or not T.eligible_ref(refs.get(oldid)):continue
+                          _,rr=T.get_full(c,oldid)
+                          starters=[x for x in rr if T.V.st(x)[0]!="NR"]
+                          if len(starters)!=len(target) or {T.V.n(x[3]):T.V.st(x) for x in starters}!=expected_outcomes:continue
+                          if all(T.E.exact(by[J.horse(target[T.V.n(x[3])]["horse"])],T.V.aid(x)) and T.V.n(x[9])==T.V.n(target[T.V.n(x[3])]["trainer"]) and T.V.n(x[10])==T.V.n(target[T.V.n(x[3])]["jockey"]) for x in starters):found.append(oldid)
+                  if len(found)==1 and rid not in verified:
+                      verified[rid]=q;note("database_readback",race_id=rid,course=a[0]["course"],off=a[0]["race_time"],database_race_id=found[0],starters=len(target),status="VERIFIED_COMPLETE")
+                  else:held.append({"race_id":rid,"reason":"NONUNIQUE_OR_INCOMPLETE_DATABASE_READBACK","matches":found})
+              abandoned={x["race_id"] for x in summary.get("abandoned",[]) if x.get("race_id") in groups}
+          else:
+              note("intake_census",status="NO_COMPLETED_WEDNESDAY_INTAKE_ARTIFACT",declared=len(retained))
+          # Union with archive races preserves a missing declaration instead of silently
+          # removing it. Race time, course, and all outstanding IDs are emitted.
+          allgroups={**retained,**groups}
+          actual=C.Counter(T.venue(g[0]["course"]) for g in allgroups.values())
+          types=C.Counter(str(g[0].get("type")) for g in allgroups.values())
+          pending=[]; future=[]
+          for rid,g in allgroups.items():
+              if rid in verified or rid in abandoned:continue
+              h=g[0];clock=J.moment(h["race_time"]); rec={"race_id":rid,"course":h["course"],"off":clock.isoformat() if clock else h.get("race_time"),"type":h.get("type"),"declared":len(g)}
+              if clock and clock>now:future.append(rec)
+              else:
+                  rec["issues"]=[x for x in held if x.get("race_id")==rid]+[x for x in summary.get("pending",[]) if x.get("race_id")==rid]
+                  pending.append(rec)
+          pending.sort(key=lambda x:str(x["off"]));future.sort(key=lambda x:str(x["off"]))
+          for x in pending:note("elapsed_pending",**x)
+          for x in future:note("future",**x)
+          day_ready=(dict(actual)==expected and len(verified)+len(abandoned)==40 and not pending and not future and not held and not mismatches and not summary.get("metadata_reviews"))
+          with sqlite3.connect(db) as c:
+              assert c.execute("pragma quick_check").fetchone()==("ok",) and not c.execute("pragma foreign_key_check").fetchone()
+              last,n=c.execute("select max(race_date),count(*) from historical_races").fetchone();assert last<R.TARGET
+          census={"date":day,"declared":len(allgroups),"external_expected":40,"expected_by_meeting":expected,"actual_by_meeting":dict(actual),"discipline_counts":dict(types),"external_sources":external_sources,"verified":len(verified),"abandoned":len(abandoned),"elapsed_pending":len(pending),"future":len(future),"missing_race_ids":[x["race_id"] for x in pending+future],"held":held,"unmatched":mismatches,"intake_status":summary.get("status","NO_COMPLETED_INTAKE"),"intake_checked_at":summary.get("checked_at"),"status":"VERIFIED_COMPLETE" if day_ready else "PENDING_FINAL_RECONCILIATION"}
+          T.dump(R.OUT/("stage411-intake-"+day+".json"),{"summary":summary,"merged":merged,"held":held,"result_proof":doc,"verified_by_race":verified,"census":census,"pending":pending,"future":future})
+          if day_ready:T.dump(R.OUT/("reconciled-results-"+day+".json"),{"date":day,"results":[verified[k] for k in sorted(verified)],"verification":"STAGE411_VERIFIED_INTAKE_DATABASE_READBACK"})
+          report={**{k:prior[k] for k in ("target","active_runners","remaining_gaps","remaining_horses","coverage","status_counts")},"historical_through":last,"historical_races":n,"days":{day:census},"full_day_census_ready":day_ready,"wednesday_results":census,"score_ready":False,"production_changed":False,"trainer_jockey_rates":"PENDING_FINAL_14_DAY_CENSUS"}
+          T.dump("stage411-output/summary.json",report);T.dump("stage411-output/actions.json",actions);T.dump("stage411-output/remaining.json",{"elapsed":pending,"future":future,"held":held})
+          m["views"]["shared"].update({"through":last,"races":n,"database_sha256":T.sha(db),"reference_sha256":T.sha(ref)})
+          m["score_ready"]=False;T.dump(R.DB/"manifest.json",m)
+          print("STAGE411_SUMMARY",json.dumps(report),flush=True)
+          PY
+      - name: Preserve checkpoint
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage411-gnupg"
+          tar -cf - stage239-work/restored stage239-output | gzip -1 | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 3<<<"$HISTORY_BACKUP_PASSPHRASE" | split -b 256M -d -a 3 - stage411-output/state.tar.gz.gpg.part-
+          (cd stage411-output && sha256sum summary.json actions.json remaining.json state.tar.gz.gpg.part-* > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage411-thursday-wednesday-results-${{ github.run_id }}
+          path: stage411-output/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Clean private files
+        if: always()
+        run: rm -rf stage411-intake stage411-input stage239-work stage239-output "$RUNNER_TEMP/stage411-gnupg"
