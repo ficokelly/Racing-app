@@ -2511,18 +2511,18 @@ function restoreRefreshFiltersAfterFeed(){
 }
 let autoRefreshBusy=false,autoRefreshLastCheck=0;
 const rhpLiveSignatures=new Map();
-const rhpLiveFiles=['latest-odds.json','racecards.json','strategy-combined-14d.json','strategy-combined-14d-results.json','race-results.json'];
+const rhpLiveFiles=['latest-odds.json','racecards.json','strategy-combined-14d.json','strategy-december-balanced.json','strategy-combined-14d-results.json','race-results.json'];
 async function rhpFetchTimed(url,method='GET'){
  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),12000);
  try{const r=await fetch(url,{method,cache:'no-cache',signal:controller.signal});if(!r.ok)throw Error('Unavailable '+url);if(method==='HEAD')return r.headers.get('etag')||r.headers.get('last-modified')||null;return await r.json();}finally{clearTimeout(timer)}
 }
 async function rhpFetchChanged(file,force){
- const sources=['latest-odds.json','race-results.json'].includes(file)?[RHP_FAST_ODDS_BASE+file,'./data/'+file]:['./data/'+file];
+ const sources=['latest-odds.json','race-results.json','strategy-december-balanced.json'].includes(file)?[RHP_FAST_ODDS_BASE+file,'./data/'+file]:['./data/'+file];
  for(const url of sources){try{
   let signature=null;try{signature=await rhpFetchTimed(url,'HEAD')}catch(e){}
   if(!force&&signature&&rhpLiveSignatures.get(url)===signature)return null;
   const data=await rhpFetchTimed(url);if(!data||typeof data!=='object')continue;
-  const valid=file==='latest-odds.json'?Array.isArray(data.prices):file==='racecards.json'?Array.isArray(data.runners):file==='strategy-combined-14d.json'?Array.isArray(data.races):file==='strategy-combined-14d-results.json'?Array.isArray(data.selections):Array.isArray(data.races)||Array.isArray(data.results);
+  const valid=file==='latest-odds.json'?Array.isArray(data.prices):file==='racecards.json'?Array.isArray(data.runners):['strategy-combined-14d.json','strategy-december-balanced.json'].includes(file)?Array.isArray(data.races):file==='strategy-combined-14d-results.json'?Array.isArray(data.selections):Array.isArray(data.races)||Array.isArray(data.results);
   if(!valid)continue;
   return {file,url,signature,data};
  }catch(e){}}
@@ -2567,8 +2567,8 @@ async function checkPublishedData(force=false){
      rhpLiveHistory=rhpMergeChartHistory(rhpLiveHistory,[data]);const complete=await rhpFetchChartHistory("?v="+Date.now());if(complete){rhpChartHistoryReady=true;rhpLiveHistory=rhpMergeChartHistory(complete,rhpLiveHistory);}}
    }else if(file==='racecards.json'){
     if(!rhpLiveCards||Date.parse(data.collected_at)>Date.parse(rhpLiveCards.collected_at)){rhpLiveCards=data;rhpMergeLiveCards(data,rhpCardHistory);marketChanged=true;changed=true;}
-   }else if(file==='strategy-combined-14d.json'){
-    if(!stage38D||Date.parse(data.generated_at)>Date.parse(stage38D.generated_at)||data.generated_at===stage38D.generated_at&&data.race_status_corrected_at!==stage38D.race_status_corrected_at){stage38D=data;changed=true;}
+   }else if(file==='strategy-combined-14d.json'||file==='strategy-december-balanced.json'){
+    if(rhpAcceptRankingFeed(file,data)){changed=true;}
    }else if(file==='strategy-combined-14d-results.json'){
     if(!stage38DResults||data.updated_at!==stage38DResults.updated_at){stage38DResults=data;changed=true;}
    }else if(file==='race-results.json'){changed=loadFinishedRaces(data)||changed;}
@@ -2876,6 +2876,36 @@ document.addEventListener('change',event=>{if(event.target?.id==='strategy-resul
 // Stage38: integrated, labelled A/B/C/D/Z independent race assessment views.
 // Append into existing classic script only after all existing declarations, before setup().
 let stage38B=null,stage38D=null,stage38Z=null,stage38DResults=null,stage38ZResults=null,stage38Coverage=null;
+// Daily rankings are a small independent public feed. Do not wait for a Pages
+// deployment of the multi-megabyte combined historical feed to show today's picks.
+let rhpRankingsArchive=null,rhpRankingsDaily=null;
+function rhpRankingTime(feed){return Math.max(Date.parse(feed?.generated_at||'')||0,Date.parse(feed?.race_status_corrected_at||'')||0);}
+function rhpValidDailyRankings(feed){
+ return !!feed&&/^\d{4}-\d{2}-\d{2}$/.test(feed.day)&&rhpRankingTime(feed)>0&&Array.isArray(feed.races)&&feed.races.length>0&&
+  feed.races.every(r=>r.date===feed.day&&r.race_id&&Array.isArray(r.runners)&&r.runners.length>1&&r.rank1&&r.rank2)&&
+  new Set(feed.races.map(r=>r.race_id)).size===feed.races.length;
+}
+function rhpMergeDailyRankings(archive,daily){
+ if(!rhpValidDailyRankings(daily))return archive;
+ if(!archive||!Array.isArray(archive.races))return daily;
+ const existing=archive.races.filter(r=>r.date===daily.day);
+ const existingStamp=archive.day===daily.day?rhpRankingTime(archive):Math.max(0,...existing.map(r=>Date.parse(r.app_published_at||r.published_at||'')||0));
+ if(existing.length&&existingStamp>rhpRankingTime(daily))return archive;
+ const meta=rhpRankingTime(daily)>=rhpRankingTime(archive)?daily:archive;
+ return {...archive,...meta,races:[...archive.races.filter(r=>r.date!==daily.day),...daily.races]};
+}
+function rhpAcceptRankingFeed(file,data){
+ if(!data||!Array.isArray(data.races))return false;
+ if(file==='strategy-december-balanced.json'){
+  if(!rhpValidDailyRankings(data)||rhpRankingsDaily&&rhpRankingTime(data)<=rhpRankingTime(rhpRankingsDaily))return false;
+  rhpRankingsDaily=data;
+ }else{
+  if(rhpRankingsArchive&&rhpRankingTime(data)<=rhpRankingTime(rhpRankingsArchive))return false;
+  rhpRankingsArchive=data;
+ }
+ stage38D=rhpMergeDailyRankings(rhpRankingsArchive,rhpRankingsDaily);
+ return true;
+}
 function s38esc(s){return safe(String(s??''));}
 function s38key(c,d,t){return commentaryKey(c,d,t);}
 function s38find(feed,course,date,time){
@@ -2884,13 +2914,22 @@ function s38find(feed,course,date,time){
 }
 function s38field(r,course,date,time){return !!r && !rhpCFieldChanged(r,course,date,time) && !rhpNonrunnerPending(rcSelectedModel,{course,date,time});}
 async function s38load(){
- const ts='?v='+Date.now(),files=['strategy-combined-14d.json','strategy-combined-14d-results.json'];
+ const ts='?v='+Date.now();
+ const redraw=()=>{if(activeTab==='racecards')renderRacecards();if(activeTab==='power')renderStrategySelections();if(activeTab==='powerresults')renderStrategyResults();};
+ async function loadDaily(){
+  for(const base of [RHP_FAST_ODDS_BASE,'./data/'])try{
+   const data=await rhpFetchTimed(base+'strategy-december-balanced.json'+ts);
+   if(rhpValidDailyRankings(data)){if(rhpAcceptRankingFeed('strategy-december-balanced.json',data))redraw();return;}
+  }catch(e){}
+ }
  try{
-  const p=await Promise.all(files.map(f=>fetch('./data/'+f+ts,{cache:'no-store'}).then(r=>r.ok?r.json():null).catch(()=>null)));
-  stage38B=null;stage38D=p[0];stage38Z=null;stage38DResults=p[1];stage38ZResults=null;stage38Coverage=null;
-  if(activeTab==='racecards')renderRacecards();
-  if(activeTab==='power')renderStrategySelections();
-  if(activeTab==='powerresults')renderStrategyResults();
+  await Promise.all([loadDaily(),(async()=>{
+   const p=await Promise.all(['strategy-combined-14d.json','strategy-combined-14d-results.json'].map(f=>rhpFetchTimed('./data/'+f+ts).catch(()=>null)));
+   stage38B=null;stage38Z=null;stage38ZResults=null;stage38Coverage=null;
+   if(p[0])rhpAcceptRankingFeed('strategy-combined-14d.json',p[0]);
+   if(p[1])stage38DResults=p[1];
+   redraw();
+  })()]);
  }catch(e){console.warn('Model coverage feed not available',e)}
 }
 function s38formSignal(row){
