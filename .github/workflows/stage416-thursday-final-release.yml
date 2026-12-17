@@ -1,0 +1,243 @@
+name: Stage416 - Thursday finish release and reconcile verified withdrawals
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage416-thursday-final-release.yml']
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: stage416-thursday-final-release
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TARGET_DAY: '2026-12-17'
+      RECOVERY_DECLARATION_PHASE: publication
+      RECOVERY_DECLARATION_RECEIPT: stage416-output/racecard-cooldown.json
+      PYTHONPATH: .:scripts
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore exact verified full-field Stage415 artifact
+        run: |
+          set -euo pipefail
+          mkdir -p stage416-input stage416-output
+          aid=17093956216;run=50005959433;sha=f9022f86d854d1b1a7ae79d05f8d513f424ceaad7b37cfe6b1d95cf7de994621
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+          curl --fail --location --show-error --retry 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output stage416-input/archive.zip "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          echo "$sha  stage416-input/archive.zip" | sha256sum --check
+          unzip -q stage416-input/archive.zip -d stage416-input
+          rm stage416-input/archive.zip
+      - name: Refresh declarations only if current racecard snapshot is stale
+        env:
+          RACING_API_USERNAME: ${{ secrets.RACING_API_USERNAME }}
+          RACING_API_PASSWORD: ${{ secrets.RACING_API_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if ! python - <<'PY'
+          import json,datetime as D
+          x=json.load(open("data/racecards.json"))
+          t=D.datetime.fromisoformat(x["collected_at"].replace("Z","+00:00"))
+          assert 0<=(D.datetime.now(D.timezone.utc)-t).total_seconds()<=7200
+          PY
+          then
+            python collect-racecards.py
+          fi
+          cp data/racecards.json "$RUNNER_TEMP/stage416-current-racecards.json"
+      - name: Apply latest explicit withdrawals, final special policies and publish saved rankings
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/stage416.py" <<'PY'
+          import collections as C, datetime as D, hashlib, json, math, os, pathlib as P
+          from scripts.rhp_runner_eligibility import active_runner, eligibility
+          DAY="2026-12-17";LABEL="December Balanced hybrid";base=P.Path("stage416-input");out=P.Path("stage416-output");out.mkdir(exist_ok=True)
+          def read(p):return json.loads(P.Path(p).read_text())
+          def save(p,z):P.Path(p).write_text(json.dumps(z,indent=2,ensure_ascii=False,allow_nan=False)+"\n")
+          def date(s):return D.datetime.fromisoformat(s.replace("Z","+00:00"))
+          picks=read(base/"race-selections.json");rankings=read(base/"rankings.json");provenance=read(base/"scoring-provenance.json")
+          frozen=read(base/"scoring-cards.json");fresh=read(P.Path(os.environ["RUNNER_TEMP"])/"stage416-current-racecards.json")
+          receipt=read(base/"receipt.json");policies=read(base/"special-policies.json")
+          assert receipt["source_runs"]==[49915640555] and receipt["production_changed"] is False and receipt["races"]==45 and receipt["pending_races"]==0 and receipt["horses"]==453
+          assert {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in base.iterdir() if p.name!="receipt.json"}==receipt["files"]
+          now=D.datetime.now(D.timezone.utc)
+          assert now.date().isoformat() in ("2026-12-16",DAY)
+          assert 0<=(now-date(fresh["collected_at"])).total_seconds()<=7200,"Current racecards too old"
+          def group(doc):
+              g=C.defaultdict(dict)
+              for h in doc["runners"]:
+                  if h.get("date")==DAY:
+                      rid,hid=h["race_id"],str(h["horse_id"])
+                      assert hid not in g[rid],(rid,hid)
+                      g[rid][hid]=h
+              return g
+          old=group(frozen);current=group(fresh)
+          external=[("rac_32307815150","hrs_51618924","Exeter","13:15","Cal Ok","https://www.timeform.com/horse-racing/going-and-non-runners/today"),("rac_32307762851","hrs_17394893985","Punchestown","13:57","Awayoutback","https://www.ihrb.ie/non-runners"),("rac_32307764788","hrs_62170892","Punchestown","14:27","Getaway Tobin","https://www.ihrb.ie/non-runners")]
+          external_actions=[]
+          for rid,hid,co,off,name,src in external:
+              a=old[rid][hid];assert a["course"]==co and a["race_time"][11:16]==off and a["horse"]==name
+              h=current.get(rid,{}).get(hid)
+              if h is None:
+                  h=dict(a);current[rid][hid]=h;fresh["runners"].append(h)
+              assert h["horse"]==name and h["course"]==co and h["race_time"][11:16]==off
+              previous=eligibility(h);h.update(runner_status="NR",non_runner=True,external_withdrawal_source=src)
+              external_actions.append({"race_id":rid,"horse_id":hid,"horse":name,"course":co,"time":off,"source":src,"previous":previous})
+          from scripts.rhp_runner_eligibility import apply_to_racecards
+          apply_to_racecards(fresh)
+          save(out/"externally-confirmed-withdrawals.json",external_actions)
+          pedigree_identity={"race_id":"rac_32307844205","horse_id":"hrs_48617324","horse":"Necronaut","sire_before":"Blue Bresil (FR)","dam_before":"Potters Den (IRE)","sire_after":"Blue Bresil","dam_after":"Potters Den","source":"https://www.irishracing.com/horse//Necronaut-GB/803623","corroborating_source":"https://overround.com/racecards/ffos-las/2026-12-17"}
+          rid=pedigree_identity["race_id"];hid=pedigree_identity["horse_id"]
+          a=old[rid][hid];c=current[rid][hid]
+          assert a["horse"]==c["horse"]=="Necronaut" and a["sire"]==pedigree_identity["sire_before"] and a["dam"]==pedigree_identity["dam_before"]
+          assert c["sire"] in (pedigree_identity["sire_before"],pedigree_identity["sire_after"]) and c["dam"] in (pedigree_identity["dam_before"],pedigree_identity["dam_after"])
+          save(out/"pedigree-identity-review.json",pedigree_identity)
+          assert len(picks)==len(rankings)==len(provenance)==45
+          assert {p["race_id"] for p in picks}==set(rankings)==set(provenance)
+          pending_seed=read(base/"pending-races.json")
+          assert len(pending_seed)==0 and not ({x["race_id"] for x in pending_seed}&set(rankings))
+          changes=[];rows=[];pending=[{"race_id":x["race_id"],"course":x["course"],"time":x["race_time"],"reasons":["NO_APPROVED_BALANCED_ROUTE_OR_VERIFIED_FORM"]} for x in pending_seed];removals=[];stamp=now.isoformat()
+          for rid in sorted(set(current)-set(rankings)-{x["race_id"] for x in pending}):
+              h=next(iter(current[rid].values()))
+              pending.append({"race_id":rid,"course":h["course"],"time":h["race_time"],"reasons":["NEW_RACE_REQUIRES_SCORING"]})
+          # Only permit removal of explicitly ineligible declarations. Preserve the
+          # scored ranks and normalise remaining mass, as requested by the user.
+          for p in picks:
+              rid=p["race_id"];b=p["backtest"];rr=rankings[rid];m=p["model"]
+              assert len(rr)==p["field_size"] and abs(sum(h["win_probability"] for h in rr)-1)<1e-6
+              assert p["rank1"]==rr[0] and p["rank2"]==rr[1]
+              orig={str(h["horse_id"]) for h in rr};new={i for i,h in current.get(rid,{}).items() if active_runner(h)}
+              added=new-orig;removed=orig-new
+              reasons=[]
+              if added:reasons.append("NEW_ACTIVE_RUNNERS_REQUIRE_SCORING")
+              if any(i not in current.get(rid,{}) or eligibility(current[rid][i]) not in ("NON_RUNNER","RESERVE","RACE_NOT_RUNNING") for i in removed):reasons.append("UNVERIFIED_REMOVAL")
+              if len(new)<2:reasons.append("INSUFFICIENT_ACTIVE_FIELD")
+              if date(p["race_time"])<=now:reasons.append("OFF_BEFORE_PUBLICATION")
+              # Preserve immutable scored card values and explicitly report substantive
+              # changes rather than silently claiming the current features were scored.
+              keys=("course","race_time","race_name","type","surface","distance_f","going","race_class","horse","sire","dam","trainer","jockey","age","sex","lbs","draw","ofr","form","last_run","headgear")
+              feature_changes=[]
+              for i in sorted(orig&new):
+                  assert i in old[rid],(rid,i)
+                  a,c=old[rid][i],current[rid][i]
+                  diff={k:{"scored":a.get(k),"current":c.get(k)} for k in keys if str(a.get(k) or "").strip()!=str(c.get(k) or "").strip()}
+                  if rid==pedigree_identity["race_id"] and i==pedigree_identity["horse_id"]:
+                      for k in ("sire","dam"):
+                          if k in diff:
+                              assert diff[k]["scored"]==pedigree_identity[k+"_before"] and diff[k]["current"]==pedigree_identity[k+"_after"]
+                              del diff[k]
+                  if diff:feature_changes.append({"horse":c["horse"],"horse_id":i,"changes":diff})
+              if feature_changes:
+                  changes.append({"race_id":rid,"course":p["course"],"time":p["race_time"],"feature_changes":feature_changes})
+                  # Do not suppress valid scored fields for routine overnight feature updates.
+                  # A changed horse identity or race identity remains a hard hold.
+                  identity_keys={"horse","sire","dam","course","race_time","type","surface","distance_f"}
+                  if any(identity_keys & set(x["changes"]) for x in feature_changes):reasons.append("CURRENT_IDENTITY_OR_RACE_SCOPE_CHANGES")
+              if reasons:
+                  pending.append({"race_id":rid,"course":p["course"],"time":p["race_time"],"reasons":reasons,"added":sorted(added),"removed":sorted(removed)})
+                  continue
+              remain=[dict(h) for h in rr if str(h["horse_id"]) in new]
+              assert len(remain)==len(new)
+              total=sum(h["win_probability"] for h in remain);assert total>0
+              for i,h in enumerate(remain,1):
+                  c=current[rid][str(h["horse_id"])]
+                  h.update(original_rank=h["rank"],original_probability=h["win_probability"],rank=i)
+                  h["win_probability"]/=total
+                  h.update(source_model=m,estimated_win_probability=h["win_probability"],estimated_win_pct=100*h["win_probability"],research_score=h.get("score"),trainer=c.get("trainer"),jockey=c.get("jockey"),age=c.get("age"),draw=c.get("draw"),official_rating=c.get("ofr"),weight=c.get("lbs"),preoff_form=c.get("form"),december_specials=[])
+                  if removed:h["probability_basis_before_withdrawals"]=h.get("probability_basis");h["probability_basis"]="CONDITIONAL_ON_VERIFIED_WITHDRAWALS_NOT_RESCORED"
+              for i in sorted(removed):removals.append({"race_id":rid,"horse_id":i,"horse":current[rid][i]["horse"],"status":eligibility(current[rid][i])})
+              assert abs(sum(h["win_probability"] for h in remain)-1)<1e-6
+              row={**p,"model":LABEL,"source_model":m,"requested_model":m,"race_type":p["category"],"race_group":"aw" if p["code"]=="AW" else "jumps","time":p["race_time"][11:16],"field_size":len(remain),"runners":remain,"rank1":remain[0],"rank2":remain[1],"selection":{"horse":remain[0]["horse"],"rank":1,"kind":"RECORDED_PRE_OFF","pre_off_valid":True,"published_at":stamp},"selection_status":"RESEARCH_ONLY","probability_estimate_status":"AVAILABLE","historical_strike_rate_pct":b["sr_pct"],"historical_roi_pct":b["roi_pct"],"historical_races":b["n"],"december_backtest":b,"alternate_status":"APPLIED","nap_nb":None,"nap_nb_status":"ASSESSED_EXISTING_FROZEN_POLICIES","december_specials":[],**provenance[rid],"app_published_at":stamp,"published_at":stamp,"declaration_validation":"VERIFIED_IDENTITY_FEATURE_UPDATES_NOT_RESCORED" if feature_changes else "VERIFIED_NR_ONLY" if removed else "MATCHED","feature_changes_since_scoring":feature_changes,"model_parity_verified":False,"research_status":"retrospective_december_balanced_hybrid","archived_paper_snapshot":False,"removed_horse_ids":sorted(removed),"added_horse_ids":[],"probability_method":"CONDITIONAL_ON_VERIFIED_WITHDRAWALS" if removed else p["probability_method"],"probability_validation_scope":"Native or explicitly labelled rank-based estimates; lower ranks not independently calibrated"}
+              rows.append(row)
+          # Apply the original policy thresholds and tie rules to the complete
+          # slate of current rank-one selections; never force a NAP or NB.
+          results=[]
+          for s in policies:
+              policy=s.get("policy");role=s["role"];eligible=[]
+              if policy:
+                  for row in rows:
+                      if row["source_model"]!=s["model"] or row["field_size"]<5:continue
+                      a,b=row["rank1"],row["rank2"];p1,p2=a["win_probability"],b["win_probability"]
+                      if p2<=0:continue
+                      gap=(p1-p2)/p2
+                      if p1>=policy["minimum_probability_pct"]/100 and gap>=policy["minimum_relative_advantage_pct"]/100:
+                          eligible.append({"race_id":row["race_id"],"horse":a["horse"],"horse_id":a["horse_id"],"probability":p1,"relative_advantage":gap})
+              eligible.sort(key=lambda x:(-x["probability"],-x["relative_advantage"]))
+              i=0 if role=="NAP" else 1;tie=lambda x:(x["probability"],x["relative_advantage"])
+              pick=None
+              if not pending and len(eligible)>i and not(len(eligible)>1 and tie(eligible[0])==tie(eligible[1])) and not(i and len(eligible)>2 and tie(eligible[1])==tie(eligible[2])):pick=eligible[i]
+              result={**s,"qualified_races":len(eligible),"selection":pick,"status":"QUALIFIED_FROZEN_POLICY" if pick else "PENDING_INCOMPLETE_SLATE" if pending else "NO_SUPPORTED_QUALIFIER_OR_POLICY"}
+              results.append(result)
+              if pick:
+                  row=next(x for x in rows if x["race_id"]==pick["race_id"])
+                  row["december_specials"].append(result);row["nap_nb"]="NAP" if role=="NAP" or row["nap_nb"]=="NAP" else "NB"
+          rows.sort(key=lambda x:x["race_time"])
+          assert rows and len(rows)+len(pending)>=45 and len({x["race_id"] for x in rows+pending})==len(rows)+len(pending)
+          feedpath=P.Path("data/strategy-combined-14d.json");feed=read(feedpath)
+          assert feed.get("day","")<=DAY
+          assert not any(x.get("date")==DAY and str(x.get("source_scoring_run")) !="49915640555" for x in feed["races"]),"Unexpected newer Thursday selections"
+          feed.update(day=DAY,generated_at=stamp,model=LABEL,status="VERIFIED_RANKINGS",publication_status="FULL_VERIFIED" if not pending else "PARTIAL_VERIFIED",source_scoring_run="49915640555",source_artifact_id=17056538054,probability_run_id="50005959433",publication_run_id=os.environ["GITHUB_RUN_ID"],pending_race_ids=[x["race_id"] for x in pending],issues=pending,input_coverage_status="STAGE414_FULL_VERIFIED_RECOVERY_FIVE_EXTERNAL_CHECKS",nap_nb_policies=results,commentary_audit={"status":"DEFERRED_RANKINGS_FIRST"},comparison_status="ORIGINAL_PENDING",races=sorted([x for x in feed["races"] if x.get("date")!=DAY]+rows,key=lambda x:(x.get("date",""),x.get("race_time",""))))
+          feed["feature_update_audit"]={"changed_fields":len(changes),"note":"Rank order retained from verified overnight score; non-identity updates documented, not rescored. Explicit withdrawals removed; new/identity-changing fields held."}
+          feed["release_note"]="All 45 overnight-scored races assessed; Necronaut pedigree suffix-only mismatch resolved with independent corroboration; latest externally confirmed non-runners removed; no forced NAP/NB."
+          feed["external_withdrawal_actions"]=external_actions
+          feed["pedigree_identity_review"]=pedigree_identity
+          save(feedpath,feed);save(P.Path("data/strategy-december-balanced.json"),dict(feed,races=rows))
+          cardpath=P.Path("data/racecards.json");live=read(cardpath)
+          if date(live["collected_at"])<=date(fresh["collected_at"]):
+              save(cardpath,fresh)
+          else:
+              for act in external_actions:
+                  h=[x for x in live["runners"] if x.get("date")==DAY and x.get("race_id")==act["race_id"] and str(x.get("horse_id"))==act["horse_id"]]
+                  assert len(h)<=1
+                  if h:h[0].update(runner_status="NR",non_runner=True,external_withdrawal_source=act["source"])
+              apply_to_racecards(live);save(cardpath,live)
+          report={"external_verified_withdrawals":external_actions,"pedigree_identity_verified":pedigree_identity,"target":DAY,"published":len(rows),"pending":pending,"runners":sum(x["field_size"] for x in rows),"naps":sum(x["nap_nb"]=="NAP" for x in rows),"next_bests":sum(x["nap_nb"]=="NB" for x in rows),"confirmed_withdrawals_removed":removals,"feature_changes":changes,"run_id":os.environ["GITHUB_RUN_ID"],"cards_asof":fresh["collected_at"]}
+          save(out/"publication.json",report)
+          save(out/"release-candidates.json",rows)
+          print("STAGE416_PREPARED",json.dumps(report),flush=True)
+          PY
+          python -m py_compile "$RUNNER_TEMP/stage416.py"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          for attempt in 1 2 3; do
+            git fetch origin main
+            git reset --hard origin/main
+            python "$RUNNER_TEMP/stage416.py"
+            git add data/strategy-combined-14d.json data/strategy-december-balanced.json data/racecards.json
+            if ! git diff --cached --quiet; then
+              git commit -m 'Stage416 publish Thursday verified Balanced rankings and all-horse probabilities'
+              if ! git push origin HEAD:main; then sleep 3; continue; fi
+            fi
+            git fetch origin main
+            git show origin/main:data/strategy-combined-14d.json > "$RUNNER_TEMP/stage416-published.json"
+            python - <<'PY'
+          import json,os,pathlib as P
+          a=json.loads((P.Path(os.environ["RUNNER_TEMP"])/"stage416-published.json").read_text())
+          p=json.loads(P.Path("stage416-output/publication.json").read_text())
+          assert a["publication_run_id"]==p["run_id"]
+          rows=[r for r in a["races"] if r.get("date")==p["target"]]
+          assert len(rows)==p["published"] and sum(len(r["runners"]) for r in rows)==p["runners"]
+          assert all(not any(str(h["horse_id"])==v["horse_id"] and r["race_id"]==v["race_id"] for h in r["runners"]) for r in rows for v in p["external_verified_withdrawals"])
+          assert any(r["race_id"]==p["pedigree_identity_verified"]["race_id"] for r in rows),"Previously held Ffos Las race not released"
+          assert all(abs(sum(h["win_probability"] for h in r["runners"])-1)<1e-6 for r in rows)
+          print("STAGE416_PUBLISHED",json.dumps(p),flush=True)
+          for r in rows:
+              print("STAGE416_RELEASE_RACE",json.dumps({"time":r["time"],"course":r["course"],"model":r["source_model"],"category":r["category"],"backtest":r["backtest"],"rank1":r["rank1"],"rank2":r["rank2"],"nap_nb":r["nap_nb"]}),flush=True)
+          PY
+            exit 0
+          done
+          exit 1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage416-thursday-release-${{ github.run_id }}
+          path: stage416-output/
+          retention-days: 7
