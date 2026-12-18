@@ -1,0 +1,111 @@
+name: Stage438 - Approve and retain validated V143 master baseline
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage438-v143-master-promotion.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: canonical-history-baseline-promotion
+  cancel-in-progress: false
+jobs:
+  promote:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      TAG: canonical-history-v143-through-2026-12-17
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Restore and authenticate candidate and successful shadow test
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          mkdir -p stage438/tape stage438/shadow stage438/private stage438/sealed stage438-output
+          restore() {
+            local run="$1" aid="$2" sha="$3" d="$4"
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success"' >/dev/null
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+            curl --fail --location --show-error --retry 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$d/archive.zip" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+            echo "$sha  $d/archive.zip" | sha256sum --check
+            unzip -q "$d/archive.zip" -d "$d";rm "$d/archive.zip"
+            (cd "$d" && sha256sum --check --strict SHA256SUMS)
+          }
+          restore 50287212367 17223885213 01e13b1f18c369cca4b781e2eaa348fa34fafc1dd342617b03667767192052cc stage438/tape
+          restore 50300012606 17230076994 16504a2b78fc9b270001fe5279f77a21c223edb9a6fa7a3948ec0e1d6ea7fd97 stage438/shadow
+          jq -e '.shadow_passed==true and .status=="PRIVATE_SHADOW_VALIDATED" and .candidate_version==143 and .candidate_run==50287212367 and .candidate_races==40 and .distinct_models_candidate==35 and .model_race_pairs_candidate==1338 and .rank1_changes==0 and .rank2_changes==0 and .production_changed==false' stage438/shadow/shadow-comparison.json >/dev/null
+          jq -e '.status=="V143_PRIVATE_SHADOW_RANKINGS" and .source_choice.artifact==17223885213 and .source_choice.shadow_only==true and .shadow_passed==true' stage438/shadow/receipt.json >/dev/null
+          export GNUPGHOME="$RUNNER_TEMP/stage438-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          cat stage438/tape/candidate.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage438/private
+          (cd stage438/private && sha256sum --check --strict SHA256SUMS)
+          test "$(sha256sum stage438/private/candidate.sqlite | cut -d' ' -f1)" = 8796fe6c9fafa960cc6bcef6cd43d12ff27e23bb4a36eae5ed45c3335a937a8f
+          test "$(sha256sum stage438/private/candidate-reference.csv | cut -d' ' -f1)" = 4c6e2bce7105d7a0efd2100906870beec27b7b9162e8b75f3ef61ebf382f512f
+          jq -e '.rate_inputs_unchanged==true and ([.invariants[]]|all(.==0)) and .new_races==40 and .new_runs==331' stage438/private/acceptance-summary.json >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/releases/487652700" > stage438/raw-source-release.json
+          jq -e '.draft==true and .tag_name=="stage248-kaggle-source-v143" and (.assets[]|select(.name=="source-manifest.json")|.digest=="sha256:66a9f08c262773ca84df92f7902eba047d611cc23bfb4bd99777d36c2b9787a6")' stage438/raw-source-release.json >/dev/null
+          cp stage438/tape/candidate.tar.gz.gpg.part-* stage438/sealed/
+          python - <<'PY'
+          import hashlib,json,pathlib as P
+          def sha(p):
+              with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+          a=json.loads(P.Path('stage438/private/acceptance-summary.json').read_text())
+          s=json.loads(P.Path('stage438/shadow/shadow-comparison.json').read_text())
+          sealed=P.Path('stage438/sealed')
+          m={'schema':'canonical-history-baseline-v1','status':'APPROVED_KAGGLE_FIRST_BASELINE','version':143,'through':'2026-12-17','source_handle':'deltaromeo/horse-racing-results-ukireland-2015-2025/versions/143','raw_source_release_id':487652700,'raw_source_manifest_sha256':'66a9f08c262773ca84df92f7902eba047d611cc23bfb4bd99777d36c2b9787a6','baseline_tag':'canonical-history-v143-through-2026-12-17','database_sha256':a['candidate_db_sha256'],'reference_sha256':a['reference_sha256'],'historical_races':507918,'historical_runs':5130558,'candidate_run':50287212367,'candidate_artifact':17223885213,'shadow_run':50300012606,'shadow_artifact':17230076994,'shadow_races':40,'shadow_models':35,'shadow_model_race_pairs':1338,'shadow_rank1_changes':0,'shadow_rank2_changes':0,'rate_input_invariance':True,'rollback_run':50162007808,'rollback_artifact':17166755717,'baseline_ready_for_recovery':True,'score_ready':False,'publication_changed':False,'archive_parts':[{'name':p.name,'size':p.stat().st_size,'sha256':sha(p)} for p in sorted(sealed.glob('candidate.tar.gz.gpg.part-*'))],'caveats':['Unresolved historical or material conflicts remain retained with original verified facts; no false 100% source reconciliation claim. New days must undergo verified form and rate gates. Legacy standalone/research jobs are not automatically repointed.']}
+          assert m['archive_parts']
+          (sealed/'canonical-manifest.json').write_text(json.dumps(m,indent=2,sort_keys=True)+'\n')
+          PY
+          (cd stage438/sealed && sha256sum canonical-manifest.json candidate.tar.gz.gpg.part-* > SHA256SUMS)
+      - name: Retain immutable encrypted baseline in private draft release
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[]|select(.tag_name==env.TAG)' > stage438/retained-release.json
+          if [[ ! -s stage438/retained-release.json ]]; then
+            gh release create "$TAG" stage438/sealed/candidate.tar.gz.gpg.part-* stage438/sealed/canonical-manifest.json stage438/sealed/SHA256SUMS --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" --title "Approved private encrypted V143 historical master baseline" --notes "Kaggle first; verified supplemental form; 17 Dec 2026. Passed Stage436 integrity and Stage437 40-race shadow test. Never publish plaintext or this draft."
+          fi
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[]|select(.tag_name==env.TAG)' > stage438/retained-release.json
+          python - <<'PY'
+          import hashlib,json,pathlib as P
+          r=json.loads(P.Path('stage438/retained-release.json').read_text());root=P.Path('stage438/sealed')
+          assert r['draft'] is True and r['tag_name']=='canonical-history-v143-through-2026-12-17'
+          assets={a['name']:a for a in r['assets']}
+          assert assets.keys()=={p.name for p in root.iterdir()}
+          for p in root.iterdir():
+              with p.open('rb') as f:s=hashlib.file_digest(f,'sha256').hexdigest()
+              assert assets[p.name]['size']==p.stat().st_size and assets[p.name]['digest']=='sha256:'+s,(p.name,assets[p.name])
+          m=json.loads((root/'canonical-manifest.json').read_text())
+          pointer={'schema':'canonical-history-source-pointer-v1','state':'APPROVED_FOR_NEW_RECOVERY','version':m['version'],'through':m['through'],'source_handle':m['source_handle'],'raw_source_release_id':m['raw_source_release_id'],'raw_source_manifest_sha256':m['raw_source_manifest_sha256'],'baseline_release_id':r['id'],'baseline_release_tag':r['tag_name'],'baseline_manifest_sha256':assets['canonical-manifest.json']['digest'].split(':',1)[1],'database_sha256':m['database_sha256'],'reference_sha256':m['reference_sha256'],'candidate_run':m['candidate_run'],'candidate_artifact':m['candidate_artifact'],'shadow_run':m['shadow_run'],'shadow_artifact':m['shadow_artifact'],'rollback_run':m['rollback_run'],'rollback_artifact':m['rollback_artifact'],'baseline_ready_for_recovery':True,'score_ready':False,'publication_changed':False}
+          P.Path('stage438-output/canonical-history-source.json').write_text(json.dumps(pointer,indent=2,sort_keys=True)+'\n')
+          print('STAGE438_RETAINED_MASTER',json.dumps(pointer),flush=True)
+          PY
+      - name: Activate the approved baseline pointer, never overwrite a different existing master
+        run: |
+          set -euo pipefail
+          pointer=stage438-output/canonical-history-source.json
+          path=data/canonical-history-source.json
+          if gh api "repos/$GITHUB_REPOSITORY/contents/$path?ref=main" > stage438/existing-pointer.json 2>stage438/pointer-error; then
+            jq -r '.content' stage438/existing-pointer.json | base64 -d > stage438/existing-pointer-decoded.json
+            cmp "$pointer" stage438/existing-pointer-decoded.json
+            echo "Existing identical canonical master pointer retained."
+          else
+            grep -q '404' stage438/pointer-error
+            jq -n --arg content "$(base64 -w0 "$pointer")" '{message:"Activate validated Kaggle V143 master baseline for new recovery",content:$content,branch:"main"}' > stage438/pointer-payload.json
+            gh api --method PUT "repos/$GITHUB_REPOSITORY/contents/$path" --input stage438/pointer-payload.json --jq '.commit.sha'
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/contents/$path?ref=main" --jq '.content' | base64 -d > stage438/pointer-readback.json
+          cmp "$pointer" stage438/pointer-readback.json
+          echo STAGE438_CANONICAL_POINTER_APPROVED
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage438-approved-canonical-history-pointer
+          path: stage438-output/
+          retention-days: 90
+      - name: Remove private restored files
+        if: always()
+        run: rm -rf stage438 "$RUNNER_TEMP/stage438-gnupg"
