@@ -1,0 +1,111 @@
+name: Stage443 Friday - independent fixture and partial results census
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage443-friday-fixture-census.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage443-friday-fixture-census
+  cancel-in-progress: false
+jobs:
+  census:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONPATH: .
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore newest successful Friday intake if available
+        run: |
+          set -euo pipefail
+          mkdir -p stage443-prior stage443-report
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/artifacts?name=stage248-intake-2026-12-18&per_page=100" --jq '.artifacts[] | select(.expired==false) | [.id,.workflow_run.id,.created_at] | @tsv' > "$RUNNER_TEMP/stage443-artifacts.tsv"
+          # The latest artifact may still be attached to a running job; choose
+          # the latest completed, successful exact-day Stage248 intake instead.
+          while read -r aid run stamp; do
+            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .path==".github/workflows/stage248-incremental-results.yml"' >/dev/null; then
+              gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "stage248-intake-2026-12-18" --dir stage443-prior
+              echo "$run" > stage443-prior/run-id
+              break
+            fi
+          done < <(sort -rk3 "$RUNNER_TEMP/stage443-artifacts.tsv" | head -10)
+      - name: Check externally reviewed fixture census against declaration archive and accepted intake
+        run: |
+          python - <<'PY'
+          import collections as C,datetime as D,json,pathlib as P
+          from scripts import stage248_incremental_results as I
+          day="2026-12-18";target="2026-12-19";now=D.datetime.now(I.TZ)
+          # Full scheduled fixture census corroborated by Racing Post,
+          # PaddockSense and The Racing Bot on 18 December. No outcomes inferred.
+          fixture={
+            "Ascot":"12:45 13:15 13:45 14:20 14:55 15:30",
+            "Uttoxeter":"11:35 12:05 12:35 13:05 13:35 14:07 14:42 15:15",
+            "Southwell (AW)":"13:28 13:58 14:33 15:08 15:40 16:10 16:40 17:10 17:40",
+            "Newcastle (AW)":"15:20 15:55 16:30 17:00 17:30 18:00 18:30 19:00 19:30",
+            "Dundalk (AW)":"16:20 16:50 17:20 17:50 18:20 18:50 19:25 20:00"}
+          exp={(I.course(co),t):(co,t) for co,clocks in fixture.items() for t in clocks.split()}
+          assert len(exp)==40
+          prior=I.read(P.Path("stage443-prior/checkpoint.json"),{});state=I.read(P.Path("stage443-prior/state.json"),{})
+          accepted={};payload={}
+          if prior:
+              assert prior["schema"]=="stage248-intake-v1" and prior["result_day"]==day and prior["payload_sha256"]==I.digest(prior["payload"])
+              assert state["result_day"]==day
+              payload=prior["payload"];accepted=payload.get("verified",{})
+          fresh=I.rows_from(I.read(I.DATA/"racecards.json",{}));archive=I.rows_from(I.read(I.DATA/"racecards-archive.json",{}))
+          groups=I.census(day,payload.get("declarations",[]),archive,fresh);assert groups
+          byslot=C.defaultdict(list)
+          for rid,g in groups.items():
+              k=(I.course(g[0]["course"]),I.moment(g[0]["race_time"]).strftime("%H:%M"))
+              byslot[k].append(rid)
+          # A retired duplicate provider label cannot be considered a second
+          # verified race. The exact slot must be unique before any intake.
+          outcomes=[];missing=[];dup=[];unmatched=[]
+          overlap_ids={"hrs_48258917","hrs_40591943","hrs_43287741","hrs_37807098","hrs_50590337"};overlaps=[]
+          validated=state.get("status")
+          accepted_current={str(x["race_id"]) for x in state.get("pending",[])+state.get("missing_metadata",[])+state.get("metadata_reviews",[]) if x.get("race_id")}
+          direct=I.read(I.DATA/"racing-results"/(day+".json"),{})
+          direct_fields=[x for x in direct.get("results",[]) if I.trusted(x)]
+          for k,(label,clock) in sorted(exp.items(),key=lambda x:(x[1][0],x[1][1])):
+              ids=byslot.get(k,[])
+              if not ids:missing.append({"course":label,"off":clock});continue
+              if len(ids)!=1:dup.append({"course":label,"off":clock,"race_ids":ids});continue
+              rid=ids[0];g=groups[rid];scheduled=I.moment(g[0]["race_time"])
+              old=accepted.get(rid);state_label="PENDING"
+              if scheduled>now:state_label="FUTURE"
+              elif old and rid not in accepted_current and I.validate(old,g,now) is None and all(all(h.get(v) for v in ("trainer","jockey")) for h in old["runners"] if I.outcome(h)[0]!="NR"):state_label="VERIFIED_INTAKE"
+              elif any(r.get("date")==day and I.course(r.get("course"))==k[0] and I.validate(r,g,now) is None for r in direct_fields):state_label="ARCHIVED_FINAL_NEEDS_INTAKE"
+              elif rid in accepted_current:state_label="HELD_BY_INTAKE"
+              elif any(x.get("race_id")==rid for x in state.get("abandoned",[])):state_label="ABANDONED_NEEDS_EXTERNAL_CHECK"
+              row={"race_id":rid,"course":label,"off":clock,"status":state_label,"declarations":len(g)}
+              outcomes.append(row)
+              for h in g:
+                  if str(h["horse_id"]) not in overlap_ids:continue
+                  ov={**row,"horse":h["horse"],"horse_id":h["horse_id"]}
+                  if old and state_label=="VERIFIED_INTAKE":
+                      r=[x for x in old["runners"] if I.horse(x["horse"])==I.horse(h["horse"])]
+                      if len(r)==1:ov["outcome"]=I.outcome(r[0])
+                  overlaps.append(ov)
+          for k,ids in byslot.items():
+              if k not in exp:unmatched.append({"course":k[0],"off":k[1],"race_ids":ids})
+          result={"day":day,"target":target,"checked_at":now.isoformat(),"source_version":143,"historical_checkpoint_run":50326853533,"historical_checkpoint_coverage":98.9,"expected_races":len(exp),"declaration_slots":len(byslot),"matched_unique_slots":len(outcomes),"missing_fixture_slots":missing,"duplicate_fixture_slots":dup,"unexpected_fixture_slots":unmatched,"result_status_counts":dict(C.Counter(x["status"] for x in outcomes)),"intake_status":validated,"intake_checked_at":state.get("checked_at"),"intake_source_run":P.Path("stage443-prior/run-id").read_text().strip() if prior else None,"archive_collected_at":direct.get("collected_at"),"overlap_count":len(overlaps),"overlaps":overlaps,"score_ready":False,"production_changed":False,"fixture_evidence":["https://www.racingpost.com/racecards/2026-12-18/","https://paddocksense.com/racing/2026-12-18/","https://theracingbot.com/racecards/2026-12-18"]}
+          I.write(P.Path("stage443-report/summary.json"),result);I.write(P.Path("stage443-report/fixtures.json"),outcomes)
+          for x in outcomes:
+              if x["status"]!="VERIFIED_INTAKE":print("STAGE443_OUTSTANDING",json.dumps(x),flush=True)
+          print("STAGE443_SUMMARY",json.dumps(result),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage443-friday-census-${{ github.run_id }}
+          path: stage443-report/
+          if-no-files-found: error
+          retention-days: 7
