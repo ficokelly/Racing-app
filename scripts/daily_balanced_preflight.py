@@ -132,6 +132,97 @@ def audit_identities(db,fields,review,day):
             holds.append({"race_id":rid,"horse_id":hid,"horse":h["horse"],"course":h.get("course"),"time":h.get("race_time"),"review_status":status,"reason":reason})
     return aliases,stats,holds,warnings,excluded
 
+
+def identity_repair_plan(db,card,day):
+    """Plan a formatting-only repair on the disposable scorer view, never on
+    canonical recovery. Every affected archived row must prove the same horse;
+    a real country, pedigree, source-ID or duplicate-race conflict stays held."""
+    import sqlite3
+    import stage116_verified_form_live as V
+    from stage30_gap_aware_abcd import normal
+    rows=V.historical_candidates_flexible(db,[card],day).get(V.canonical(card["horse"]),[])
+    matching=[h for h in rows if V.A.eligible_pedigree_row(card,h) and V.S.valid_run(h)]
+    detail={"horse":card["horse"],"horse_id":str(card["horse_id"]),"candidate_rows":len(rows),
+            "verified_rows":len(matching),"archive_keys":[list(k) for k in sorted({(h["horse_name_norm"],h["horse_name"],h["country"]) for h in matching})]}
+    def reject(reason):
+        return None,{**detail,"decision":reason}
+    if not matching:return reject("NO_SCORER_VERIFIED_HISTORY")
+    names=sorted({h["horse_name_norm"] for h in matching})
+    query=("SELECT u.horse_name_norm,u.horse_name,u.horse_country,u.horse_source_id,"
+           "u.sire,u.dam,u.race_id FROM historical_runs u JOIN historical_races r ON r.id=u.race_id "
+           "WHERE u.horse_name_norm IN ("+",".join("?" for _ in names)+") AND r.race_date<?")
+    with sqlite3.connect(P.Path(db).resolve().as_uri()+"?mode=ro",uri=True) as cx:
+        affected=cx.execute(query,[*names,day]).fetchall()
+    # Check every row on the keys, not just rows the old resolver accepted.
+    # This prevents merging a same-name but different horse.
+    if not affected:return reject("NO_AFFECTED_ROWS")
+    if len({r[6] for r in affected})!=len(affected):return reject("DUPLICATE_ARCHIVED_RACE")
+    countries=set()
+    for n,h,c,sid,sire,dam,rid in affected:
+        if V.canonical(h)!=V.canonical(card["horse"]) or not I.exact(card,{"horse":h,"horse_id":sid,"sire":sire,"dam":dam}):
+            return reject("UNPROVEN_OR_CONFLICTING_ARCHIVE_ROW")
+        suffix=I.split(h)[1]
+        if suffix:countries.add(suffix)
+        if str(c or "").strip():countries.add(str(c).strip().upper())
+    for c in (I.split(card["horse"])[1],card.get("horse_country")):
+        if str(c or "").strip():countries.add(str(c).strip().upper())
+    countries={"ITY" if c=="IT" else "SUI" if c=="SWI" else c for c in countries}
+    if len(countries)>1:return reject("CONFLICTING_EXPLICIT_COUNTRIES")
+    # Keep a real, existing archive name representation. Only equivalent name
+    # keys and missing/format-variant country keys are harmonised.
+    freq=C.Counter((h["horse_name_norm"],h["horse_name"],h["country"]) for h in matching)
+    chosen=min(freq,key=lambda k:(-freq[k],not bool(k[2]),k))
+    country=next(iter(countries),chosen[2])
+    if not country:country=chosen[2]
+    target=(chosen[0],chosen[1],country)
+    # Assert chosen lookup key remains visible through the original resolver.
+    from stage30_gap_aware_abcd import normal
+    name=card["horse"]
+    if chosen[0] not in {V.canonical(name),normal(name),normal(name).upper()}:
+        return reject("TARGET_KEY_NOT_VISIBLE_TO_SCORER")
+    if len({(normal(h["horse_name_norm"]),normal(h["country"])) for h in matching})<=1 and len({(normal(h["horse_name"]),normal(h["country"])) for h in matching})<=1:
+        return reject("NOT_A_MULTIPLE_KEY_FORMAT_VARIANT")
+    plan={"names":names,"target":list(target),"affected_rows":len(affected),"horse":card["horse"],"horse_id":str(card["horse_id"])}
+    return plan,{**detail,"decision":"EXACT_IDENTITY_KEY_HARMONISATION","affected_rows":len(affected),"target_key":list(target)}
+
+def prepare_scoring_identity_view(db,fields,review,day,view):
+    """Resolve verified cosmetic key variants before loading any scoring model.
+    Both preflight and scoring still use the same original resolver. Never
+    alter the authenticated recovery file, model weights, results or SPs."""
+    import shutil,sqlite3
+    db=P.Path(db);view=P.Path(view)
+    audit=audit_identities(db,fields,review,day)
+    aliases,stats,holds,warnings,excluded=audit
+    if not holds:return db,audit,[]
+    cards={str(h["horse_id"]):h for rr in fields.values() for h in rr}
+    plans=[];details=[];seen=set()
+    for h in holds:
+        if h["reason"]!="RECOVERY_SCORER_IDENTITY_MISMATCH":continue
+        plan,detail=identity_repair_plan(db,cards[h["horse_id"]],day)
+        details.append(detail)
+        if plan:
+            if set(plan["names"])&seen:
+                detail["decision"]="OVERLAPPING_ARCHIVE_KEYS"
+                continue
+            seen.update(plan["names"]);plans.append(plan)
+    print("DAILY_BALANCED_IDENTITY_RECONCILIATION",json.dumps(details,default=str),flush=True)
+    if not plans:return db,audit,details
+    assert view!=db and not view.exists()
+    shutil.copy2(db,view)
+    with sqlite3.connect(view) as cx:
+        cx.execute("BEGIN")
+        for plan in plans:
+            names=plan["names"]
+            cur=cx.execute("UPDATE historical_runs SET horse_name_norm=?,horse_name=?,horse_country=? "
+                           "WHERE horse_name_norm IN ("+",".join("?" for _ in names)+") "
+                           "AND race_id IN (SELECT id FROM historical_races WHERE race_date<?)",[*plan["target"],*names,day])
+            assert cur.rowcount==plan["affected_rows"],(plan["horse"],cur.rowcount,plan["affected_rows"])
+        cx.commit()
+    audit=audit_identities(view,fields,review,day)
+    # Post-repair gate is mandatory; an unresolved hold still fails preflight.
+    return view,audit,details
+
+
 def course_key(v):
     s=re.sub(r"\s*\(AW\)\s*$","",str(v or ""),flags=re.I)
     key=re.sub("[^a-z0-9]","",s.lower())
