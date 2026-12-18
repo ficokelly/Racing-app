@@ -1,0 +1,70 @@
+name: Stage433 - Resolve semantic V143 differences and isolate actual conflicts
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage433-v143-semantic-reconciliation.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage433-v143-semantic-reconciliation
+  cancel-in-progress: false
+jobs:
+  reconcile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      PYTHONPATH: .
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore exact Stage432 isolated candidate and review manifest
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          mkdir -p stage433-recovered stage433-private stage433-output
+          run=50269097967;aid=17215038207;sha=378d948714370b980ba98d5d15b24615b07b9cfa9bfba0fc694c08545bef7181
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+          curl --fail --location --show-error --retry 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output stage433-recovered/archive.zip "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          echo "$sha  stage433-recovered/archive.zip" | sha256sum --check
+          unzip -q stage433-recovered/archive.zip -d stage433-recovered;rm stage433-recovered/archive.zip
+          (cd stage433-recovered && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage433-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          cat stage433-recovered/candidate.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage433-private
+          rm stage433-recovered/candidate.tar.gz.gpg.part-*
+          (cd stage433-private && sha256sum --check --strict SHA256SUMS)
+          test "$(sha256sum stage433-private/candidate.sqlite | cut -d' ' -f1)" = 0cf7c316e171dd3f1b1636a792ecd24f0afe42969f335a7ac9bc81c356d51e5d
+      - name: Resolve only demonstrably equivalent data and identify residual root causes
+        run: |
+          set -euo pipefail
+          python scripts/stage433_kaggle_semantic_reconcile.py stage433-private stage433-output
+          jq -e '.status=="V143_SEMANTIC_CANDIDATE_NOT_PROMOTED" and .promotion_ready==false and .canonical_counts_unchanged.historical_races==507878' stage433-output/summary.json >/dev/null
+      - name: Seal updated isolated candidate and remaining review
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage433-gnupg"
+          (cd stage433-private && sha256sum candidate.sqlite candidate-reference.csv review.jsonl review-remaining.jsonl review-resolved.jsonl summary.json semantic-summary.json > SHA256SUMS)
+          tar -C stage433-private -czf - . | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --compress-algo none --symmetric --cipher-algo AES256 3<<<"$HISTORY_BACKUP_PASSPHRASE" | split -b 900M -d -a 3 - stage433-output/candidate.tar.gz.gpg.part-
+          cat stage433-output/candidate.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -tz > "$RUNNER_TEMP/stage433-archive-list"
+          grep -Fx './candidate.sqlite' "$RUNNER_TEMP/stage433-archive-list"
+          grep -Fx './review-remaining.jsonl' "$RUNNER_TEMP/stage433-archive-list"
+          (cd stage433-output && sha256sum summary.json candidate.tar.gz.gpg.part-* > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage433-v143-semantic-candidate-not-promoted
+          path: stage433-output/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Remove private restored files
+        if: always()
+        run: rm -rf stage433-recovered stage433-private "$RUNNER_TEMP/stage433-gnupg"
