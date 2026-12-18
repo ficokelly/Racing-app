@@ -1,0 +1,99 @@
+name: Stage435 - Targeted V143 source field reconciliation
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage435-v143-targeted-reconciliation.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: stage435-v143-alias-reconciliation
+  cancel-in-progress: false
+jobs:
+  reconcile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      PYTHONPATH: .
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore exact Stage434 isolated candidate and review manifest
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          mkdir -p stage435-recovered stage435-private stage435-output
+          run=50279479287;aid=17219791471;sha=365a010f7a7f7548154a99a0e7ec15a032888c27a6b1df8326ea6b1ea6157539
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+          curl --fail --location --show-error --retry 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output stage435-recovered/archive.zip "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          echo "$sha  stage435-recovered/archive.zip" | sha256sum --check
+          unzip -q stage435-recovered/archive.zip -d stage435-recovered;rm stage435-recovered/archive.zip
+          (cd stage435-recovered && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage435-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          cat stage435-recovered/candidate.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage435-private
+          rm stage435-recovered/candidate.tar.gz.gpg.part-*
+          (cd stage435-private && sha256sum --check --strict SHA256SUMS)
+          test "$(sha256sum stage435-private/candidate.sqlite | cut -d' ' -f1)" = b8138697db1dee115ee07d92f814ce599901eeb1ced9155d74713ae265b81a8f
+      - name: Restore exact retained V143 (never redownload from Kaggle)
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/stage435-v143"
+          mkdir -p "$root/sealed" "$root/source"
+          export GNUPGHOME="$RUNNER_TEMP/stage435-gnupg"
+          gh api "repos/$GITHUB_REPOSITORY/releases/487652700" > "$root/release.json"
+          jq -e '.draft==true and .tag_name=="stage248-kaggle-source-v143" and ([.assets[].name]|index("SHA256SUMS"))!=null and ([.assets[].name]|index("source-manifest.json"))!=null and ([.assets[].name|select(startswith("source.tar.gz.gpg.part-"))]|length)>0' "$root/release.json" >/dev/null
+          jq -r '.assets[]|select(.name=="SHA256SUMS" or .name=="source-manifest.json" or (.name|startswith("source.tar.gz.gpg.part-")))|[.name,.id,.size]|@tsv' "$root/release.json" | while IFS=$'\t' read -r name id size; do
+            gh api "repos/$GITHUB_REPOSITORY/releases/assets/$id" -H "Accept: application/octet-stream" > "$root/sealed/$name"
+            test "$(stat -c %s "$root/sealed/$name")" = "$size"
+          done
+          (cd "$root/sealed" && sha256sum --check --strict SHA256SUMS)
+          jq -e '.handle=="deltaromeo/horse-racing-results-ukireland-2015-2025/versions/143" and .schema=="stage248-kaggle-source-v1"' "$root/sealed/source-manifest.json" >/dev/null
+          cat "$root"/sealed/source.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$root/source"
+          rm "$root"/sealed/source.tar.gz.gpg.part-*
+          python - <<'PY'
+          import hashlib,json,os
+          from pathlib import Path
+          p=Path(os.environ['RUNNER_TEMP'])/'stage435-v143'
+          expected={e['path']:e for e in json.loads((p/'sealed/source-manifest.json').read_text())['files']}
+          actual={x.relative_to(p/'source').as_posix():x for x in (p/'source').rglob('*') if x.is_file()}
+          assert actual.keys()==expected.keys()
+          for n,x in actual.items():
+              assert not x.is_symlink() and x.stat().st_size==expected[n]['bytes']
+              with x.open('rb') as f:assert hashlib.file_digest(f,'sha256').hexdigest()==expected[n]['sha256']
+          print('VERIFIED_RETAINED_V143_FILES',len(actual))
+          PY
+      - name: Reconcile and enrich complete retained source fields in isolated candidate
+        run: |
+          set -euo pipefail
+          python scripts/stage435_kaggle_targeted_reconcile.py stage435-private "$RUNNER_TEMP/stage435-v143/source" stage435-output
+          rm -rf "$RUNNER_TEMP/stage435-v143/source"
+          jq -e '.status=="V143_TARGETED_CANDIDATE_NOT_PROMOTED" and .promotion_ready==false and .canonical_counts.historical_races>=507878' stage435-output/summary.json >/dev/null
+      - name: Seal updated isolated candidate and remaining review
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage435-gnupg"
+          (cd stage435-private && sha256sum candidate.sqlite candidate-reference.csv review.jsonl review-remaining.jsonl review-resolved.jsonl summary.json semantic-summary.json alias-summary.json review-v143-remaining.jsonl review-alias-and-sp-resolved.jsonl targeted-source-field-review.json targeted-results.json targeted-summary.json review-post-targeted.jsonl > SHA256SUMS)
+          tar -C stage435-private -czf - . | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --compress-algo none --symmetric --cipher-algo AES256 3<<<"$HISTORY_BACKUP_PASSPHRASE" | split -b 900M -d -a 3 - stage435-output/candidate.tar.gz.gpg.part-
+          cat stage435-output/candidate.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -tz > "$RUNNER_TEMP/stage435-archive-list"
+          grep -Fx './candidate.sqlite' "$RUNNER_TEMP/stage435-archive-list"
+          grep -Fx './review-post-targeted.jsonl' "$RUNNER_TEMP/stage435-archive-list"
+          (cd stage435-output && sha256sum summary.json candidate.tar.gz.gpg.part-* > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage435-v143-targeted-candidate-not-promoted
+          path: stage435-output/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Remove private restored files
+        if: always()
+        run: rm -rf stage435-recovered stage435-private "$RUNNER_TEMP/stage435-gnupg" "$RUNNER_TEMP/stage435-v143"
