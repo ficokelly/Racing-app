@@ -267,21 +267,39 @@ def recent_archive_recovery(active, review):
         actions.extend({"view":v,"route":"LOCAL_VERIFIED_DECLARATION_ARCHIVE",**x} for x in T.S.append(DB/v/"candidate.sqlite",DB/v/"candidate-reference.csv",TARGET,root=root))
     return actions
 
+def retained_source_version():
+    """New canonical recovery is explicitly pinned; old historical replay stays V135."""
+    if os.environ.get("CANONICAL_HISTORY_REQUIRED")=="1":
+        from scripts.canonical_history_source import read_pointer
+        return read_pointer()["version"]
+    return 135
+
 def retained_kaggle_source():
     """Restore the pinned private source only when targeted recovery needs it.
     No internet dataset downloads from daily recovery, ever.
     """
     import subprocess
     root=W/"retained-kaggle";src=root/"source";sealed=root/"sealed"
-    if (root/"verified").is_file():return str(src.resolve())
+    canonical=os.environ.get("CANONICAL_HISTORY_REQUIRED")=="1"
+    pointer=None
+    if canonical:
+        from scripts.canonical_history_source import read_pointer
+        pointer=read_pointer()
+    if (root/"verified").is_file():
+        if canonical:assert (root/"verified").read_text()==pointer["source_handle"],"CANONICAL_RETAINED_RAW_VERSION_MISMATCH"
+        return str(src.resolve())
     if not os.environ.get("HISTORY_BACKUP_PASSPHRASE"):raise RuntimeError("RETAINED_SOURCE_SECRET_MISSING")
     repo=os.environ["GITHUB_REPOSITORY"]
     release=None
-    for version in (135,134,132):
+    for version in ((pointer['version'],) if canonical else (135,134,132)):
         tag="stage248-kaggle-source-v"+str(version)
         # Direct ID for the verified retained v135 release; do not rely on
         # paginated listing of drafts. The recovery job has draft access.
-        if version==135:
+        if canonical:
+            q=subprocess.run(["gh","api",f"repos/{repo}/releases/{pointer['raw_source_release_id']}"],capture_output=True,text=True,timeout=60)
+            if q.returncode:raise RuntimeError("CANONICAL_RETAINED_RAW_RELEASE_ACCESS_FAILED")
+            raw=q.stdout.strip()
+        elif version==135:
             q=subprocess.run(["gh","api",f"repos/{repo}/releases/466435839"],capture_output=True,text=True,timeout=60)
             if q.returncode:raise RuntimeError("RETAINED_V135_RELEASE_ACCESS_FAILED")
             raw=q.stdout.strip()
@@ -306,6 +324,7 @@ def retained_kaggle_source():
         if (sealed/n).stat().st_size!=assets[n]["size"]:raise RuntimeError("RETAINED_KAGGLE_ASSET_SIZE")
     subprocess.run(["sha256sum","--check","--strict","SHA256SUMS"],cwd=sealed,check=True,timeout=180)
     print("STAGE248_SOURCE_ARCHIVE_HASHES_OK",version,flush=True)
+    if canonical and T.sha(sealed/"source-manifest.json")!=pointer["raw_source_manifest_sha256"]:raise RuntimeError("CANONICAL_RAW_MANIFEST_HASH_MISMATCH")
     m=T.read(sealed/"source-manifest.json")
     if m.get("schema")!="stage248-kaggle-source-v1" or m.get("handle")!=handle:raise RuntimeError("RETAINED_KAGGLE_VERSION_MISMATCH")
     env=dict(os.environ);env["STAGE248_SEALED"]=str(sealed.resolve());env["STAGE248_SOURCE"]=str(src.resolve());env["GNUPGHOME"]=str((root/"gnupg").resolve())
@@ -577,13 +596,13 @@ def jumps_monthly_merge(active,monthly,source,version,allowed_courses=None,*,bul
     The original date/meeting-specific callers retain their existing restrictions.
     """
     bulk=bulk_index is not None
-    assert version==135 and (bulk or TARGET=="2026-12-03" or (TARGET=="2026-12-04" and set(allowed_courses or ())=={"Newcastle (AW)","Dundalk (AW)"}))
+    assert version==retained_source_version() and (bulk or (version==135 and (TARGET=="2026-12-03" or (TARGET=="2026-12-04" and set(allowed_courses or ())=={"Newcastle (AW)","Dundalk (AW)"}))))
     cards={str(x["horse_id"]):x for x in active if bulk or x.get("course") in (allowed_courses or JUMPS_PRIORITY)}
     assert cards,"EMPTY_JUMPS_CENSUS"
     if bulk:
         assert allowed_courses is None and len(cards)==len(active)
         assert bulk_index["version"]==version and bulk_index["cutoff"]==PREV
-        assert (W/"retained-kaggle"/"verified").read_text().endswith("/135")
+        assert (W/"retained-kaggle"/"verified").read_text().endswith("/"+str(version))
         assert all({str(r["horse_id"]) for r in monthly[v]}==set(cards) for v in T.VIEWS),"INCOMPLETE_BULK_CENSUS"
     wanted={v:C.defaultdict(dict) for v in T.VIEWS}
     for v in T.VIEWS:
@@ -626,7 +645,7 @@ def jumps_monthly_merge(active,monthly,source,version,allowed_courses=None,*,bul
             if not any("missing_starts" in kinds for kinds in focus.values()):continue
             ids=bykey.get(key,[])
             status="HELD_NONUNIQUE_SOURCE_RACE";diagnostics={"source_race_matches":len(ids)}
-            route="PINNED_V135_COMPLETE_FIELD"
+            route=f"PINNED_V{version}_COMPLETE_FIELD"
             if len(ids)==1:
                 rid=ids[0];race,md=T.V.merge_values(meta[rid])
                 rows=[];conflicts=C.Counter()
@@ -673,14 +692,14 @@ def jumps_monthly_merge(active,monthly,source,version,allowed_courses=None,*,bul
                     if option:
                         candidate=option[1]
                         if T.valid_field(candidate):
-                            data=candidate;rows=data[1];valid=True;route="V135_ARCHIVE_CORROBORATED_FIELD"
+                            data=candidate;rows=data[1];valid=True;route=f"V{version}_ARCHIVE_CORROBORATED_FIELD"
                 if not valid:
                     if rid not in exact_archive_cache:
                         exact_archive_cache[rid]=jumps_archive_exact(rid,groups,meta,archives)
                     candidate,reasons=exact_archive_cache[rid]
                     diagnostics["exact_archive_reasons"]=reasons
                     if candidate:
-                        data=candidate;rows=data[1];valid=True;route="V135_VERIFIED_IDS_EXACT_ARCHIVE"
+                        data=candidate;rows=data[1];valid=True;route=f"V{version}_VERIFIED_IDS_EXACT_ARCHIVE"
                 if not valid:
                     status="HELD_INCOMPLETE_OR_CONFLICTING_KAGGLE_FIELD"
                 elif not all(sum(T.E.exact(cards[hid],T.V.aid(row)) for row in rows)==1 for hid in missing):
@@ -723,7 +742,7 @@ def jumps_monthly_merge(active,monthly,source,version,allowed_courses=None,*,bul
                         if T.venue(x[23])==key[1] and T.eligible_ref(refs.get(old[0])) and T.E.exact(card,T.V.aid(old)) and T.E.exact(T.V.aid(row),T.V.aid(old)) and T.V.st(row)==T.V.st(old):
                             candidates.append(old)
                     if len(candidates)!=1:
-                        report.append({"view":v,"route":"PINNED_V135_FEATURES","date":key[0],"horse_id":hid,"status":"HELD_NONUNIQUE_EXISTING_RUN"});continue
+                        report.append({"view":v,"route":f"PINNED_V{version}_FEATURES","date":key[0],"horse_id":hid,"status":"HELD_NONUNIQUE_EXISTING_RUN"});continue
                     old=candidates[0];changed=[]
                     cols=((19,"rpr"),(20,"topspeed"),(21,"race_comment"),(22,"beaten"))
                     if bulk:
@@ -737,7 +756,7 @@ def jumps_monthly_merge(active,monthly,source,version,allowed_courses=None,*,bul
                         if idx not in diffs and T.blank(old[idx]) and not T.blank(row[idx]):
                             c.execute("update historical_runs set "+col+"=? where race_id=? and runner_key=?",(row[idx],old[0],old[1]))
                             changed.append(col)
-                    if changed:report.append({"view":v,"route":"PINNED_V135_FEATURES","date":key[0],"course":key[1],"source_race_id":key[2],"horse_id":hid,"status":"ENRICHED","fields":changed})
+                    if changed:report.append({"view":v,"route":f"PINNED_V{version}_FEATURES","date":key[0],"course":key[1],"source_race_id":key[2],"horse_id":hid,"status":"ENRICHED","fields":changed})
             assert c.execute("pragma quick_check").fetchone()==("ok",) and not c.execute("pragma foreign_key_check").fetchone()
             c.commit()
     T.dump(OUT/"jumps-kaggle-repairs.json",report)
