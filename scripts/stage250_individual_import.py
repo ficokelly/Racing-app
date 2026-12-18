@@ -1,4 +1,4 @@
-"""Per-run repair from the authenticated V135 career staging table.
+"""Per-run repair from the authenticated retained career staging table.
 
 Only exact horse and race anchors authorize updates to existing records.
 Complete outcome fields remain mandatory for new fields; no partial fields
@@ -54,7 +54,8 @@ def canonicalize_verified_runs(R,active):
 def run(R,active,index):
     from scripts import horse_identity_policy as Identity
     T=R.T
-    assert index["version"]==135 and index["cutoff"]==R.PREV
+    version=int(index["version"])
+    assert version==R.retained_source_version() and index["cutoff"]==R.PREV
     cards={str(x["horse_id"]):x for x in active}
     before=R.monthly_compare(active,index)
     def parents(h):return tuple(Identity.key(h.get(k)) for k in ("sire","dam"))
@@ -77,7 +78,7 @@ def run(R,active,index):
                 for day,course,raw in sorted(wanted):
                     action={"view":view,"horse_id":hid,"date":day,"source_race_id":raw,"status":"HELD"}
                     actions.append(action)
-                    rows=c.execute("select payload_json from kaggle_career_source where version=135 and target=? and horse_id=? and race_date=? and venue=? and source_race_id=?",(R.TARGET,hid,day,course,raw)).fetchall()
+                    rows=c.execute("select payload_json from kaggle_career_source where version=? and target=? and horse_id=? and race_date=? and venue=? and source_race_id=?",(version,R.TARGET,hid,day,course,raw)).fetchall()
                     if not rows:action["status"]="NO_STAGED_EXACT_SOURCE";continue
                     payloads=[json.loads(x[0]) for x in rows]
                     vv=[x["runner"] for x in payloads];meta=[m for x in payloads for m in x["race"]]
@@ -153,13 +154,13 @@ def run(R,active,index):
                         if T.blank(old[2]) and not c.execute("select 1 from historical_runs where race_id=? and horse_source_id=? and runner_key<>?",(old[0],hid,old[1])).fetchone():
                             c.execute("update historical_runs set horse_source_id=? where race_id=? and runner_key=?",(hid,old[0],old[1]));changed.append("horse_source_id")
                         key=str(source[2] or "pedigree:"+T.digest([T.V.n(card["horse"]),*parents(card)]))
-                        other=c.execute("select canonical_horse_id from kaggle_verified_identity_map where version=135 and source_horse_key=?",(key,)).fetchall()
+                        other=c.execute("select canonical_horse_id from kaggle_verified_identity_map where version=? and source_horse_key=?",(version,key)).fetchall()
                         if not other or all(x[0]==hid for x in other):
-                            c.execute("insert or ignore into kaggle_verified_identity_map values(135,?,?,?,?,?)",(key,hid,card["horse"],*parents(card)))
+                            c.execute("insert or ignore into kaggle_verified_identity_map values(?,?,?,?,?,?)",(version,key,hid,card["horse"],*parents(card)))
                     action.update(status="ENRICHED_EXISTING_RUN" if changed else "ALREADY_PRESENT",fields=changed)
             assert c.execute("pragma quick_check").fetchone()==("ok",) and not c.execute("pragma foreign_key_check").fetchone()
     after=R.monthly_compare(active,index)
-    receipt={"status":"INDIVIDUAL_RUN_RECONCILIATION_READBACK","target":R.TARGET,"source_index":index["key"],"before":{v:R.Monthly.summary(rr) for v,rr in before.items()},"after":{v:R.Monthly.summary(rr) for v,rr in after.items()},"actions":dict(C.Counter(x["view"]+":"+x["status"] for x in actions)),"fields":dict(C.Counter(k for x in actions for k in x.get("fields",[]))),"new_partial_fields":0,"production_changed":False,"score_ready":False}
+    receipt={"status":"INDIVIDUAL_RUN_RECONCILIATION_READBACK","version":version,"target":R.TARGET,"source_index":index["key"],"before":{v:R.Monthly.summary(rr) for v,rr in before.items()},"after":{v:R.Monthly.summary(rr) for v,rr in after.items()},"actions":dict(C.Counter(x["view"]+":"+x["status"] for x in actions)),"fields":dict(C.Counter(k for x in actions for k in x.get("fields",[]))),"new_partial_fields":0,"production_changed":False,"score_ready":False}
     T.dump(R.OUT/"individual-import-actions.json",actions)
     T.dump(R.DB/"individual-import-receipt.json",receipt)
     T.dump(R.OUT/"individual-import-receipt.json",receipt)
