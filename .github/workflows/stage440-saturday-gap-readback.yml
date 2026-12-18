@@ -1,0 +1,78 @@
+name: Stage440 Saturday - exact residual form evidence worklist
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage440-saturday-gap-readback.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage440-saturday-gap-readback
+  cancel-in-progress: false
+jobs:
+  readback:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - name: Authenticate exact Stage439 artifact and extract worklist only
+        run: |
+          set -euo pipefail
+          mkdir -p stage440-input stage440-output
+          aid=17234973227;run=50313004288;sha=d1f0a41a19345e600113ff2cc90b924e46b769f56fb37bcccca1022bbb4dbe55
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+          curl --fail --location --show-error --retry 2 --connect-timeout 15 --max-time 600 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output stage440-input/archive.zip "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          echo "$sha  stage440-input/archive.zip" | sha256sum --check
+          unzip -q stage440-input/archive.zip -d stage440-input
+          rm stage440-input/archive.zip
+          (cd stage440-input && sha256sum --check --strict SHA256SUMS)
+          cp stage440-input/{summary,gap-worklist}.json stage440-output/
+          python - <<'PY'
+          import json,pathlib as P,collections as C
+          root=P.Path("stage440-output")
+          s=json.loads((root/"summary.json").read_text())
+          w=json.loads((root/"gap-worklist.json").read_text())
+          assert s["target"]=="2026-12-19" and s["unique_gap_horses"]==42 and s["source_version"]==143 and s["canonical_baseline_release"]==487995297
+          ids={str(x["horse_id"]) for rows in w.values() for x in rows}
+          assert len(ids)==42
+          for hid in sorted(ids):
+              print("STAGE440_GAP",json.dumps({"horse_id":hid,"form":[x for x in w["form"] if str(x["horse_id"])==hid],"monthly":[x for x in w["monthly"] if str(x["horse_id"])==hid]}),flush=True)
+          PY
+      - name: Extract exact audited dates and original declaration identities, never restore database
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage440-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          mkdir -p stage440-input/reports
+          cat stage440-input/state.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage440-input/reports --wildcards 'stage239-output/*'
+          python - <<'PY'
+          import json,pathlib as P
+          root=P.Path("stage440-input/reports/stage239-output");out=P.Path("stage440-output")
+          def read(p):return json.loads(p.read_text())
+          w=read(out/"gap-worklist.json");ids={str(x["horse_id"]) for rows in w.values() for x in rows}
+          cards={str(x["horse_id"]):x for x in read(root/"historical-declaration-snapshot.json")["runners"]}
+          monthly={str(x["horse_id"]):x for x in read(root/"shared-monthly-source-audit.json")}
+          reviews={str(x["horse_id"]):x for x in read(root/"shared-form-review.json")}
+          report=[]
+          for hid in sorted(ids):
+              h=cards[hid];m=monthly[hid];v=reviews[hid]
+              z={"horse_id":hid,"declaration":{k:h.get(k) for k in ("horse","sire","dam","age","trainer","course","race_time","race_id","form","last_run")},"review":v,"monthly":{k:m.get(k) for k in ("missing_starts","conflicts","richer_source_fields")}}
+              report.append(z)
+              print("STAGE440_EXACT",json.dumps(z,default=str),flush=True)
+          (out/"exact-validation-worklist.json").write_text(json.dumps(report,indent=2,default=str))
+          print("STAGE440_RECEIPT",json.dumps({"target":"2026-12-19","unique_horses":len(report),"database_restored":False,"database_writes":0,"external_validation":"PENDING","production_changed":False}),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage440-exact-saturday-worklist-${{ github.run_id }}
+          path: stage440-output/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Clean
+        if: always()
+        run: rm -rf stage440-input "$RUNNER_TEMP/stage440-gnupg"
