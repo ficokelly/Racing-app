@@ -9,6 +9,7 @@ import json
 import math
 import pathlib as P
 import re
+import unicodedata
 from scripts import horse_identity_policy as I
 
 ROOT=P.Path(__file__).resolve().parents[1]
@@ -139,8 +140,28 @@ def course_key(v):
 def identity_equivalent(key,a,b):
     if str(a or "").strip()==str(b or "").strip():return True
     if key in {"horse","sire","dam"}:
-        na,ca=I.split(a);nb,cb=I.split(b)
-        return bool(na and na==nb and (not ca or not cb or ca==cb))
+        # Keep literal names intact before treating a bare trailing code as a
+        # country. E.g. DEN in "Potters Den" is a name, not a Danish suffix.
+        def literal(v):
+            return re.sub("[^A-Z0-9]","",unicodedata.normalize("NFKD",str(v or "")).encode("ascii","ignore").decode().upper())
+        def explicit(v):
+            m=re.search(r"\([A-Za-z]{2,3}\)\s*$",str(v or ""))
+            _,country=I.split(v) if m else ("","")
+            return (literal(str(v)[:m.start()]),country) if m and country else (literal(v),"")
+        na,ca=explicit(a);nb,cb=explicit(b)
+        if na and na==nb:return not ca or not cb or ca==cb
+        if ca and cb:return False
+        if ca:
+            n,c=I.split(b)
+            return bool(n==na and c==ca)
+        if cb:
+            n,c=I.split(a)
+            return bool(n==nb and c==cb)
+        # Bare tags can occur in API spellings; only common unambiguous UK/IE
+        # racing-country tags are stripped without an explicit counterpart.
+        common={"IRE","GB","FR","USA","GER","AUS","NZ"}
+        xa,ya=I.split(a);xb,yb=I.split(b)
+        return bool((ya in common and xa==nb) or (yb in common and xb==na))
     if key=="course":return bool(course_key(a) and course_key(a)==course_key(b))
     # Never normalise changes to race time, distance, surface, or discipline.
     return False
@@ -178,9 +199,12 @@ def selftest():
     assert identity_equivalent("course","Catterick Br","Catterick")
     assert not identity_equivalent("sire","Blue Bresil (FR)","Blue Bresil (GB)")
     assert not identity_equivalent("dam","Potters Den","Different Dam")
+    assert not identity_equivalent("dam","Potters Den","Potters")
+    assert identity_equivalent("sire","Sergei Prokofiev CAN","Sergei Prokofiev (CAN)")
+    assert not identity_equivalent("sire","Blue Bresil FR","Blue Bresil (GB)")
     assert not identity_equivalent("race_time","12:21","12:22")
     assert not identity_equivalent("surface","AW","Turf")
     assert region_for("naas")=="IRELAND" and region_for("ascot")=="GB"
-    print("BALANCED_PREFLIGHT_REGRESSION_OK",json.dumps({"registered_routes":len(r["routes"]),"historical_mapping_cases":len(cases),"identity_format_cases":7,"fallback_disciplines":sorted(CODES)}),flush=True)
+    print("BALANCED_PREFLIGHT_REGRESSION_OK",json.dumps({"registered_routes":len(r["routes"]),"historical_mapping_cases":len(cases),"identity_format_cases":10,"fallback_disciplines":sorted(CODES)}),flush=True)
 
 if __name__=="__main__":selftest()
