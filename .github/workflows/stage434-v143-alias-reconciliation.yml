@@ -1,0 +1,70 @@
+name: Stage434 - Reconcile person aliases and exact SP precision
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage434-v143-alias-reconciliation.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage434-v143-alias-reconciliation
+  cancel-in-progress: false
+jobs:
+  reconcile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      PYTHONPATH: .
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore exact Stage433 isolated candidate and review manifest
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          mkdir -p stage434-recovered stage434-private stage434-output
+          run=50276727311;aid=17217412746;sha=c30180322d421f8af21825ce9b1002dcda2b1f6db0b019b3eabca5e9cfe27087
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+          curl --fail --location --show-error --retry 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output stage434-recovered/archive.zip "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          echo "$sha  stage434-recovered/archive.zip" | sha256sum --check
+          unzip -q stage434-recovered/archive.zip -d stage434-recovered;rm stage434-recovered/archive.zip
+          (cd stage434-recovered && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$RUNNER_TEMP/stage434-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          cat stage434-recovered/candidate.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage434-private
+          rm stage434-recovered/candidate.tar.gz.gpg.part-*
+          (cd stage434-private && sha256sum --check --strict SHA256SUMS)
+          test "$(sha256sum stage434-private/candidate.sqlite | cut -d' ' -f1)" = a1461e675f53b8b8201e5a4694fd9e167f7014da841af3fe90080d12ca5e3f79
+      - name: Corroborate date-bounded person aliases and exact SP precision
+        run: |
+          set -euo pipefail
+          python scripts/stage434_kaggle_alias_reconcile.py stage434-private stage434-output
+          jq -e '.status=="V143_ALIAS_CANDIDATE_NOT_PROMOTED" and .promotion_ready==false and .canonical_counts_unchanged.historical_races==507878' stage434-output/summary.json >/dev/null
+      - name: Seal updated isolated candidate and remaining review
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage434-gnupg"
+          (cd stage434-private && sha256sum candidate.sqlite candidate-reference.csv review.jsonl review-remaining.jsonl review-resolved.jsonl summary.json semantic-summary.json alias-summary.json review-v143-remaining.jsonl review-alias-and-sp-resolved.jsonl targeted-source-field-review.json > SHA256SUMS)
+          tar -C stage434-private -czf - . | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --compress-algo none --symmetric --cipher-algo AES256 3<<<"$HISTORY_BACKUP_PASSPHRASE" | split -b 900M -d -a 3 - stage434-output/candidate.tar.gz.gpg.part-
+          cat stage434-output/candidate.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -tz > "$RUNNER_TEMP/stage434-archive-list"
+          grep -Fx './candidate.sqlite' "$RUNNER_TEMP/stage434-archive-list"
+          grep -Fx './review-v143-remaining.jsonl' "$RUNNER_TEMP/stage434-archive-list"
+          (cd stage434-output && sha256sum summary.json candidate.tar.gz.gpg.part-* > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage434-v143-alias-candidate-not-promoted
+          path: stage434-output/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Remove private restored files
+        if: always()
+        run: rm -rf stage434-recovered stage434-private "$RUNNER_TEMP/stage434-gnupg"
