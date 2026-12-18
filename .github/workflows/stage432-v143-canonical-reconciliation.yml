@@ -1,0 +1,113 @@
+name: Stage432 - Full V143 canonical candidate reconciliation
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage432-v143-canonical-reconciliation.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: stage432-v143-canonical-reconciliation
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      PYTHONPATH: .
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore and verify existing 17 December canonical checkpoint
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          mkdir -p stage432-recovered
+          d=stage432-recovered
+          run=50162007808;aid=17166755717;sha=8d419fd656ee8ace652f2574146d3afe3292b79261e2eb8ff0d18ad642946e6b
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+          curl --fail --location --show-error --retry 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$d/archive.zip" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          echo "$sha  $d/archive.zip" | sha256sum --check
+          unzip -q "$d/archive.zip" -d "$d"; rm "$d/archive.zip"
+          (cd "$d" && sha256sum --check --strict SHA256SUMS)
+          jq -e '.rate_rebuild_complete==true and .historical_form_coverage==100 and .field_holds==0 and .person_gaps==0' "$d/summary.json" >/dev/null
+          export GNUPGHOME="$RUNNER_TEMP/stage432-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          cat "$d"/state.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz
+          rm "$d"/state.tar.gz.gpg.part-*
+          python - <<'PY'
+          import hashlib,json
+          from pathlib import Path
+          p=Path('stage239-work/restored')
+          m=json.loads((p/'manifest.json').read_text())
+          assert m['target']=='2026-12-18'
+          for f,k in [('candidate.sqlite','database_sha256'),('candidate-reference.csv','reference_sha256')]:
+              with (p/'shared'/f).open('rb') as s: assert hashlib.file_digest(s,'sha256').hexdigest()==m['views']['shared'][k]
+          PY
+      - name: Restore exact retained V143 (never redownload from Kaggle)
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/stage432-v143"
+          mkdir -p "$root/sealed" "$root/source"
+          export GNUPGHOME="$RUNNER_TEMP/stage432-gnupg"
+          gh api "repos/$GITHUB_REPOSITORY/releases/487652700" > "$root/release.json"
+          jq -e '.draft==true and .tag_name=="stage248-kaggle-source-v143" and ([.assets[].name]|index("SHA256SUMS"))!=null and ([.assets[].name]|index("source-manifest.json"))!=null and ([.assets[].name|select(startswith("source.tar.gz.gpg.part-"))]|length)>0' "$root/release.json" >/dev/null
+          jq -r '.assets[]|select(.name=="SHA256SUMS" or .name=="source-manifest.json" or (.name|startswith("source.tar.gz.gpg.part-")))|[.name,.id,.size]|@tsv' "$root/release.json" | while IFS=$'\t' read -r name id size; do
+            gh api "repos/$GITHUB_REPOSITORY/releases/assets/$id" -H "Accept: application/octet-stream" > "$root/sealed/$name"
+            test "$(stat -c %s "$root/sealed/$name")" = "$size"
+          done
+          (cd "$root/sealed" && sha256sum --check --strict SHA256SUMS)
+          jq -e '.handle=="deltaromeo/horse-racing-results-ukireland-2015-2025/versions/143" and .schema=="stage248-kaggle-source-v1"' "$root/sealed/source-manifest.json" >/dev/null
+          cat "$root"/sealed/source.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$root/source"
+          rm "$root"/sealed/source.tar.gz.gpg.part-*
+          python - <<'PY'
+          import hashlib,json,os
+          from pathlib import Path
+          p=Path(os.environ['RUNNER_TEMP'])/'stage432-v143'
+          expected={e['path']:e for e in json.loads((p/'sealed/source-manifest.json').read_text())['files']}
+          actual={x.relative_to(p/'source').as_posix():x for x in (p/'source').rglob('*') if x.is_file()}
+          assert actual.keys()==expected.keys()
+          for n,x in actual.items():
+              assert not x.is_symlink() and x.stat().st_size==expected[n]['bytes']
+              with x.open('rb') as f:assert hashlib.file_digest(f,'sha256').hexdigest()==expected[n]['sha256']
+          print('VERIFIED_RETAINED_V143_FILES',len(actual))
+          PY
+      - name: Build full-field enriched reconciliation candidate and review manifest
+        run: |
+          set -euo pipefail
+          mkdir -p stage432-private stage432-output
+          test "$(sha256sum stage239-work/restored/shared/candidate.sqlite | cut -d' ' -f1)" = c7a2f3d6b5e636e9cf4cf4a36cb8f9714ed2dcd59d51898847eef52cc3969fd6
+          mv stage239-work/restored/shared/candidate.sqlite stage432-private/candidate.sqlite
+          mv stage239-work/restored/shared/candidate-reference.csv stage432-private/candidate-reference.csv
+          python scripts/stage432_kaggle_canonical_reconcile.py "$RUNNER_TEMP/stage432-v143/source" stage432-private/candidate.sqlite stage432-private/candidate-reference.csv stage432-private
+          jq -e '.status=="V143_ISOLATED_CANDIDATE_NOT_PROMOTED" and .promotion_ready==false and .original_db_sha256=="c7a2f3d6b5e636e9cf4cf4a36cb8f9714ed2dcd59d51898847eef52cc3969fd6" and .canonical_counts_unchanged.historical_races==507878' stage432-private/summary.json >/dev/null
+          cp stage432-private/summary.json stage432-output/summary.json
+          rm -rf "$RUNNER_TEMP/stage432-v143/source"
+      - name: Encrypt isolated candidate and review evidence
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage432-gnupg"
+          (cd stage432-private && sha256sum candidate.sqlite candidate-reference.csv review.jsonl summary.json > SHA256SUMS)
+          tar -C stage432-private -czf - . | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --compress-algo none --symmetric --cipher-algo AES256 3<<<"$HISTORY_BACKUP_PASSPHRASE" | split -b 900M -d -a 3 - stage432-output/candidate.tar.gz.gpg.part-
+          cat stage432-output/candidate.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -tz > "$RUNNER_TEMP/stage432-archive-list"
+          grep -Fx './candidate.sqlite' "$RUNNER_TEMP/stage432-archive-list"
+          grep -Fx './review.jsonl' "$RUNNER_TEMP/stage432-archive-list"
+          (cd stage432-output && sha256sum summary.json candidate.tar.gz.gpg.part-* > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage432-v143-encrypted-candidate-not-promoted
+          path: stage432-output/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Remove private restored files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/stage432-v143" "$RUNNER_TEMP/stage432-gnupg" stage432-recovered stage239-work stage239-output stage432-private
