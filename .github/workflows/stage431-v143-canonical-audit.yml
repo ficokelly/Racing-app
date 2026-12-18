@@ -1,0 +1,98 @@
+name: Stage431 - Audit canonical history against retained V143
+on:
+  workflow_run:
+    workflows: ["Stage430 - Retain exact Kaggle V143 source privately"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: stage431-v143-canonical-audit
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      PYTHONPATH: .
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore and verify existing 17 December canonical checkpoint
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          mkdir -p stage431-recovered
+          d=stage431-recovered
+          run=50162007808;aid=17166755717;sha=8d419fd656ee8ace652f2574146d3afe3292b79261e2eb8ff0d18ad642946e6b
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+          curl --fail --location --show-error --retry 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$d/archive.zip" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          echo "$sha  $d/archive.zip" | sha256sum --check
+          unzip -q "$d/archive.zip" -d "$d"; rm "$d/archive.zip"
+          (cd "$d" && sha256sum --check --strict SHA256SUMS)
+          jq -e '.rate_rebuild_complete==true and .historical_form_coverage==100 and .field_holds==0 and .person_gaps==0' "$d/summary.json" >/dev/null
+          export GNUPGHOME="$RUNNER_TEMP/stage431-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          cat "$d"/state.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz
+          rm "$d"/state.tar.gz.gpg.part-*
+          python - <<'PY'
+          import hashlib,json
+          from pathlib import Path
+          p=Path('stage239-work/restored')
+          m=json.loads((p/'manifest.json').read_text())
+          assert m['target']=='2026-12-18'
+          for f,k in [('candidate.sqlite','database_sha256'),('candidate-reference.csv','reference_sha256')]:
+              with (p/'shared'/f).open('rb') as s: assert hashlib.file_digest(s,'sha256').hexdigest()==m['views']['shared'][k]
+          PY
+      - name: Restore exact retained V143 (never redownload from Kaggle)
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/stage431-v143"
+          mkdir -p "$root/sealed" "$root/source"
+          export GNUPGHOME="$RUNNER_TEMP/stage431-gnupg"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[]|select(.tag_name=="stage248-kaggle-source-v143")' > "$root/release.json"
+          jq -e '.draft==true and .tag_name=="stage248-kaggle-source-v143" and ([.assets[].name]|index("SHA256SUMS"))!=null and ([.assets[].name]|index("source-manifest.json"))!=null and ([.assets[].name|select(startswith("source.tar.gz.gpg.part-"))]|length)>0' "$root/release.json" >/dev/null
+          jq -r '.assets[]|select(.name=="SHA256SUMS" or .name=="source-manifest.json" or (.name|startswith("source.tar.gz.gpg.part-")))|[.name,.id,.size]|@tsv' "$root/release.json" | while IFS=$'\t' read -r name id size; do
+            gh api "repos/$GITHUB_REPOSITORY/releases/assets/$id" -H "Accept: application/octet-stream" > "$root/sealed/$name"
+            test "$(stat -c %s "$root/sealed/$name")" = "$size"
+          done
+          (cd "$root/sealed" && sha256sum --check --strict SHA256SUMS)
+          jq -e '.handle=="deltaromeo/horse-racing-results-ukireland-2015-2025/versions/143" and .schema=="stage248-kaggle-source-v1"' "$root/sealed/source-manifest.json" >/dev/null
+          cat "$root"/sealed/source.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$root/source"
+          rm "$root"/sealed/source.tar.gz.gpg.part-*
+          python - <<'PY'
+          import hashlib,json,os
+          from pathlib import Path
+          p=Path(os.environ['RUNNER_TEMP'])/'stage431-v143'
+          expected={e['path']:e for e in json.loads((p/'sealed/source-manifest.json').read_text())['files']}
+          actual={x.relative_to(p/'source').as_posix():x for x in (p/'source').rglob('*') if x.is_file()}
+          assert actual.keys()==expected.keys()
+          for n,x in actual.items():
+              assert not x.is_symlink() and x.stat().st_size==expected[n]['bytes']
+              with x.open('rb') as f:assert hashlib.file_digest(f,'sha256').hexdigest()==expected[n]['sha256']
+          print('VERIFIED_RETAINED_V143_FILES',len(actual))
+          PY
+      - name: Audit source coverage and exact field overlap without changing canonical history
+        run: |
+          set -euo pipefail
+          python scripts/stage431_kaggle_canonical_audit.py "$RUNNER_TEMP/stage431-v143/source" stage239-work/restored/shared/candidate.sqlite stage239-work/restored/shared/candidate-reference.csv stage431-output/summary.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage431-v143-read-only-audit
+          path: stage431-output/summary.json
+          if-no-files-found: error
+          retention-days: 30
+      - name: Remove private restored files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/stage431-v143" "$RUNNER_TEMP/stage431-gnupg" stage431-recovered stage239-work stage239-output
