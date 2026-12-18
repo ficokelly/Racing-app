@@ -8,7 +8,8 @@ import sqlite3
 
 def run(R,active,source,index):
     T=R.T
-    assert index["version"]==135 and index["cutoff"]==R.PREV
+    version=int(index["version"])
+    assert version==R.retained_source_version() and index["cutoff"]==R.PREV
     assert index["feature_schema"]=="typed-v2"
     assert index["scope_policy"]==T.Scope.POLICY_VERSION
     cards={str(x["horse_id"]):x for x in active}
@@ -47,9 +48,9 @@ def run(R,active,source,index):
             # Rebuild only this private, non-scoring staging partition from the
             # newly authenticated census and policy. Historical scoring rows
             # and all other dates/versions remain untouched.
-            c.execute("delete from kaggle_career_source where version=? and target=?",(135,R.TARGET))
+            c.execute("delete from kaggle_career_source where version=? and target=?",(version,R.TARGET))
             c.executemany("insert into kaggle_career_source values(?,?,?,?,?,?,?,?)",stage)
-            assert c.execute("select count(*) from kaggle_career_source where version=? and target=?",(135,R.TARGET)).fetchone()[0]==len(stage)
+            assert c.execute("select count(*) from kaggle_career_source where version=? and target=?",(version,R.TARGET)).fetchone()[0]==len(stage)
     before=R.monthly_compare(active,index)
     # Use the established complete-field insertion and verified-existing-run
     # enrichment routes, but reuse the full source extraction rather than
@@ -61,13 +62,13 @@ def run(R,active,source,index):
         return subset,{rid:meta[rid] for rid in subset}
     R.jumps_source_fields=cached
     try:
-        actions=R.jumps_monthly_merge(active,before,source,135,bulk_index=index)
+        actions=R.jumps_monthly_merge(active,before,source,version,bulk_index=index)
     finally:R.jumps_source_fields=orig
     after=R.monthly_compare(active,index)
     def feature_tasks(reports):
         return {(v,str(h["horse_id"]),x["date"],str(x["source_race_id"]),k) for v,rows in reports.items() for h in rows for x in h["richer_source_fields"] for k in x["fields"]}
     b,a=feature_tasks(before),feature_tasks(after)
-    receipt={"status":"FULL_DECLARED_CAREER_SOURCE_IMPORTED_AND_REAUDITED","version":135,"target":R.TARGET,"source_index":index["key"],"scope_policy":index["scope_policy"],"declared_horses":len(active),"source_matched_horses":len({x[2] for x in stage}),"source_start_keys":len({x[2:6] for x in stage}),"source_variants_staged_per_db":len(stage),"source_rows_scanned":index["source_rows_scanned"],"source_earliest":index.get("source_earliest_eligible_date"),"source_latest":index["source_latest_eligible_date"],"non_numeric_nonblank_rating_rows":index.get("non_numeric_nonblank_rating_rows",{}),"before":{v:R.Monthly.summary(rr) for v,rr in before.items()},"after":{v:R.Monthly.summary(rr) for v,rr in after.items()},"before_unique_features":len({x[1:] for x in b}),"after_unique_features":len({x[1:] for x in a}),"new_feature_tasks":len(a-b),"actions":dict(C.Counter(r["view"]+":"+r["status"] for r in actions)),"source_staging_is_not_scoring_approval":True,"production_changed":False,"score_ready":False}
+    receipt={"status":"FULL_DECLARED_CAREER_SOURCE_IMPORTED_AND_REAUDITED","version":version,"target":R.TARGET,"source_index":index["key"],"scope_policy":index["scope_policy"],"declared_horses":len(active),"source_matched_horses":len({x[2] for x in stage}),"source_start_keys":len({x[2:6] for x in stage}),"source_variants_staged_per_db":len(stage),"source_rows_scanned":index["source_rows_scanned"],"source_earliest":index.get("source_earliest_eligible_date"),"source_latest":index["source_latest_eligible_date"],"non_numeric_nonblank_rating_rows":index.get("non_numeric_nonblank_rating_rows",{}),"before":{v:R.Monthly.summary(rr) for v,rr in before.items()},"after":{v:R.Monthly.summary(rr) for v,rr in after.items()},"before_unique_features":len({x[1:] for x in b}),"after_unique_features":len({x[1:] for x in a}),"new_feature_tasks":len(a-b),"actions":dict(C.Counter(r["view"]+":"+r["status"] for r in actions)),"source_staging_is_not_scoring_approval":True,"production_changed":False,"score_ready":False}
     T.dump(R.DB/"stage250-career-import-receipt.json",receipt)
     T.dump(R.OUT/"career-import-receipt.json",receipt)
     print("KAGGLE_FULL_CAREER_IMPORT_READBACK",json.dumps(receipt),flush=True)
