@@ -1,0 +1,192 @@
+name: Stage446 Saturday - five external rate checks and validated rate release
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage446-saturday-final-rate-release.yml']
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: stage446-saturday-final-rate-release
+  cancel-in-progress: false
+jobs:
+  reconcile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      CANONICAL_HISTORY_REQUIRED: '1'
+      TARGET_DAY: '2026-12-19'
+      ASKED_DATE: '2026-12-19'
+      RESULT_DAY: '2026-12-18'
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore exact Stage445 candidate once
+        run: |
+          set -euo pipefail
+          mkdir -p stage446-input stage446-output
+          export GNUPGHOME="$RUNNER_TEMP/stage446-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          aid=17268027313;run=50388016871;sha=be4a376f41f6a87c88fef770b6d0bc827a099fb49f714827f1a429638785325c
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+          curl --fail --location --show-error --retry 2 --connect-timeout 15 --max-time 1200 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output stage446-input/archive.zip "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          echo "$sha  stage446-input/archive.zip" | sha256sum --check
+          unzip -q stage446-input/archive.zip -d stage446-input
+          rm stage446-input/archive.zip
+          (cd stage446-input && sha256sum --check --strict SHA256SUMS)
+          cat stage446-input/state.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz
+          rm stage446-input/state.tar.gz.gpg.part-*
+          python -m pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7' 'beautifulsoup4>=4.12,<5'
+      - name: Verify all declared identities and five dated rollover spot checks
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json,pathlib as P,collections as C
+          from scripts import stage248_form_hpr as R,stage32_form_rebuild as F
+          T=R.T; out=P.Path("stage446-output")
+          prior=T.read(P.Path("stage446-input/summary.json"))
+          assert prior["target"]==R.TARGET=="2026-12-19"
+          assert prior["active_runners"]==454 and prior["remaining_gaps"]==0 and prior["coverage"]==100
+          assert prior["full_day_census_ready"] and prior["friday_results"]["verified"]==40
+          assert prior["matched_fields"]==prior["external_census_fields"]==467 and prior["field_holds"]==0 and prior["runners"]==4609
+          assert prior["person_gaps"]==2 and prior["people_matched"]=={"trainer":233,"jockey":218}
+          m=T.read(R.DB/"manifest.json");db=R.DB/"shared/candidate.sqlite";ref=R.DB/"shared/candidate-reference.csv"
+          assert m["target"]==R.TARGET and m["source_version"]==143 and m["canonical_baseline_release"]==487995297 and T.sha(db)==m["views"]["shared"]["database_sha256"] and T.sha(ref)==m["views"]["shared"]["reference_sha256"]
+          rates=T.read(R.OUT/"strike-rates.json");assert rates["as_of"]=="2026-12-18"
+          receipt=T.read(R.OUT/"rate-receipt.json")
+          assert T.sha(R.OUT/"strike-rates.json")==receipt["rates_sha256"]
+          period=rates["periods"]["14"];assert period["coverage_complete"] is True and period["races"]==467 and not any(period["identity_gaps"].values())
+          people=T.read(R.OUT/"target-person-rates.json")
+          gaps=T.read(R.OUT/"people-gaps.json");inactive=T.read(R.OUT/"inactive-people.json")
+          active=T.read(R.OUT/"historical-declaration-snapshot.json")["runners"];assert len(active)==454
+          alias_pairs=T.read(R.OUT/"reviewed-person-aliases.json")
+          aliases={F.person_key(a):F.person_key(b) for a,b in alias_pairs}
+          def person(n):return aliases.get(F.person_key(n),F.person_key(n))
+          distinct=T.read(R.OUT/"reviewed-distinct-trainers.json",{})
+          assert len(inactive)==24
+          proofs={
+           "Julian Smith":{"different_names":["Joel Parkinson & Sue Smith"],"sources":["https://www.racingpost.com/profile/trainer/2074/julian-smith/","https://www.racingpost.com/profile/trainer/41822/joel-parkinson-sue-smith/"],"evidence":"Separate trainers and trainer IDs; Tirley, Gloucestershire versus High Eldwick, West Yorkshire. Julian Smith profile shows no form in last 14 days."},
+           "Denis Paul Murphy":{"different_names":["Daniel G Murphy","Daniel James Murphy"],"sources":["https://www.racingpost.com/profile/trainer/12712/denis-paul-murphy/","https://www.racingpost.com/profile/trainer/22070/daniel-g-murphy/","https://www.racingpost.com/profile/trainer/40747/daniel-james-murphy/"],"evidence":"Three separate trainer IDs. Denis Paul Murphy (Enniscorthy, Co Wexford) profile shows no form in last 14 days."}
+          }
+          assert {x["name"] for x in gaps}==set(proofs) and len(gaps)==2
+          for gap in gaps:
+              name=gap["name"];k=person(name);p=proofs[name]
+              assert gap["role"]=="trainer" and gap["reason"]=="POSSIBLE_UNREGISTERED_ALIAS" and set(map(person,gap["candidates"]))==set(map(person,p["different_names"])),gap
+              assert k not in people["trainer"] and not any(person(v["name"])==k for v in period["trainers"].values())
+              rr=[h for h in active if person(h["trainer"])==k];assert rr,name
+              result={"name":name,"runs":0,"wins":0,"strike_rate":0.0,"strike_rate_defined":False,"activity_status":"NO_MATCHED_ACTIVITY_IN_COMPLETE_CENSUS","verified_from":"2026-12-05","verified_through":"2026-12-18"}
+              people["trainer"][k]=result
+              for h in rr:
+                  pid=h.get("trainer_id") or "name:"+k
+                  assert pid not in period["trainers"] or person(period["trainers"][pid]["name"])==k, (name,pid)
+                  period["trainers"][pid]=result
+              inactive.append({"role":"trainer","name":name,"verification":"Distinct trainer confirmed by independent Racing Post profiles; complete matched census contains no starts","from":"2026-12-05","through":"2026-12-18","sources":p["sources"]})
+              distinct[name]={**p,"different":p["different_names"][0]}
+              print("STAGE446_IDENTITY_VERIFIED",json.dumps({"name":name,"horses":[h["horse"] for h in rr],**p}),flush=True)
+          for role,plural in (("trainer","trainers"),("jockey","jockeys")):
+              wanted={person(h[role]) for h in active}
+              assert wanted==set(people[role]),(role,len(wanted),len(people[role]))
+              for h in active:
+                  k=person(h[role]);pid=h.get(role+"_id") or "name:"+k
+                  assert period[plural][pid]==people[role][k],(role,h["horse"],pid)
+          assert len(inactive)==26 and {k:len(v) for k,v in people.items()}=={"trainer":235,"jockey":218}
+          # Direct live post-racing Racing Post profiles observed 18 December, after all UK/IE racing.
+          # All-scope Gordon Elliott includes one nonwinning Bahrain runner. Exclude overseas.
+          # O'Leary appears under two different RP profiles; the old profile has 2 starts on 4 December,
+          # outside the 5-18 December window. The second profile has 3 dated eligible nonwinning starts.
+          evidence={
+           "Dan Skelton":{"observed":[100,20],"expected":[100,20],"sources":["https://www.racingpost.com/profile/trainer/16270/dan-skelton/"],"detail":"Direct live 14-day profile: 20 wins from 100 runs; latest 18 December."},
+           "Gordon Elliott":{"observed":[65,6],"expected":[64,6],"sources":["https://www.racingpost.com/profile/trainer/18145/gordon-elliott/","https://www.racingpost.com/results/869/bahrain/2026-12-18/935599","https://www.racingpost.com/results/1138/dundalk-aw/2026-12-18/935556"],"detail":"Exclude Hygget, 4th in Bahrain 18 December, from 65 worldwide starts; 6 wins unchanged. The Mediator ran 8th at Dundalk."},
+           "Jack Kennedy":{"observed":[31,5],"expected":[31,5],"sources":["https://www.racingpost.com/profile/jockey/94503/jack-kennedy/"],"detail":"Direct live profile: 5 wins from 31 rides."},
+           "Andrew Slattery":{"observed":[14,3],"expected":[14,3],"sources":["https://www.racingpost.com/profile/trainer/10588/andrew-slattery/"],"detail":"Direct live profile: 3 wins from 14 runs, including 18 December."},
+           "Gerard O'Leary":{"observed":[8,1],"expected":[6,1],"sources":["https://www.racingpost.com/profile/trainer/10702/gerard-oleary/","https://www.racingpost.com/profile/trainer/41410/gerard-edmund-oleary/","https://www.racingpost.com/results/1138/dundalk-aw/2026-12-18/935556","https://www.racingpost.com/results/195/punchestown/2026-12-08/935142","https://www.racingpost.com/results/193/navan/2026-12-05/934635"],"detail":"Profile 10702 shows five starts, one win: Real Force, Chester Nimitz and Local Lad in window; Showyoutheropes and Local Lad on 4 December outside window. Profile 41410 shows Feud 18 Dec, Lyrical Park 8 Dec, In Gusto 5 Dec, all unplaced. Combined in-window six runs, one win."}
+          }
+          spots=T.read(R.OUT/"spot-checks.json");comparisons=[]
+          assert {s["name"] for s in spots}==set(evidence) and len(spots)==5
+          for s in spots:
+              e=evidence[s["name"]];actual=[s["starts"],s["wins"]];assert s["window_start"]=="2026-12-05" and s["window_end"]=="2026-12-18"
+              assert actual==e["expected"],(s["name"],actual,e)
+              plural="trainers" if s["role"]=="trainer" else "jockeys";key="runs" if s["role"]=="trainer" else "rides"
+              cand=[v for v in period[plural].values() if person(v["name"])==person(s["name"])]
+              assert cand and all([v[key],v["wins"]]==actual for v in cand),s["name"]
+              x={"name":s["name"],"actual":actual,"external":e["expected"],"matches":True,"evidence":e}
+              comparisons.append(x);print("STAGE446_EXTERNAL_COMPARISON",json.dumps(x),flush=True)
+          for filename,data in (("strike-rates.json",rates),("target-person-rates.json",people),("people-gaps.json",[]),("inactive-people.json",inactive),("dated-profile-comparison.json",comparisons),("reviewed-distinct-trainers.json",distinct)):
+              T.dump(R.OUT/filename,data);T.dump(out/filename,data)
+          for filename in ("rates-census.json","rates-holds.json","spot-checks.json"):
+              T.dump(out/filename,T.read(R.OUT/filename))
+          report={**prior,"rate_rebuild_complete":True,"person_gaps":0,"no_matched_activity":26,"people_matched":{"trainer":235,"jockey":218},"independent_current_window_spot_checks":"PASS","external_spots_matched":5,"trainer_jockey_rates":"VALIDATED","score_ready":False,"production_changed":False}
+          T.dump(out/"summary.json",report)
+          T.dump(out/"remaining.json",{"fields":[],"people":[]})
+          receipt={**receipt,"rate_rebuild_complete":True,"people_matched":report["people_matched"],"person_gaps":0,"comparison_receipt_matches":True,"external_checks_matched":5,"inactive_people":26,"score_rate_gate_ready":True,"source_run":50388016871,"source_artifact":17268027313,"rates_sha256":T.sha(R.OUT/"strike-rates.json")}
+          T.dump(out/"rate-receipt.json",receipt);T.dump(R.OUT/"rate-receipt.json",receipt)
+          assert T.sha(db)==m["views"]["shared"]["database_sha256"]
+          print("STAGE446_RATE_GATE",json.dumps(receipt),flush=True)
+          print("STAGE446_SUMMARY",json.dumps(report),flush=True)
+          PY
+      - name: Publish only five-check-validated rates and verify remote readback
+        run: |
+          set -euo pipefail
+          if ! jq -e '.score_rate_gate_ready==true and .external_checks_matched==5 and .person_gaps==0' stage446-output/rate-receipt.json >/dev/null; then echo STAGE446_RATE_RELEASE_HELD; exit 0; fi
+          python - <<'PY'
+          import json,pathlib as P,hashlib
+          src=P.Path("stage446-output")
+          r=json.loads((src/"rate-receipt.json").read_text())
+          p=P.Path("data/strike-rates.json")
+          if p.exists():assert json.loads(p.read_text()).get("as_of","")<=r["as_of"],"Refusing to overwrite newer rates"
+          payload=(src/"strike-rates.json").read_bytes()
+          assert hashlib.sha256(payload).hexdigest()==r["rates_sha256"]
+          data=json.loads(payload)
+          assert data["as_of"]==r["as_of"] and data["periods"]["14"]["coverage_complete"] is True
+          p.write_bytes(payload)
+          P.Path("data/stage446-saturday-rate-validation-2026-12-19.json").write_bytes((src/"rate-receipt.json").read_bytes())
+          PY
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git remote set-url origin "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY.git"
+          git add data/strike-rates.json data/stage446-saturday-rate-validation-2026-12-19.json
+          if ! git diff --cached --quiet; then
+            git commit -m 'Stage446: publish verified 18 December 14-day trainer jockey rates'
+            git pull --rebase origin main
+            git push origin HEAD:main
+          fi
+          git fetch origin main
+          git show origin/main:data/strike-rates.json > stage446-output/published-rates.json
+          git show origin/main:data/stage446-saturday-rate-validation-2026-12-19.json > stage446-output/published-rate-receipt.json
+          python - <<'PY'
+          import json,pathlib as P,hashlib
+          p=P.Path("stage446-output")
+          r=json.loads((p/"published-rate-receipt.json").read_text())
+          assert r==json.loads((p/"rate-receipt.json").read_text())
+          assert hashlib.sha256((p/"published-rates.json").read_bytes()).hexdigest()==r["rates_sha256"]
+          print("STAGE446_PUBLISHED_RATES",json.dumps(r),flush=True)
+          PY
+      - name: Preserve checkpoint
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage446-gnupg"
+          tar -cf - stage239-work/restored stage239-output | gzip -1 | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 3<<<"$HISTORY_BACKUP_PASSPHRASE" | split -b 256M -d -a 3 - stage446-output/state.tar.gz.gpg.part-
+          (cd stage446-output && sha256sum *.json state.tar.gz.gpg.part-* > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage446-saturday-final-rate-release-${{ github.run_id }}
+          path: stage446-output/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Clean private files
+        if: always()
+        run: rm -rf stage446-input stage239-work stage239-output "$RUNNER_TEMP/stage446-gnupg"
