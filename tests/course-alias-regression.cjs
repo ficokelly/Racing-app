@@ -33,7 +33,7 @@ const source = [
 ].join('\n');
 const ctx=vm.createContext({assert,console});
 vm.runInContext(`
-let rows=[],finishedRaceIndex=new Map(),finishedRaceDetails=new Map(),finishedRaceUpdatedAt=0;
+let rows=[],rhpRetainedDisplayRows=[],rhpMarketRows=[],finishedRaceIndex=new Map(),finishedRaceDetails=new Map(),finishedRaceUpdatedAt=0;
 const day='2026-12-19';
 function marketDateFor(choice){return choice==='tomorrow'?'2026-12-20':day;}
 let rhpRaceDetailActive=false,rcSelectedDay='today',rcOverviewDays=['today'];
@@ -54,7 +54,7 @@ function check({cards,odds,rankings},label,strict=true) {
   const stats=vm.runInContext(`
     (()=>{loadRacecardIndex(cards);
     const before=racecardRunners.filter(r=>courseMatchKey(r.course)==='haydock'&&(r.date||dateKey(r.race_time))===day);
-    rows=build(odds,[]);
+    rows=build(odds,[]);rhpRetainedDisplayRows=rows;
     supplementRacecardsFromMarket();
     const after=racecardRunners.filter(r=>courseMatchKey(r.course)==='haydock'&&(r.date||dateKey(r.race_time))===day);
     const schedule=rcAllScheduledRaces().filter(r=>courseMatchKey(r.course)==='haydock');
