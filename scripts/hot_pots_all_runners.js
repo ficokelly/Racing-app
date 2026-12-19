@@ -147,7 +147,7 @@ function moveCell(q,ref){
  const now=q?priceText(q.current):'—';
  const label=ref?(ref.change>0?'+':ref.change<0?'−':'')+Math.abs(ref.change).toFixed(1)+'%':'—';
  const cls=ref?.change>0?'up':ref?.change<0?'down':'even';
- const previous=ref?priceText(ref.price)+' → ':q?'Now ':'';
+ const previous=ref?priceText(ref.price)+' → ':q?(q.historicPreoff?'Last ':'Now '):'';
  return '<span class="ar-delta"><strong class="'+cls+(label.length>7?' long':'')+'">'+label+'</strong><small class="'+(previous.length+now.length>11?'long':'')+'">'+previous+'<b>'+now+'</b></small></span>';
 }
 const labels='<div class="ar-compare ar-labels"><span>Rank</span><span>Horse · Win %</span><span>Since first</span><span>Last 30 min</span></div>';
@@ -188,7 +188,7 @@ function priceInfo(h){
  if(!q)return '<p class="hint">No current bookmaker quote.</p>';
  const item=(text,price,at)=>'<p>'+text+' · <b>'+price.toFixed(2)+'</b>'+(Number.isFinite(Date.parse(at))?' · '+stamp.format(new Date(at)):'')+'</p>';
  const {first,recent}=h.moves;
- return '<div class="ar-detail-quote"><b>'+safe(q.bookmaker)+' · Irish time</b>'+item('Latest',q.current,q.quoteAt)+(first?item('First recorded',first.price,first.at):'<p>First price unavailable</p>')+(recent?item('30 min comparison',recent.price,recent.at):'<p>30 min comparison unavailable</p>')+'</div>';
+ return '<div class="ar-detail-quote"><b>'+safe(q.bookmaker)+' · Irish time</b>'+item(q.historicPreoff?'Last pre-off':'Latest',q.current,q.quoteAt)+(first?item('First recorded',first.price,first.at):'<p>First price unavailable</p>')+(recent?item('30 min comparison',recent.price,recent.at):'<p>30 min comparison unavailable</p>')+'</div>';
 }
 
 const original=document.createElement('div');original.id='rhp-ar-original';while(host.firstChild)original.append(host.firstChild);
@@ -206,7 +206,7 @@ const numText=x=>typeof x==='number'&&Number.isFinite(x)?x:'—';
 const kind=r=>r.race_group==='aw'||r.code==='AW'?'AW':r.race_group==='jumps'||/^(CHASE|HURDLE|NH_FLAT)/.test(r.category||'')?'Jumps':'Flat';
 const type=r=>String(r.category||r.race_type||r.race_name||'Unclassified').replace(/_/g,' ');
 const modelName=m=>({'STAGE148_B2_NATIVE_A_FEATURE_REPLAY':'148 B2','LEGACY_A_NATIVE_HISTORICAL':'Legacy A','LEGACY_C_V2_NATIVE_HISTORICAL':'Legacy C V2','STAGE99_E_BALANCED_NH_REPLAY':'Model E','STAGE35:STAGE35_FROZEN_HIERARCHICAL':'Model 35','ABC:STAGE30_C-021-gap14':'Model C-021','D2:D2_ENHANCED_DISCIPLINE':'D2 Enhanced'})[m]||String(m||'').replaceAll('_',' ');
-function quote(c){if(!c)return null;const day=c.date||dateKey(c.race_time),book=rhpGlobalBook||'Paddy Power';const q=rows.filter(x=>x.day===day&&x.time===clock(c.race_time)&&courseMatchKey(x.course)===courseMatchKey(c.course)&&horseMatchKey(x.horse)===horseMatchKey(c.horse)&&Number.isFinite(x.current)&&x.current>1&&(book==='all'||x.bookmaker===book));return q.sort((a,b)=>b.current-a.current)[0]||null;}
+function quote(c){if(!c)return null;const day=c.date||dateKey(c.race_time),book=rhpGlobalBook||'Paddy Power';const q=rhpDisplayOddsRows().filter(x=>x.day===day&&x.time===clock(c.race_time)&&courseMatchKey(x.course)===courseMatchKey(c.course)&&horseMatchKey(x.horse)===horseMatchKey(c.horse)&&Number.isFinite(x.current)&&x.current>1&&(book==='all'||x.bookmaker===book));return q.sort((a,b)=>b.current-a.current)[0]||null;}
 function filterName(id,v){
  if(id!=='type')return v;
  return v.toLowerCase().replace(/\baw\b/g,'AW').replace(/\bnh\b/g,'NH').replace(/^./,x=>x.toUpperCase());
@@ -270,9 +270,9 @@ function render(){
   const winBadge=r.runners.length?raceWinBadge(r.runners):null;
   const heading='<div class="ar-heading"><h2>'+(mode==='gaps'?'<button type="button" class="ar-gap-link" data-ar-open-race="'+safe(r.id)+'">'+safe(r.time)+' '+safe(r.course)+' ›</button>':safe(r.time)+' '+safe(r.course))+'</h2><small title="'+safe(r.source_model||'')+'">'+safe(modelName(r.source_model))+'</small></div>';
   if(mode==='gaps'){
-   return '<section class="ar-race" data-ar-card="'+safe(r.id)+'">'+heading+'<p class="ar-subtitle">'+safe(r.type)+'</p>'+labels+horseRow(r.runners[0],r,winBadge)+metrics(r)+'<p class="ar-basis">'+safe(basis(r))+'</p></section>';
+   return '<section class="ar-race" data-ar-card="'+safe(r.id)+'">'+heading+'<p class="ar-subtitle">'+safe(r.type)+(r.runners[0]?.quote?.historicPreoff?' · Last pre-off odds':'')+'</p>'+labels+horseRow(r.runners[0],r,winBadge)+metrics(r)+'<p class="ar-basis">'+safe(basis(r))+'</p></section>';
   }
-  const header=heading+'<p class="ar-subtitle">'+safe(r.type)+' · '+r.runners.length+' ranked runners</p>'+metrics(r);
+  const header=heading+'<p class="ar-subtitle">'+safe(r.type)+' · '+r.runners.length+' ranked runners'+(r.runners.some(h=>h.quote?.historicPreoff)?' · Last pre-off odds':'')+'</p>'+metrics(r);
   const nav='<div class="ar-nav"><button type="button" class="ar-chip" data-ar-prev '+(index<=0?'disabled':'')+'>‹ Previous race</button><button type="button" class="ar-chip" data-ar-next '+(index>=chronological.length-1?'disabled':'')+'>Next race ›</button></div>';
   if(!r.runners.length)return '<section class="ar-race" data-ar-card="'+safe(r.id)+'">'+header+'<p class="hint">'+safe(r.reason||'Awaiting assessment')+'</p>'+nav+'</section>';
   const shown=r.runners.filter(h=>(!rankLimit||h.rank<=rankLimit)&&matchesMove(h.moves,moveRule));
