@@ -85,3 +85,30 @@ vm.runInContext(`
 `,ctx);
 check(fixture,'Fixed Haydock regression');
 if(process.argv[2])check(JSON.parse(fs.readFileSync(process.argv[2],'utf8')),'Captured live feeds',false);
+
+ // Live-field regression: explicit NR/reserve status, withdrawn-only probability
+ // rebalancing, and newly promoted runners must all agree across the app tabs.
+vm.runInContext(
+  section('const rhpIsWithdrawnRunner=x=>','// RHP_STAGE227_SHARED_PROBABILITY_V1')+
+  section('function rhpCurrentProbabilityField(race)','function rhp227ChanceText'),ctx);
+vm.runInContext(`
+  (() => {
+    const off='2026-12-19T12:07:00Z',course='Thurles';
+    const base=(id,horse,number)=>({horse_id:id,horse,number,course,date:day,race_time:off});
+    const a=base('a','A','1'),b=base('b','B','2'),c=base('c','C','3'),d=base('d','D','R4');
+    const r={course,date:day,time:'12:07',race_time:off,field_size:3,probability_estimate_status:'AVAILABLE',
+      runners:[{horse_id:'a',rank:1,estimated_win_probability:.5},{horse_id:'b',rank:2,estimated_win_probability:.3},{horse_id:'c',rank:3,estimated_win_probability:.2}]};
+    racecardRunners=[a,b,c,d];
+    assert.equal(rhp227Chance(r,r.runners[0]),.5);
+    assert.ok(!rhpIsActiveDeclaration(d));
+    racecardRunners=[{...a,number:'NR'},b,c,d];
+    const conditional=rhpCurrentProbabilityField(r);
+    assert.equal(conditional.conditional,true);assert.equal(conditional.runners[0].rank,1);
+    assert.ok(Math.abs(rhp227Chance(r,r.runners[1])-.6)<1e-12);
+    assert.equal(rhp227Chance(r,r.runners[0]),null);
+    racecardRunners=[{...a,number:'NR'},b,c,{...d,number:'4'}];
+    assert.equal(rhpCurrentProbabilityField(r),null);
+    assert.equal(rhp227Chance(r,r.runners[1]),null);
+    console.log('Late withdrawal and promoted reserve probability regression passed');
+  })()
+`,ctx);

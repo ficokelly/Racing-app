@@ -2,7 +2,7 @@
 (function(){
 'use strict';
 const prob=h=>{const x=h?.estimated_win_probability??h?.win_probability;return typeof x==='number'&&Number.isFinite(x)&&x>=0&&x<=1?x:null};
-const active=h=>!!h&&!['abandoned','cancelled','canceled','void'].includes(String(h.race_status||'').toLowerCase())&&!rhpIsWithdrawnRunner(h)&&!/^R\d+$/i.test(String(h.number||''))&&!['reserve','res','reservepending','standby'].includes(String(h.runner_status||h.reserve_status||h.status||'').toLowerCase().replace(/[^a-z]/g,''))&&!['true','1','yes'].includes(String(h.is_reserve??'').toLowerCase())&&!['true','1','yes'].includes(String(h.reserve_pending??'').toLowerCase());
+const active=h=>typeof rhpIsActiveDeclaration==='function'?rhpIsActiveDeclaration(h):!!h&&!['abandoned','cancelled','canceled','void'].includes(String(h.race_status||'').toLowerCase())&&!rhpIsWithdrawnRunner(h)&&!/^R\d+$/i.test(String(h.number||''))&&!['reserve','res','reservepending','standby'].includes(String(h.runner_status||h.reserve_status||h.status||'').toLowerCase().replace(/[^a-z]/g,''))&&!['true','1','yes'].includes(String(h.is_reserve??'').toLowerCase())&&!['true','1','yes'].includes(String(h.reserve_pending??'').toLowerCase());
 function assess(r,cards,finished=false){
  const ordered=[...(r.runners||[])].sort((a,b)=>Number(a.rank)-Number(b.rank));
  if(ordered.length<2||ordered.length!==Number(r.field_size)||ordered.some((h,i)=>Number(h.rank)!==i+1||prob(h)===null)||Math.abs(ordered.reduce((s,h)=>s+prob(h),0)-1)>1e-6)return {runners:[],reason:'Complete published probabilities not available'};
@@ -10,7 +10,8 @@ function assess(r,cards,finished=false){
  const all=new Map(cards.map(h=>[id(h),h]));
  if(!cards.length||all.size!==cards.length||ordered.some(h=>!id(h)||!all.has(id(h)))||new Set(ordered.map(id)).size!==ordered.length)return {runners:[],reason:'Current declarations cannot be matched to the published field'};
  const ids=new Set(ordered.map(id));
- if(!finished&&cards.some(h=>active(h)&&!ids.has(id(h))))return {runners:[],reason:'New active runner awaits assessment'};
+ const added=cards.filter(h=>active(h)&&!ids.has(id(h)));
+ if(!finished&&added.length)return {runners:[],reason:'Reassessment pending: '+added.map(h=>h.horse).join(', ')+' joined after scoring. Current win percentages are withheld until the complete field is recalculated.'};
  const kept=finished?ordered:ordered.filter(h=>active(all.get(id(h))));
  if(kept.length<2)return {runners:[],reason:'Insufficient active runners'};
  const mass=kept.reduce((s,h)=>s+prob(h),0);

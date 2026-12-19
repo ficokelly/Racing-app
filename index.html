@@ -1949,9 +1949,7 @@ function rhpCFieldChanged(race,course,date,time){
   const current=racecardRunners.filter(r=>(r.date||dateKey(r.race_time))===date&&
     courseMatchKey(r.course)===courseMatchKey(course)&&clock(r.race_time)===time);
   if(!current.length)return false;
-  const active=current.filter(r=>r.non_runner!==true&&r.is_non_runner!==true&&
-    String(r.number||'').toUpperCase()!=='NR'&&
-    !['nr','nonrunner','withdrawn','scratched'].includes(String(r.runner_status||r.status||'').toLowerCase().replace(/[^a-z]/g,'')));
+  const active=current.filter(rhpIsActiveDeclaration);
   const before=new Set(race.runners.map(r=>horseMatchKey(r.horse)).filter(Boolean));
   const now=new Set(active.map(r=>horseMatchKey(r.horse)).filter(Boolean));
   return before.size!==now.size||[...now].some(x=>!before.has(x));
@@ -2059,21 +2057,57 @@ function rhpRunnerPrice(quote,betHorse=''){
   `<span class="${style}">${contents}</span>`;
 }
 const rhpIsWithdrawnRunner=x=>!!x&&(x.non_runner===true||x.is_non_runner===true||x.is_withdrawn===true||String(x.number||'').toUpperCase()==='NR'||['nr','nonrunner','withdrawn','scratched','dns'].includes(String(x.runner_status||x.status||'').toLowerCase().replace(/[^a-z]/g,'')));
+ // Explicit provider eligibility, matching the publication rules; pending reserves are not starters.
+ function rhpIsActiveDeclaration(h){
+  if(!h||rhpIsWithdrawnRunner(h))return false;
+  const norm=x=>String(x??'').toLowerCase().replace(/[^a-z0-9]/g,'');
+  const yes=x=>x===true||['true','1','yes','y'].includes(norm(x));
+  const n=String(h.number||'').trim().toUpperCase();
+  if(['NR','N/R','WD','DNS','R','RES','RESERVE'].includes(n)||/^R\d+$/.test(n))return false;
+  if(['abandoned','cancelled','canceled','void'].includes(norm(h.race_status)))return false;
+  if(['is_non_runner','non_runner','is_withdrawn','withdrawn','scratched','isNonRunner','nonRunner','isWithdrawn','isScratched','is_reserve','reserve_pending','isReserve','is_reserve_runner'].some(k=>yes(h[k])))return false;
+  if(['reserve_status','runner_status','status','horse_status','result_status','runnerStatus','horseStatus'].some(k=>['nr','nonrunner','nonstarter','withdrawn','scratched','didnotstart','dns','wd','notrunning','reserve','res','reserved','standby','reservepending'].includes(norm(h[k]))))return false;
+  return !['reserve','res','reserved','standby','reservepending'].includes(norm(h.jockey));
+ }
+ // Never manufacture probabilities for a newly activated reserve.
+ function rhpNewActiveRunners(race){
+  if(!race||!Array.isArray(race.runners)||!race.runners.length||resultForRace(race))return [];
+  const ids=new Set(race.runners.map(h=>String(h.horse_id||'')));
+  const day=race.date,time=race.time||clock(race.race_time);
+  return racecardRunners.filter(h=>!h.marketListingOnly&&(h.date||dateKey(h.race_time))===day&&courseMatchKey(h.course)===courseMatchKey(race.course)&&clock(h.race_time)===time&&rhpIsActiveDeclaration(h)&&h.horse_id&&!ids.has(String(h.horse_id)));
+ }
 // RHP_STAGE227_SHARED_PROBABILITY_V1
 let rhp227SimulationDetails=()=>'';
+// For withdrawals only, keep the already-scored ordering and redistribute the
+// existing probability mass over verified active runners. Never estimate an added horse.
+function rhpCurrentProbabilityField(race){
+ if(!race||race.probability_estimate_status!=='AVAILABLE')return null;
+ const field=[...(race.runners||[])].sort((a,b)=>Number(a.rank)-Number(b.rank));
+ if(field.length<2||field.length!==race.field_size||field.some((h,i)=>Number(h.rank)!==i+1)||!field.every(x=>Number.isFinite(x.estimated_win_probability)&&x.estimated_win_probability>=0&&x.estimated_win_probability<=1)||Math.abs(field.reduce((sum,x)=>sum+x.estimated_win_probability,0)-1)>0.000001)return null;
+ const rows=racecardRunners.filter(h=>!h.marketListingOnly&&!h.historicalResultOnly&&(h.date||dateKey(h.race_time))===race.date&&courseMatchKey(h.course)===courseMatchKey(race.course)&&clock(h.race_time)===(race.time||clock(race.race_time)));
+ if(!rows.length)return {runners:field,conditional:false};
+ const ids=new Map(rows.map(h=>[String(h.horse_id||''),h]));
+ const published=new Set(field.map(h=>String(h.horse_id||'')));
+ // Identity ambiguity, missing declarations and new active runners all fail closed.
+ if(ids.size!==rows.length||ids.has('')||published.size!==field.length||published.has('')||field.some(h=>!ids.has(String(h.horse_id)))||rows.some(h=>rhpIsActiveDeclaration(h)&&!published.has(String(h.horse_id))))return null;
+ const remaining=field.filter(h=>rhpIsActiveDeclaration(ids.get(String(h.horse_id))));
+ if(remaining.length<2)return null;
+ const total=remaining.reduce((sum,h)=>sum+h.estimated_win_probability,0);
+ if(!(total>0))return null;
+ const conditional=remaining.length!==field.length;
+ const runners=remaining.map((h,i)=>({...h,rank:i+1,estimated_win_probability:conditional?h.estimated_win_probability/total:h.estimated_win_probability}));
+ return {runners,conditional};
+}
 function rhp227Chance(race,runner){
  if(!race||!runner)return null;
  if(race.december_backtest?.model===race.source_model&&race.probability_estimate_status==='TOP_TWO_ONLY'){const f=race.runners||[],top=f.filter(h=>Number(h.rank)<=2);if(f.length!==race.field_size||top.length!==2||top.some(h=>!Number.isFinite(h.estimated_win_probability)||h.estimated_win_probability<0||h.estimated_win_probability>1)||top.reduce((a,h)=>a+h.estimated_win_probability,0)>1.000001||rhpCFieldChanged(race,race.course,race.date,race.time||clock(race.race_time)))return null;return Number(runner.rank)<=2&&Number.isFinite(runner.estimated_win_probability)?runner.estimated_win_probability:null;}
- if(race.probability_estimate_status!=='AVAILABLE')return null;
- const field=race.runners||[];
- if(field.length<2||field.length!==race.field_size||!field.every(x=>Number.isFinite(x.estimated_win_probability)&&x.estimated_win_probability>=0&&x.estimated_win_probability<=1))return null;
- if(Math.abs(field.reduce((sum,x)=>sum+x.estimated_win_probability,0)-1)>0.000001)return null;
- if(rhpCFieldChanged(race,race.course,race.date,race.time||clock(race.race_time)))return null;
- return Number.isFinite(runner.estimated_win_probability)?runner.estimated_win_probability:null;
+ const assessment=rhpCurrentProbabilityField(race);
+ const row=assessment?.runners.find(x=>String(x.horse_id)===String(runner.horse_id));
+ return Number.isFinite(row?.estimated_win_probability)?row.estimated_win_probability:null;
 }
 function rhp227ChanceText(race,runner){
  const p=rhp227Chance(race,runner);
- const basis=String(runner?.probability_basis||'').replaceAll('_',' ').toLowerCase();
+ const basis=rhpCurrentProbabilityField(race)?.conditional?'conditional on verified withdrawals; not rescored':String(runner?.probability_basis||'').replaceAll('_',' ').toLowerCase();
  return `<span class="rhp227-win rhp227-win-chip" title="${safe(p===null?(race?.probability_estimate_status==='TOP_TWO_ONLY'&&Number(runner?.rank)>2?'Individual estimate not calibrated for this rank':'No verified estimate for the current field'):('Estimated win chance · '+basis))}" aria-label="${p===null?'Win chance unavailable':(100*p).toFixed(1)+'% estimated win chance'}">${p===null?'—':(100*p).toFixed(1)+'%'}</span>`;
 }
 function rhp227HorseChance(horse,course,day,time){
@@ -4293,6 +4327,8 @@ restoreRefreshFiltersAfterFeed=function(){
   if(!race)return '<div class="rhp-verdict"><strong>ROI Specialists</strong><p>This race is awaiting its specialist assessment. No other model is substituted.</p></div>';
   if(!race.selection)return `<div class="rhp-verdict"><strong>Hot Pots assessment</strong><p>${safe(race.reason||'A complete, current specialist ranking is not yet available.')}</p>${rhpSimulationPerformance(race)}</div>`;
   const tip=race.nap_nb?`<p><strong>${safe(race.nap_nb)}</strong> · ${safe(race.source_model||'Specialist')} confidence pick</p>`:'';
+  const added=rhpNewActiveRunners(race);
+  if(added.length)return `<div class="rhp-verdict"><strong>Field changed · reassessment pending</strong><p>${safe(added.map(h=>h.horse).join(', '))} joined after the model was scored. Current-field percentages are withheld until the same model recalculates the complete field.</p><p class="hint">Any ranks displayed are from the previous assessment, not a current field prediction.</p>${rhpSimulationPerformance(race)}</div>`;
   const {prose,note}=rhp244RaceAnalysis(race);
   return `<div class="rhp-verdict"><strong>How Hot Pots sees this race</strong>${tip}<p>${safe(prose)}</p>${note}${rhpSimulationPerformance(race)||`<details class="rhp-disclosure"><summary>Model details</summary><div class="hint">${safe((race.source_model||'').replaceAll('_',' '))}</div></details>`}</div>`;
  };
@@ -4307,7 +4343,10 @@ restoreRefreshFiltersAfterFeed=function(){
   const race=getRace(course,day,time);
   const h=ordered(race).find(x=>norm(x.horse)===norm(horse));
   const isnr=h&&cardState(race,horse)==='nr';
-  return `<span class="rhp-rank-chip" title="${safe(race?.source_model||'ROI specialist not yet available')}">${h?'#'+safe(h.rank)+(isnr?' · NR':''):'—'}</span>`;
+  const assessed=rhpCurrentProbabilityField(race);
+  const current=h&&assessed?.runners.find(x=>String(x.horse_id)===String(h.horse_id));
+  const basis=assessed?.conditional?'Conditional after withdrawals; not rescored':race?.source_model||'ROI specialist not yet available';
+  return `<span class="rhp-rank-chip" title="${safe(basis)}">${h?'#'+safe(current?.rank??h.rank)+(isnr?' · NR':''):'—'}</span>`;
  };
  ensureControls();
 })();
@@ -4378,4 +4417,4 @@ window.addEventListener('load', function() {
 #powerview > #rhp-ar-original[hidden],
 #powerview > #rhp-all-runners[hidden] { display:none !important; }
 #powerview > #rhp-ar-original > :not(.rhp-strategy-panel):not(.rhp-strategy-items) { display:none !important; }
-</style><script src="./scripts/hot_pots_all_runners.js?v=392-course-identity" defer></script></body></html>
+</style><script src="./scripts/hot_pots_all_runners.js?v=393-declaration-eligibility" defer></script></body></html>
