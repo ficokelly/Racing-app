@@ -200,7 +200,8 @@ const el=id=>document.getElementById(id);
 const pct=x=>typeof x==='number'&&Number.isFinite(x)?x.toFixed(2)+'%':'—';
 const signed=x=>typeof x==='number'&&Number.isFinite(x)?(x>0?'+':'')+pct(x):'—';
 const numText=x=>typeof x==='number'&&Number.isFinite(x)?x:'—';
-const raceId=r=>String(r.race_id||[r.date,r.course,r.race_time].join('|'));
+// Match a physical race across provider IDs and course aliases, just like Racecards.
+ const raceId=r=>finishedRaceKey(r.course,r.race_time||r.time,r.date||dateKey(r.race_time));
 const kind=r=>r.race_group==='aw'||r.code==='AW'?'AW':r.race_group==='jumps'||/^(CHASE|HURDLE|NH_FLAT)/.test(r.category||'')?'Jumps':'Flat';
 const type=r=>String(r.category||r.race_type||r.race_name||'Unclassified').replace(/_/g,' ');
 const modelName=m=>({'STAGE148_B2_NATIVE_A_FEATURE_REPLAY':'148 B2','LEGACY_A_NATIVE_HISTORICAL':'Legacy A','LEGACY_C_V2_NATIVE_HISTORICAL':'Legacy C V2','STAGE99_E_BALANCED_NH_REPLAY':'Model E','STAGE35:STAGE35_FROZEN_HIERARCHICAL':'Model 35','ABC:STAGE30_C-021-gap14':'Model C-021','D2:D2_ENHANCED_DISCIPLINE':'D2 Enhanced'})[m]||String(m||'').replaceAll('_',' ');
@@ -226,14 +227,15 @@ function render(){
  if(!day||dayKey!==strategyDate('today')){dayKey=strategyDate('today');rhp250DefaultDay();day=strategyDay==='tomorrow'?'tomorrow':'today';chosen='';}
  const target=strategyDate(day);el('ar-book').textContent=rhpGlobalBook||'Paddy Power';panel.querySelectorAll('[data-ar-day]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.arDay===day)));
  const allCards=(rhpLiveCards?.runners||racecardRunners||[]).filter(c=>(c.date||dateKey(c.race_time))===target);
- const byRace=new Map();for(const c of allCards){const k=raceId(c);if(!byRace.has(k))byRace.set(k,[]);byRace.get(k).push(c)}
- const available=(stage38D?.races||[]).filter(r=>r.date===target&&!rhpIsAbandoned(r.course,r.date,r.time||clock(r.race_time))).map(r=>{
+ const byRace=new Map();for(const c of allCards){const k=raceId(c);if(!byRace.has(k))byRace.set(k,[]);const field=byRace.get(k);const i=field.findIndex(h=>horseMatchKey(h.horse)===horseMatchKey(c.horse));if(i<0)field.push(c);else if(field[i].marketListingOnly&&!c.marketListingOnly)field[i]=c;}
+ const ranked=(stage38D?.races||[]).filter(r=>r.date===target&&!rhpIsAbandoned(r.course,r.date,r.time||clock(r.race_time)));
+ const available=[...new Map(ranked.map(r=>[raceId(r),r])).values()].map(r=>{
   const cards=byRace.get(raceId(r))||allCards.filter(c=>courseMatchKey(c.course)===courseMatchKey(r.course)&&clock(c.race_time)===(r.time||clock(r.race_time)));
-  const finished=!!resultForRace(r);const a=assess(r,cards,finished);for(const h of a.runners){h.quote=quote(h.card);h.moves=priceMoves(h.quote)}return {...r,...a,id:raceId(r),finished,discipline:kind(r),type:type(r),time:r.time||clock(r.race_time)};
+  const finished=!!resultForRace(r);const a=assess(r,cards,finished);for(const h of a.runners){h.quote=quote(h.card);h.moves=priceMoves(h.quote)}return {...r,...a,course:rhpCourseDisplay(r.course),id:raceId(r),finished,discipline:kind(r),type:type(r),time:r.time||clock(r.race_time)};
  });
  // Include only actual unscored racecard fields with a clear pending label.
  const known=new Set(available.map(r=>r.id));
- for(const [id,cs] of byRace){const c=cs[0];if(known.has(id)||rhpIsAbandoned(c.course,target,clock(c.race_time)))continue;available.push({id,date:target,course:c.course,race_time:c.race_time,time:clock(c.race_time),race_name:c.race_name,category:c.category,race_type:c.race_type,discipline:rcKind(c)==='aw'?'AW':rcKind(c)==='jumps'?'Jumps':'Flat',type:String(c.type||'Unclassified'),runners:[],reason:'Awaiting published model rankings',finished:!!resultForRace(c)})}
+ for(const [id,cs] of byRace){const c=cs[0];if(known.has(id)||rhpIsAbandoned(c.course,target,clock(c.race_time)))continue;available.push({id,date:target,course:rhpCourseDisplay(c.course),race_time:c.race_time,time:clock(c.race_time),race_name:c.race_name,category:c.category,race_type:c.race_type,discipline:rcKind(c)==='aw'?'AW':rcKind(c)==='jumps'?'Jumps':'Flat',type:String(c.type||'Unclassified'),runners:[],reason:'Awaiting published model rankings',finished:!!resultForRace(c)})}
  opts('meeting',available.map(r=>r.course));opts('time',available.map(r=>r.time));opts('discipline',available.map(r=>r.discipline));
  const matches=(k,v)=>!filters[k].size||filters[k].has(v);const min=(v,k)=>filters[k]===''||(v!=null&&v>=Number(filters[k]));
  function oddsMatch(r){const o=r.runners[0]?.quote?.current;if(filters.odds==='all')return true;if(!Number.isFinite(o))return false;return filters.odds==='le2'?o<=3:filters.odds==='2to5'?o>3&&o<=6:filters.odds==='5to10'?o>6&&o<=11:filters.odds==='gt10'?o>11:(filters.minOdds===''||o>=Number(filters.minOdds))&&(filters.maxOdds===''||o<=Number(filters.maxOdds))}
