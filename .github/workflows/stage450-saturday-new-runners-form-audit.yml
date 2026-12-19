@@ -1,0 +1,137 @@
+name: Stage450 - Saturday late active runner exact form audit
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage450-saturday-new-runners-form-audit.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage450-late-runners
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      CANONICAL_HISTORY_REQUIRED: '1'
+      TARGET_DAY: '2026-12-19'
+      ASKED_DATE: '2026-12-19'
+      RESULT_DAY: '2026-12-18'
+      CHECKPOINT_RUN: '50390219870'
+      CHECKPOINT_ARTIFACT: '17266779956'
+      CHECKPOINT_SHA256: 'b9dc8097ecd2dc39365c87994c55b58ce39a0a8881843aa30b5dedf009a152d5'
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Freeze observed declaration snapshot before any model work
+        run: |
+          set -euo pipefail
+          mkdir -p stage450-output
+          cp data/racecards.json stage450-output/observed-racecards.json
+          python - <<'PY'
+          import json
+          c=json.load(open("stage450-output/observed-racecards.json"))
+          assert c["collected_at"].startswith("2026-12-19")
+          PY
+      - name: Restore authenticated, verified pre-race V143 checkpoint
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7' 'beautifulsoup4>=4.12,<5'
+          python scripts/stage30_gap_aware_abcd.py --self-test
+          python scripts/stage38_model_dz_live.py self-test
+          python scripts/rules_race_scope.py
+          mkdir -p stage338-recovered/private
+          d=stage338-recovered
+          run="$CHECKPOINT_RUN";aid="$CHECKPOINT_ARTIFACT";sha="$CHECKPOINT_SHA256"
+          [[ "$run" =~ ^[0-9]+$ && "$aid" =~ ^[0-9]+$ && "$sha" =~ ^[a-f0-9]{64}$ && "$TARGET_DAY" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]
+          echo "DAILY_BALANCED_SOURCE_RUN=$run ARTIFACT=$aid"
+          jq -n --argjson run "$run" --argjson artifact "$aid" --arg sha "$sha" '{run:$run,artifact:$artifact,sha256:$sha,discrepancy_override:false,verified_rate_gate:true}' > "$d/source-choice.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+          curl --fail --location --show-error --retry 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$d/archive.zip" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          echo "$sha  $d/archive.zip" | sha256sum --check
+          unzip -q "$d/archive.zip" -d "$d"; rm "$d/archive.zip"
+          (cd "$d" && sha256sum --check --strict SHA256SUMS)
+          jq -e '.rate_rebuild_complete==true and .matched_fields==.external_census_fields and .matched_fields>0 and .person_gaps==0 and .external_spots_matched==5 and .external_spots_expected==5 and .historical_form_coverage==100 and .full_day_census_ready==true' "$d/summary.json" >/dev/null
+          export GNUPGHOME="$RUNNER_TEMP/stage248-gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          cat "$d"/state.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz
+          rm "$d"/state.tar.gz.gpg.part-*
+          jq -e --arg day "$TARGET_DAY" '.score_rate_gate_ready==true and .external_checks_matched==5 and .target==$day' "$d/rate-receipt.json" >/dev/null
+      - name: Verify newly activated runners against canonical V143 source and previous-day results
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import collections as C, datetime as D,json,pathlib as P,sqlite3
+          from scripts import stage248_form_hpr as R, daily_balanced_preflight as PF
+          from scripts.rhp_runner_eligibility import active_runner
+          from scripts.canonical_history_source import read_pointer
+          T=R.T; T.VIEWS=("shared",)
+          out=P.Path("stage450-output")
+          db=R.DB/"shared/candidate.sqlite"; ref=db.with_name("candidate-reference.csv")
+          prior=T.read(R.OUT/"historical-declaration-snapshot.json")
+          old_review=T.read(R.OUT/"shared-form-review.json")
+          old={str(h["horse_id"]):h for h in prior["runners"]}
+          oldproof={str(h["horse_id"]):h for h in old_review}
+          manifest=T.read(R.DB/"manifest.json"); pointer=read_pointer()
+          assert R.TARGET=="2026-12-19" and manifest["source_version"]==pointer["version"]==143
+          assert manifest["canonical_baseline_release"]==pointer["baseline_release_id"]
+          assert T.sha(db)==manifest["views"]["shared"]["database_sha256"] and T.sha(ref)==manifest["views"]["shared"]["reference_sha256"]
+          with sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True) as c:
+              assert c.execute("SELECT max(race_date) FROM historical_races WHERE race_date<?",(R.TARGET,)).fetchone()[0]==R.PREV
+          current=T.read(out/"observed-racecards.json")
+          targets={"rac_32308181243","rac_32308187054"}
+          active=[h for h in current["runners"] if h.get("date")==R.TARGET and h.get("race_id") in targets and active_runner(h)]
+          fields=C.defaultdict(list)
+          for h in active:fields[h["race_id"]].append(h)
+          assert set(fields)==targets and all(len(rr)>=2 for rr in fields.values())
+          newcomers=[h for h in active if str(h["horse_id"]) not in old]
+          assert newcomers, "No new active runners in current declarations"
+          print("STAGE450_NEW_ACTIVE",json.dumps([{k:h.get(k) for k in ("horse","horse_id","course","race_time","trainer","jockey","form","last_run")} for h in newcomers]),flush=True)
+          # Retain exact originally verified entrants; verify late entrants against the
+          # actual canonical monthly career index and repaired recent database.
+          _,_,_,previous,errors=T.card_snapshot();assert not errors,errors
+          ov=T.overlap(newcomers,previous); ev=R.evidence()
+          source=R.retained_kaggle_source()
+          index=R.Monthly.source_index(T,source,newcomers,R.PREV,143,R.DB/"stage450-late-source-index.json")
+          month=R.monthly_compare(newcomers,index)
+          checks=R.monthly_gate(R.reviews(newcomers,ov,ev),month)["shared"]
+          detail={"newcomers":checks,"monthly":month,"source":"canonical V143 + authenticated verified prior-day recovery"}
+          T.dump(out/"form-audit.json",detail)
+          review=[]
+          for h in active:
+              hid=str(h["horse_id"])
+              if hid in old:
+                  assert all(PF.identity_equivalent(k,old[hid].get(k),h.get(k)) for k in ("horse","sire","dam","course","race_time","type","surface","distance_f")),("changed identity",hid)
+                  review.append(oldproof[hid])
+              else:
+                  review.append(next(z for z in checks if str(z["horse_id"])==hid))
+          meta,routes,route_holds=PF.audit_routes(fields,PF.registry())
+          # Check each new entrant's exact scorer identity and form, not merely a name match.
+          _,stats,holds,warnings,excluded=PF.audit_identities(db,fields,review,R.TARGET)
+          ready=not route_holds and not holds and all(x.get("status") in PF.VERIFIED_STATUSES and not R.gap(x) for x in checks)
+          T.dump(out/"target-cards.json",{**current,"runners":active})
+          T.dump(out/"target-review.json",review)
+          receipt={"target":R.TARGET,"source_checkpoint":50390219870,"source_artifact":17266779956,"target_races":sorted(fields),"late_active_count":len(newcomers),"form_check_count":len(checks),"identity_holds":holds,"route_holds":route_holds,"warnings":warnings,"ready_to_score":ready,"production_changed":False,"cards_sha256":T.sha(out/"target-cards.json"),"review_sha256":T.sha(out/"target-review.json"),"database_sha256":T.sha(db)}
+          T.dump(out/"receipt.json",receipt);print("STAGE450_TARGET_AUDIT",json.dumps(receipt),flush=True)
+          assert ready,"Targeted form/identity audit found unresolved gaps; do not score unverified entrants"
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage450-late-runner-audit-${{ github.run_id }}
+          path: stage450-output/
+          if-no-files-found: warn
