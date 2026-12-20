@@ -213,15 +213,6 @@ function rankNote(r){
  if(!line&&!turn)return '';
  return '<div class="ar-market-note">'+(line?'<b>'+line+'</b> ':'')+(turn?safe(leader.horse)+' '+turn:'')+'</div>';
 }
-const stamp=new Intl.DateTimeFormat('en-IE',{timeZone:'Europe/Dublin',day:'numeric',month:'short',hour:'2-digit',minute:'2-digit',hour12:false});
-function priceInfo(h){
- const q=h.quote;
- if(!q)return '<p class="hint">No current bookmaker quote.</p>';
- const item=(text,price,at)=>'<p>'+text+' · <b>'+price.toFixed(2)+'</b>'+(Number.isFinite(Date.parse(at))?' · '+stamp.format(new Date(at)):'')+'</p>';
- const {extreme,recent}=h.moves;
- return '<div class="ar-detail-quote"><b>'+safe(q.bookmaker)+' · Irish time</b>'+item(q.historicPreoff?'Last pre-off':'Latest',q.current,q.quoteAt)+(extreme?item(extreme.basis==='high'?'Highest recorded':'Lowest recorded',extreme.price,extreme.at):'<p>Recorded extreme unavailable</p>')+(recent?item('30 min comparison',recent.price,recent.at):'<p>30 min comparison unavailable</p>')+'</div>';
-}
-
 const original=document.createElement('div');original.id='rhp-ar-original';while(host.firstChild)original.append(host.firstChild);
 const tabs=document.createElement('div');tabs.id='rhp-ar-tabs';tabs.setAttribute('role','tablist');tabs.innerHTML='<button type="button" role="tab" id="rhp-ar-tab-picks" aria-controls="rhp-ar-original" aria-selected="true">Selections</button><button type="button" role="tab" id="rhp-ar-tab-all" aria-controls="rhp-all-runners" aria-selected="false">All Races</button><button type="button" role="tab" id="rhp-ar-tab-gaps" aria-controls="rhp-all-runners" aria-selected="false">Hot Pots</button>';
 const panel=document.createElement('div');panel.id='rhp-all-runners';panel.hidden=true;panel.setAttribute('role','tabpanel');panel.setAttribute('aria-labelledby','rhp-ar-tab-all');original.setAttribute('role','tabpanel');original.setAttribute('aria-labelledby','rhp-ar-tab-picks');host.append(tabs,original,panel);
@@ -253,7 +244,7 @@ function opts(id,values){
  el('ar-'+id+'-summary').textContent=label;
  e.closest('details').querySelector('summary').setAttribute('aria-label',id+': '+label);
 }
-function cardDetail(h,r,finished){const c=h.card,q=h.quote;const fact=(name,value)=>'<div><small>'+safe(name)+'</small><b>'+safe(value??'—')+'</b></div>';const body=priceInfo(h)+rhp249People(c,q,r.date,false)+'<div class="ar-facts">'+fact('Form',rcForm(c)||'—')+fact('Official rating',rcField(c,'ofr','or','official_rating'))+fact('Weight',rcField(c,'weight','lbs'))+fact('Age',rcField(c,'age'))+fact('Draw',rcField(c,'draw'))+fact('Days since last run',rcField(c,'last_run'))+fact('Headgear',rcGearText(c))+fact('Course / distance wins',[rcField(c,'course_wins'),rcField(c,'distance_wins')].map(v=>v??'—').join(' / '))+'</div>'+rcHorseExtra(c)+(q?hotSpark(q):'')+(finished?'':'<p class="rhp-horse-comment">'+rhpSelectedHorseComment(c,q,r.date)+'</p>')+'<details><summary>Full Racecards information</summary>'+rhpRaceRunnerCard(c,r.date,finished)+'</details>';return body;}
+function cardDetail(h,r,finished){const c=h.card,q=h.quote;const fact=(name,value)=>'<div><small>'+safe(name)+'</small><b>'+safe(value??'—')+'</b></div>';const body=rhp249People(c,q,r.date,false)+'<div class="ar-facts">'+fact('Form',rcForm(c)||'—')+fact('Official rating',rcField(c,'ofr','or','official_rating'))+fact('Weight',rcField(c,'weight','lbs'))+fact('Age',rcField(c,'age'))+fact('Draw',rcField(c,'draw'))+fact('Days since last run',rcField(c,'last_run'))+fact('Headgear',rcGearText(c))+fact('Course / distance wins',[rcField(c,'course_wins'),rcField(c,'distance_wins')].map(v=>v??'—').join(' / '))+'</div>'+rcHorseExtra(c)+(q?hotSpark(q,{decimal:true}):'')+(finished?'':'<p class="rhp-horse-comment">'+rhpSelectedHorseComment(c,q,r.date)+'</p>')+'<details><summary>Full Racecards information</summary>'+rhpRaceRunnerCard(c,r.date,finished)+'</details>';return body;}
 function render(){
  if(mode==='picks')return;
  if(!day||dayKey!==strategyDate('today')){dayKey=strategyDate('today');rhp250DefaultDay();day=strategyDay==='tomorrow'?'tomorrow':'today';chosen='';}
