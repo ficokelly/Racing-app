@@ -139,6 +139,52 @@ jobs:
               focal=[r for r in field[1] if T.E.exact(h,T.V.aid(r)) and not T.V.conflict(h,T.V.aid(r))]
               assert len(focal)==1 and T.V.st(focal[0])[0] not in ("NR","UNKNOWN")
               status=T.merge_field(db,ref,field)
+              # Exact dated full-field overlap: repair only missing identity data
+              # in the pre-existing event, never add a duplicate or change outcomes.
+              if status=="OVERLAP_REQUIRES_REVIEW" and e["horse_id"]=="hrs_40766698" and e["source_race_id"]=="rac_32304442833":
+                  from scripts import horse_identity_policy as Identity
+                  race,runs,title,raw=field
+                  target={Identity.key(u[3]):u for u in runs}
+                  source_refs=T.refmap(ref)
+                  candidates=[];observations=[]
+                  with sqlite3.connect(db) as c:
+                      c.execute("pragma foreign_keys=ON")
+                      for oldid,co in c.execute("select id,course from historical_races where race_date=?",(race[1],)).fetchall():
+                          if T.venue(co)!=T.venue(race[2]):continue
+                          oldrace,oldruns=T.get_full(c,oldid)
+                          starters=[u for u in oldruns if T.V.st(u)[0]!="NR"]
+                          by={Identity.key(u[3]):u for u in starters}
+                          if not set(by)&set(target):continue
+                          source=source_refs.get(oldid,{})
+                          observations.append({"race":oldrace,"reference":source,"runs":oldruns})
+                          if len(by)!=len(starters) or set(by)!=set(target):continue
+                          if not T.eligible_ref(source) or oldrace[3]!=race[3]:continue
+                          if any(T.V.st(by[k])!=T.V.st(target[k]) or Identity.conflict_value(by[k][3],target[k][3]) or Identity.conflict(T.V.aid(by[k]),T.V.aid(target[k])) for k in target):continue
+                          candidates.append((oldid,by))
+                      T.dump("stage457-output/kalhandrion-overlap-readback.json",observations)
+                      print("STAGE457_KALHANDRION_OVERLAP",json.dumps(observations,default=str),flush=True)
+                      if len(candidates)==1:
+                          oldid,by=candidates[0];k=Identity.key(h["horse"]);x=by[k];y=target[k]
+                          # All seven independently corroborated starter outcomes
+                          # identify the single field; only fill blank focal data.
+                          assert T.E.exact(h,T.V.aid(y)) and T.V.st(x)==T.V.st(y)
+                          assert not Identity.conflict(T.V.aid(x),T.V.aid(y))
+                          assert not c.execute("select 1 from historical_runs where race_id=? and runner_key<>? and horse_source_id=?",(oldid,x[1],y[2])).fetchone()
+                          revised=list(x);edits={}
+                          for col,i in (("horse_source_id",2),("sire",17),("dam",18)):
+                              if T.blank(x[i]) and not T.blank(y[i]):revised[i]=y[i];edits[col]=y[i]
+                          assert T.E.exact(h,T.V.aid(revised)),("FOCAL_IDENTITY_STILL_UNVERIFIED",oldid)
+                          assert edits,("NO_MISSING_IDENTITY_TO_FILL",oldid)
+                          for col,val in edits.items():
+                              c.execute("update historical_runs set "+col+"=? where race_id=? and runner_key=?",(val,oldid,x[1]))
+                          actual=[u for u in T.get_full(c,oldid)[1] if u[1]==x[1]]
+                          assert len(actual)==1 and T.E.exact(h,T.V.aid(actual[0])) and T.V.st(actual[0])==T.V.st(y)
+                          assert c.execute("pragma quick_check").fetchone()==("ok",) and not c.execute("pragma foreign_key_check").fetchone()
+                          c.commit()
+                          status="REPAIRED_UNIQUE_VERIFIED_FULL_FIELD_MISSING_IDENTITY"
+                          T.dump("stage457-output/kalhandrion-identity-repair.json",{"race_id":oldid,"before":x,"after":actual[0],"filled":edits,"sources":e["sources"]})
+                      else:
+                          status="HELD_FULL_FIELD_OVERLAP_NOT_UNIQUELY_VERIFIED"
               assert not status.startswith("HELD"),(e["source_race_id"],status)
               earlier_actions.append({"horse":h["horse"],"source_race_id":e["source_race_id"],"status":status,"sources":e["sources"]})
           merged,profiles,held=R.ingest(P.Path("stage457-intake"))
