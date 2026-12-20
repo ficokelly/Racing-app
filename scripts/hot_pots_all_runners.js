@@ -30,7 +30,7 @@ function handicapGroup(r){
 }
 // Only observed quotes for this horse/race/bookmaker, at or before the displayed quote.
 function rhpRecordedMoves(q){
- const result={high:null,low:null,recent:null};
+ const result={high:null,low:null,recent:null,extreme:null};
  const now=Date.parse(q?.quoteAt),current=q?.current;
  if(!Number.isFinite(now)||!Number.isFinite(current)||current<=1)return result;
  const byTime=new Map();
@@ -45,6 +45,10 @@ function rhpRecordedMoves(q){
  const low=observed.reduce((a,b)=>b.od<a.od?b:a);
  const ref=p=>({price:p.od,at:p.at,change:100*(p.od-current)/(p.od-1)});
  result.high=ref(high);result.low=ref(low);
+ // Choose the largest absolute percentage move; on a tie use the more recent extreme.
+ const hm=result.high,lm=result.low;
+ const diff=Math.abs(hm.change)-Math.abs(lm.change);
+ result.extreme=Math.abs(diff)<=1e-9?(Date.parse(hm.at)>=Date.parse(lm.at)?{...hm,basis:'high'}:{...lm,basis:'low'}):diff>0?{...hm,basis:'high'}:{...lm,basis:'low'};
  const cutoff=now-30*60000;
  for(let j=points.length-1;j>=0;j--){
   const p=points[j],ms=Date.parse(p.at);
@@ -54,7 +58,7 @@ function rhpRecordedMoves(q){
  }
  return result;
 }
-// Keep the legacy first-reference property for historical regression tests only.
+// Expose the historical first reference only for compatibility with regression checks.
 function priceMoves(q){
  const result=typeof module==='undefined'&&typeof window!=='undefined'&&typeof window.rhpRecordedMoves==='function'?window.rhpRecordedMoves(q):rhpRecordedMoves(q);
  result.first=null;
@@ -63,8 +67,7 @@ function priceMoves(q){
 }
 function matchesMove(moves,rule){
  if(rule==='all')return true;
- if(rule==='drift')return moves.low?.change<-.001;
- return moves.high?.change>.001&&(rule==='total'||moves.recent?.change>.001);
+ return moves.extreme?.change>0&&(rule==='total'||moves.recent?.change>0);
 }
 // Sort only the visible rows; never change the model rank or probability.
 function sortHorseRows(runners,order){
@@ -148,10 +151,6 @@ style.textContent+=`
 #rhp-all-runners .ar-delta small{display:block;font-size:10.8px;line-height:1.35;color:var(--theme-muted,inherit);margin-top:4px;letter-spacing:-.25px;overflow-wrap:anywhere}
 #rhp-all-runners .ar-delta small b{color:var(--theme-text,inherit);font-weight:650}
 #rhp-all-runners .ar-delta .long{font-size:10px}
-#rhp-all-runners .ar-extremes{display:grid;gap:2px;min-width:0}
-#rhp-all-runners .ar-extreme-label{font-size:10px;color:var(--theme-muted,inherit);line-height:1.15;font-weight:600}
-#rhp-all-runners .ar-extremes .ar-delta small{margin-top:2px}
-#rhp-all-runners .ar-extremes .ar-delta + .ar-extreme-label{margin-top:5px}
 #rhp-all-runners .ar-quick{display:flex;gap:5px;margin:8px 0}
 #rhp-all-runners .ar-quick[hidden]{display:none}
 #rhp-all-runners .ar-quick button{flex:1;cursor:pointer;min-height:37px;font-size:12px;line-height:1.2;font-weight:600;border-radius:8px;border:1px solid var(--theme-border,var(--rhp-edge,#52646c));color:var(--theme-text,inherit);background:var(--theme-panel,var(--rhp-card,#182b37));padding:4px 2px}
@@ -179,7 +178,7 @@ function moveCell(q,ref){
  const now=q?priceText(q.current):'—';
  const label=ref?(ref.change>0?'+':ref.change<0?'−':'')+Math.abs(ref.change).toFixed(1)+'%':'—';
  const cls=ref?.change>0?'up':ref?.change<0?'down':'even';
- const previous=ref?priceText(ref.price)+' → ':q?(q.historicPreoff?'Last ':'Now '):'';
+ const previous=ref?(ref.basis==='high'?'H ':ref.basis==='low'?'L ':'')+priceText(ref.price)+' → ':q?(q.historicPreoff?'Last ':'Now '):'';
  return '<span class="ar-delta"><strong class="'+cls+(label.length>7?' long':'')+'">'+label+'</strong><small class="'+(previous.length+now.length>11?'long':'')+'">'+previous+'<b>'+now+'</b></small></span>';
 }
 const labels='<div class="ar-compare ar-labels"><span>Rank</span><span>Horse · Win %</span><span>High / low</span><span>Last 30 min</span></div>';
@@ -201,19 +200,16 @@ function raceWinBadge(runners){
   return '<small class="ar-win-box" style="background:rgb('+bg.join(',')+');color:'+ink+'">'+label+'% win</small>';
  };
 }
-function extremeCell(q,moves){
- return '<span class="ar-extremes"><span class="ar-extreme-label">High</span>'+moveCell(q,moves.high)+'<span class="ar-extreme-label">Low</span>'+moveCell(q,moves.low)+'</span>';
-}
 function horseRow(h,r,winBadge){
  const key=r.id+'|'+h.horse_id,tip=!r.conditional&&h.rank===1?r.nap_nb:null;
  const name=safe(h.horse)+(tip?' · '+safe(tip):'');
- return '<details class="ar-horse" data-ar-horse="'+safe(key)+'" '+(opened.has(key)?'open':'')+'><summary><span class="ar-compare"><span class="ar-model-rank">'+h.rank+'</span><span class="ar-identity">'+name+winBadge(h.p)+'</span>'+extremeCell(h.quote,h.moves)+moveCell(h.quote,h.moves.recent)+'</span></summary><div class="ar-details" data-ar-detail="'+safe(key)+'"></div></details>';
+ return '<details class="ar-horse" data-ar-horse="'+safe(key)+'" '+(opened.has(key)?'open':'')+'><summary><span class="ar-compare"><span class="ar-model-rank">'+h.rank+'</span><span class="ar-identity">'+name+winBadge(h.p)+'</span>'+moveCell(h.quote,h.moves.extreme)+moveCell(h.quote,h.moves.recent)+'</span></summary><div class="ar-details" data-ar-detail="'+safe(key)+'"></div></details>';
 }
 function rankNote(r){
  const leader=r.runners[0],top=r.runners.filter(h=>h.p===leader.p);
  const line=top.length>1?'Ranks 1–'+top.length+' each show '+pct(leader.p*100)+'.':'';
- const high=leader.moves.high?.change,low=leader.moves.low?.change,recent=leader.moves.recent?.change;
- const turn=high>0&&recent<0?'is below its recorded high but drifted in the last 30 min.':low<0&&recent>0?'is above its recorded low but shortened in the last 30 min.':'';
+ const first=leader.moves.extreme?.change,recent=leader.moves.recent?.change;
+ const turn=first>0&&recent<0?'shortened from its recorded high but drifted in the last 30 min.':first<0&&recent>0?'drifted from its recorded low but shortened in the last 30 min.':'';
  if(!line&&!turn)return '';
  return '<div class="ar-market-note">'+(line?'<b>'+line+'</b> ':'')+(turn?safe(leader.horse)+' '+turn:'')+'</div>';
 }
@@ -222,8 +218,8 @@ function priceInfo(h){
  const q=h.quote;
  if(!q)return '<p class="hint">No current bookmaker quote.</p>';
  const item=(text,price,at)=>'<p>'+text+' · <b>'+price.toFixed(2)+'</b>'+(Number.isFinite(Date.parse(at))?' · '+stamp.format(new Date(at)):'')+'</p>';
- const {high,low,recent}=h.moves;
- return '<div class="ar-detail-quote"><b>'+safe(q.bookmaker)+' · Irish time</b>'+item(q.historicPreoff?'Last pre-off':'Latest',q.current,q.quoteAt)+(high?item('Highest recorded',high.price,high.at):'<p>Recorded high unavailable</p>')+(low?item('Lowest recorded',low.price,low.at):'<p>Recorded low unavailable</p>')+(recent?item('30 min comparison',recent.price,recent.at):'<p>30 min comparison unavailable</p>')+'</div>';
+ const {extreme,recent}=h.moves;
+ return '<div class="ar-detail-quote"><b>'+safe(q.bookmaker)+' · Irish time</b>'+item(q.historicPreoff?'Last pre-off':'Latest',q.current,q.quoteAt)+(extreme?item(extreme.basis==='high'?'Highest recorded':'Lowest recorded',extreme.price,extreme.at):'<p>Recorded extreme unavailable</p>')+(recent?item('30 min comparison',recent.price,recent.at):'<p>30 min comparison unavailable</p>')+'</div>';
 }
 
 const original=document.createElement('div');original.id='rhp-ar-original';while(host.firstChild)original.append(host.firstChild);
@@ -231,7 +227,7 @@ const tabs=document.createElement('div');tabs.id='rhp-ar-tabs';tabs.setAttribute
 const panel=document.createElement('div');panel.id='rhp-all-runners';panel.hidden=true;panel.setAttribute('role','tabpanel');panel.setAttribute('aria-labelledby','rhp-ar-tab-all');original.setAttribute('role','tabpanel');original.setAttribute('aria-labelledby','rhp-ar-tab-picks');host.append(tabs,original,panel);
 let mode='all',day=null,chosen='',dayKey='',opened=new Set(),filters={meeting:new Set(),time:new Set(),raceClass:'all',discipline:new Set(),sort:'gap',horseSort:'rank',minGap:'',minRelative:'',minWin:'',odds:'all',minOdds:'',maxOdds:'',tip:'all',status:'upcoming'};
 try{if(typeof rhpRestoringRefreshView!=='undefined'&&rhpRestoringRefreshView){const saved=sessionStorage.getItem('rhp-hot-pots-subtab');if(['picks','all','gaps'].includes(saved))mode=saved}else sessionStorage.setItem('rhp-hot-pots-subtab','all')}catch(_){}
-panel.innerHTML='<div class="ar-toolbar"><button class="ar-chip" data-ar-day="today">Today</button><button class="ar-chip" data-ar-day="tomorrow">Tomorrow</button><span id="ar-book" class="hint"></span></div><div class="ar-sticky"><div id="ar-times" class="ar-times" aria-label="Race times"></div></div><details class="rhp-disclosure ar-filters" id="ar-filters"><summary>Filters and sorting</summary><div class="ar-grid" style="padding:8px"><div class="ar-filter-field"><span class="ar-filter-label">Meeting</span><details class="ar-picker" data-ar-picker="meeting"><summary aria-label="Meeting"><span id="ar-meeting-summary">All meetings</span></summary><div class="ar-checks" id="ar-meeting"></div></details></div><div class="ar-filter-field"><span class="ar-filter-label">Race time</span><details class="ar-picker" data-ar-picker="time"><summary aria-label="Race time"><span id="ar-time-summary">All times</span></summary><div class="ar-checks" id="ar-time"></div></details></div><div class="ar-filter-field"><span class="ar-filter-label">Discipline</span><details class="ar-picker" data-ar-picker="discipline"><summary aria-label="Discipline"><span id="ar-discipline-summary">All disciplines</span></summary><div class="ar-checks" id="ar-discipline"></div></details></div><label>Race type<select id="ar-raceClass"><option value="all">All</option><option value="handicap">Handicap</option><option value="nonhandicap">Non-handicap</option></select></label><label>Minimum PP gap<input id="ar-minGap" type="number" min="0" max="100" step="0.1" placeholder="All"></label><label>Minimum relative advantage %<input id="ar-minRelative" type="number" min="0" step="1" placeholder="All"></label><label>Minimum Rank 1 win %<input id="ar-minWin" type="number" min="0" max="100" step="1" placeholder="All"></label><label>Rank 1 decimal odds<select id="ar-odds"><option value="all">All odds</option><option value="le2">2/1 or less</option><option value="2to5">Over 2/1–5/1</option><option value="5to10">Over 5/1–10/1</option><option value="gt10">Over 10/1</option><option value="custom">Custom decimal</option></select></label><label>Min decimal odds<input id="ar-minOdds" type="number" min="1.01" step="0.01" placeholder="All"></label><label>Max decimal odds<input id="ar-maxOdds" type="number" min="1.01" step="0.01" placeholder="All"></label><label>Selection type<select id="ar-tip"><option value="all">All</option><option value="NAP">NAP</option><option value="NB">NB</option></select></label><label>Race status<select id="ar-status"><option value="upcoming">Awaiting result</option><option value="all">All races</option></select></label><label style="grid-column:1/-1">Sort horses by<select id="ar-horseSort"><option value="rank">Model rank (default)</option><option value="oddsAsc">Odds: lowest to highest</option><option value="oddsDesc">Odds: highest to lowest</option></select></label><label style="grid-column:1/-1">Sort races by<select id="ar-sort"><option value="gap">Biggest absolute gap</option><option value="relative">Biggest relative advantage</option><option value="win">Highest Rank 1 win %</option><option value="odds">Shortest Rank 1 odds</option><option value="time">Race time</option></select></label><button class="ar-chip" id="ar-reset">Reset filters</button></div><p class="ar-filter-note">Race filters apply to whole races. Horse sorting changes display order only.</p></details><p class="hint" id="ar-count" aria-live="polite"></p><div class="ar-quick" id="ar-limit" role="group" aria-label="Model rank"><button type="button" data-limit="3">Top 3</button><button type="button" data-limit="5">Top 5</button><button type="button" data-limit="10">Top 10</button><button type="button" data-limit="0">All</button></div><div class="ar-quick" role="group" aria-label="Odds movement"><button type="button" data-move="all">Any move</button><button type="button" data-move="total">Below high</button><button type="button" data-move="drift">Above low</button><button type="button" data-move="both">Below high &amp; 30m</button></div><details class="ar-key"><summary>+ Shortening · 0 Unchanged · − Drifting</summary><p>Win % colours compare the full field in this race. The highest chance is green, the lowest red and the midpoint amber. Equal percentages share a colour, including tied leaders.</p><p>High and low compare the highest and lowest recorded odds (including the latest quote) with the latest price. Last 30 min uses the last available price at or before the 30-minute mark, up to 10 minutes earlier. A dash means no reliable comparison. Tap a horse for exact times.</p><p>All comparisons use the same bookmaker and exclude the stake, as in Markets. Below high &amp; 30m means the latest price is below its recorded high and the 30-minute comparison. A horse may be below its high and above its low at the same time. The original model ranks stay in place.</p></details><div id="ar-races"></div>';
+panel.innerHTML='<div class="ar-toolbar"><button class="ar-chip" data-ar-day="today">Today</button><button class="ar-chip" data-ar-day="tomorrow">Tomorrow</button><span id="ar-book" class="hint"></span></div><div class="ar-sticky"><div id="ar-times" class="ar-times" aria-label="Race times"></div></div><details class="rhp-disclosure ar-filters" id="ar-filters"><summary>Filters and sorting</summary><div class="ar-grid" style="padding:8px"><div class="ar-filter-field"><span class="ar-filter-label">Meeting</span><details class="ar-picker" data-ar-picker="meeting"><summary aria-label="Meeting"><span id="ar-meeting-summary">All meetings</span></summary><div class="ar-checks" id="ar-meeting"></div></details></div><div class="ar-filter-field"><span class="ar-filter-label">Race time</span><details class="ar-picker" data-ar-picker="time"><summary aria-label="Race time"><span id="ar-time-summary">All times</span></summary><div class="ar-checks" id="ar-time"></div></details></div><div class="ar-filter-field"><span class="ar-filter-label">Discipline</span><details class="ar-picker" data-ar-picker="discipline"><summary aria-label="Discipline"><span id="ar-discipline-summary">All disciplines</span></summary><div class="ar-checks" id="ar-discipline"></div></details></div><label>Race type<select id="ar-raceClass"><option value="all">All</option><option value="handicap">Handicap</option><option value="nonhandicap">Non-handicap</option></select></label><label>Minimum PP gap<input id="ar-minGap" type="number" min="0" max="100" step="0.1" placeholder="All"></label><label>Minimum relative advantage %<input id="ar-minRelative" type="number" min="0" step="1" placeholder="All"></label><label>Minimum Rank 1 win %<input id="ar-minWin" type="number" min="0" max="100" step="1" placeholder="All"></label><label>Rank 1 decimal odds<select id="ar-odds"><option value="all">All odds</option><option value="le2">2/1 or less</option><option value="2to5">Over 2/1–5/1</option><option value="5to10">Over 5/1–10/1</option><option value="gt10">Over 10/1</option><option value="custom">Custom decimal</option></select></label><label>Min decimal odds<input id="ar-minOdds" type="number" min="1.01" step="0.01" placeholder="All"></label><label>Max decimal odds<input id="ar-maxOdds" type="number" min="1.01" step="0.01" placeholder="All"></label><label>Selection type<select id="ar-tip"><option value="all">All</option><option value="NAP">NAP</option><option value="NB">NB</option></select></label><label>Race status<select id="ar-status"><option value="upcoming">Awaiting result</option><option value="all">All races</option></select></label><label style="grid-column:1/-1">Sort horses by<select id="ar-horseSort"><option value="rank">Model rank (default)</option><option value="oddsAsc">Odds: lowest to highest</option><option value="oddsDesc">Odds: highest to lowest</option></select></label><label style="grid-column:1/-1">Sort races by<select id="ar-sort"><option value="gap">Biggest absolute gap</option><option value="relative">Biggest relative advantage</option><option value="win">Highest Rank 1 win %</option><option value="odds">Shortest Rank 1 odds</option><option value="time">Race time</option></select></label><button class="ar-chip" id="ar-reset">Reset filters</button></div><p class="ar-filter-note">Race filters apply to whole races. Horse sorting changes display order only.</p></details><p class="hint" id="ar-count" aria-live="polite"></p><div class="ar-quick" id="ar-limit" role="group" aria-label="Model rank"><button type="button" data-limit="3">Top 3</button><button type="button" data-limit="5">Top 5</button><button type="button" data-limit="10">Top 10</button><button type="button" data-limit="0">All</button></div><div class="ar-quick" role="group" aria-label="Odds movement"><button type="button" data-move="all">Any move</button><button type="button" data-move="total">Shorter overall</button><button type="button" data-move="both">Shorter in both</button></div><details class="ar-key"><summary>+ Shortening · 0 Unchanged · − Drifting</summary><p>Win % colours compare the full field in this race. The highest chance is green, the lowest red and the midpoint amber. Equal percentages share a colour, including tied leaders.</p><p>High / low compares the recorded extreme with the largest absolute percentage movement against the current price. H = recorded high, L = recorded low. Last 30 min uses the last available price at or before the 30-minute mark, up to 10 minutes earlier. A dash means no reliable comparison. Tap a horse for exact times.</p><p>Both columns use the same bookmaker and exclude the stake, as in Markets. Shorter in both means the selected high/low comparison and the 30-minute comparison both show shortening. The original model ranks stay in place.</p></details><div id="ar-races"></div>';
 const el=id=>document.getElementById(id);
 const pct=x=>typeof x==='number'&&Number.isFinite(x)?x.toFixed(2)+'%':'—';
 const signed=x=>typeof x==='number'&&Number.isFinite(x)?(x>0?'+':'')+pct(x):'—';
