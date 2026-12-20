@@ -1,0 +1,260 @@
+name: Stage449 - Monday early shadow recovery (existing credentials only)
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage456-monday-early-shadow-recovery.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage456-monday-form-recovery
+  cancel-in-progress: false
+jobs:
+  recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      RACING_API_USERNAME: ${{ secrets.RACING_API_USERNAME }}
+      RACING_API_PASSWORD: ${{ secrets.RACING_API_PASSWORD }}
+      PUNTERSEDGE_API_KEY: ${{ secrets.PUNTERSEDGE_API_KEY }}
+      TARGET_DAY: '2026-12-21'
+      CANONICAL_HISTORY_REQUIRED: '1'
+      RECOVERY_DECLARATION_PHASE: initial
+      ASKED_DATE: '2026-12-21'
+      RESULT_DAY: '2026-12-20'
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Guard date, install and compile proven recovery engines
+        run: |
+          set -euo pipefail
+          today=$(TZ=Europe/Dublin date +%F)
+          [[ "$today" == 2026-12-20 ]]
+          python -m pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7' 'beautifulsoup4>=4.12,<5'
+          python -m py_compile scripts/canonical_history_source.py scripts/stage248_form_hpr.py scripts/stage250_career_import.py scripts/stage250_individual_import.py
+          python -c 'from scripts import stage248_form_hpr, stage250_career_import, stage250_individual_import'
+          mkdir -p stage239-work/restored stage239-output stage456-output
+      - name: Reuse fresh declarations or refresh once (no publication)
+        timeout-minutes: 6
+        run: |
+          if python - <<'PY'
+          import datetime as D,json,os
+          z=json.load(open("data/racecards.json"))
+          t=D.datetime.fromisoformat(z["collected_at"].replace("Z","+00:00"))
+          assert 0<=(D.datetime.now(D.timezone.utc)-t).total_seconds()<1200
+          assert any(x.get("date")==os.environ["TARGET_DAY"] for x in z["runners"])
+          PY
+          then echo "Fresh existing racecards reused"; else timeout 150s python collect-racecards.py; fi
+      - name: Restore previously verified V143-derived December 19 checkpoint
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          mkdir -p stage456-input/private stage239-work/restored/shared
+          export GNUPGHOME="$RUNNER_TEMP/stage456-restore-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          aid=17331509085;run=50542696458;sha=5858d20c00e36957c226f57e051b3d12f8c7ce84ba479d60102ef798abf3e0bc
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .path==".github/workflows/stage453-sunday-private-rate-gate.yml"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+          curl --fail --location --show-error --retry 2 --connect-timeout 15 --max-time 1200 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output stage456-input/archive.zip "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          echo "$sha  stage456-input/archive.zip" | sha256sum --check
+          unzip -q stage456-input/archive.zip -d stage456-input
+          rm stage456-input/archive.zip
+          (cd stage456-input && sha256sum --check --strict SHA256SUMS)
+          jq -e '.target=="2026-12-20" and .source_version==143 and .historical_form_coverage==100 and .remaining_gaps==0 and .full_day_census_ready==true and .rate_rebuild_complete==true and .external_spots_matched==5 and .person_gaps==0' stage456-input/summary.json >/dev/null
+          cat stage456-input/state.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C stage456-input/private
+          rm stage456-input/state.tar.gz.gpg.part-*
+          python - <<'PY'
+          import json,pathlib as P,hashlib,sqlite3,shutil
+          from scripts.canonical_history_source import read_pointer,sha
+          old=P.Path("stage456-input/private/stage239-work/restored")
+          dest=P.Path("stage239-work/restored")
+          m=json.loads((old/"manifest.json").read_text())
+          p=read_pointer()
+          assert p["version"]==m["source_version"]==143 and p["through"]==m["canonical_baseline_through"]=="2026-12-17"
+          assert p["baseline_release_id"]==m["canonical_baseline_release"]
+          assert m["target"]=="2026-12-20"
+          db=old/"shared/candidate.sqlite"; ref=old/"shared/candidate-reference.csv"; meta=m["views"]["shared"]
+          assert sha(db)==meta["database_sha256"] and sha(ref)==meta["reference_sha256"]
+          with sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True) as c:
+              assert c.execute("pragma quick_check").fetchone()==("ok",)
+              assert not c.execute("pragma foreign_key_check").fetchone()
+              assert c.execute("select max(race_date),count(*) from historical_races").fetchone()==("2026-12-19",meta["races"])
+          for name in ("candidate.sqlite","candidate-reference.csv"):
+              shutil.move(old/"shared"/name,dest/"shared"/name)
+          for name in ("canonical-baseline-manifest.json",):
+              if (old/name).is_file():shutil.copy2(old/name,dest/name)
+          m.update(target="2026-12-21",target_exclusive="2026-12-20",score_ready=False,production_changed=False,verified_previous_checkpoint_run=50542696458)
+          (dest/"manifest.json").write_text(json.dumps(m,indent=2)+"\n")
+          print("STAGE456_PRIOR_CHECKPOINT_VERIFIED",json.dumps({"version":143,"through":"2026-12-19","run":50542696458}),flush=True)
+          PY
+      - name: Reuse newest successful hourly results evidence for today's racing (if available)
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          mkdir -p stage456-intake
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=stage248-intake-$RESULT_DAY&per_page=100" --jq '.artifacts[] | select(.expired==false) | [.id,.workflow_run.id,.created_at] | @tsv' > "$RUNNER_TEMP/stage456-intakes.tsv"
+          while read -r aid run stamp; do
+            [ -n "$run" ] || continue
+            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .path==".github/workflows/stage248-incremental-results.yml"' >/dev/null; then
+              gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "stage248-intake-$RESULT_DAY" --dir stage456-intake
+              echo "$run" > stage456-intake/source-run.txt
+              break
+            fi
+          done < <(sort -rk3 "$RUNNER_TEMP/stage456-intakes.tsv")
+          if [ ! -s stage456-intake/checkpoint.json ]; then echo "::notice::No same-day intake yet; racing results will remain pending"; fi
+      - name: Audit and recover all eligible declarations with bounded existing-provider checks
+        timeout-minutes: 70
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import collections as C,datetime as D,json,pathlib as P,sqlite3,shutil
+          from scripts import stage248_form_hpr as R,stage250_career_import as CI,stage250_individual_import as IR,rules_race_scope as Scope,horse_identity_policy as Identity
+          T=R.T
+          # Only the actual verified scoring database is restored; never invent a second view.
+          T.VIEWS=("shared",)
+          assert R.TARGET=="2026-12-21"
+          from scripts.canonical_history_source import read_pointer
+          pointer=read_pointer();version=R.retained_source_version()
+          assert version==143 and pointer["through"]=="2026-12-17"
+          Scope.selftest();Identity.selftest()
+          z,active,fields,previous,errors=T.card_snapshot()
+          assert not errors,errors
+          active=[h for h in active if R.rules_scope(h["date"],h["course"],h.get("race_type") or h.get("type"),h.get("race_name"),h["race_id"])==Scope.RULES]
+          assert active and len({str(h["horse_id"]) for h in active})==len(active)
+          ov=T.overlap(active,previous)
+          ev=R.evidence()
+          print("MONDAY_SHADOW_CENSUS",json.dumps({"target":R.TARGET,"races":len({h["race_id"] for h in active}),"horses":len(active),"meetings":dict(C.Counter(h["course"] for h in active))}),flush=True)
+          T.dump(R.OUT/"historical-declaration-snapshot.json",{**z,"runners":active})
+          src=R.retained_kaggle_source()
+          assert (R.W/"retained-kaggle"/"verified").read_text()==pointer["source_handle"]
+          index=R.Monthly.source_index(T,src,active,R.PREV,version,R.DB/"stage248-monthly-source-index.json")
+          index["canonical_declaration_identities"]={str(h["horse_id"]):[str(h.get(k)) for k in ("horse","sire","dam")] for h in active}
+          T.dump(R.DB/"stage248-monthly-source-index.json",index)
+          monthly,imported=CI.run(R,active,src,index)
+          assert imported["declared_horses"]==len(active) and imported["source_index"]==index["key"]
+          IR.canonicalize_verified_runs(R,active)
+          monthly,individual=IR.run(R,active,index)
+          if any(x["missing_starts"] for rows in monthly.values() for x in rows):
+              R.jumps_monthly_merge(active,monthly,src,version,bulk_index=index)
+              monthly=R.monthly_compare(active,index)
+          reviews=R.monthly_gate(R.reviews(active,ov,ev),monthly)
+          rows=reviews["shared"];cards={str(h["horse_id"]):h for h in active}
+          assert {str(x["horse_id"]) for x in rows}==set(cards)
+          initial_gap_ids={str(x["horse_id"]) for x in rows if R.gap(x) or x["status"]=="PENDING_SAME_DAY_RESULT"} | {str(x["horse_id"]) for x in monthly["shared"] if x.get("missing_starts") or x.get("conflicts") or x.get("richer_source_fields")}
+          audit_actions=[];requests=[];provider_errors=[];dates=[]
+          # Resolve only genuine residual work; never activate the historically denied paid endpoint.
+          historic=R.monthly_tasks(reviews,monthly)
+          candidates=C.Counter(x["expected"] for x in historic["shared"] if R.gap(x) and x.get("expected") and x["expected"]<R.PREV)
+          dates=sorted(candidates,key=lambda d:(-candidates[d],d))[:4]
+          if dates:
+              import kagglehub
+              scoped={"shared":[{**x,"status":"MISSING_FORM"} for x in historic["shared"] if R.gap(x) and x.get("expected") in dates]}
+              subset=[x for x in active if str(x["horse_id"]) in {str(q["horse_id"]) for q in scoped["shared"]}]
+              # PuntersEdge is already connected; use no credentials or provider beyond current settings.
+              external,provider_errors=T.fetch_external(set(dates),{})
+              scoped_ev={**ev,"fields":[x for x in ev.get("fields",[]) if x.get("date") in dates]}
+              original=kagglehub.dataset_download
+              try:
+                  kagglehub.dataset_download=lambda *a,**k:src
+                  actions,requests=T.recover_fields(subset,scoped,external,scoped_ev,R.PREV)
+                  audit_actions+=actions
+              finally:kagglehub.dataset_download=original
+              monthly=R.monthly_compare(active,index)
+              reviews=R.monthly_gate(R.reviews(active,ov,ev),monthly)
+              rows=reviews["shared"]
+          # Integrate only today's validated provider/archived full fields, never an incomplete result.
+          intake=P.Path("stage456-intake"); state=T.read(intake/"state.json",{}); merged=[];held=[];overlap_proofs=[]
+          if (intake/"checkpoint.json").is_file():
+              assert state.get("result_day")==R.PREV
+              merged,profiles,held=R.ingest(intake)
+          day_complete=bool(state.get("status")=="VERIFIED_DAY_INTAKE" and state.get("declared",0)>0 and state.get("verified",0)+len(state.get("abandoned",[]))==state["declared"] and not held and not state.get("metadata_reviews"))
+          # Explicitly verify same-day overlap against the unique declaration, actual outcome and DB.
+          if (intake/"checkpoint.json").is_file():
+              J=R.Intake; checkpoint=T.read(intake/"checkpoint.json")
+              groups=J.census(R.PREV,checkpoint["payload"]["declarations"],[],[])
+              verified={}
+              for result in T.read(intake/"verified-results.json")["results"]:
+                  ids=[rid for rid,g in groups.items() if J.validate(result,g,D.datetime.now(J.TZ)) is None]
+                  if len(ids)==1:verified[ids[0]]=result
+              db=R.DB/"shared/candidate.sqlite";refs=T.refmap(R.DB/"shared/candidate-reference.csv")
+              cards={str(x["horse_id"]):x for x in active}
+              with sqlite3.connect(db) as c:
+                  for x in rows:
+                      if x["status"] not in ("PENDING_SAME_DAY_RESULT","OVERLAP_PRIOR_HISTORY_UNVERIFIED"):continue
+                      h=cards[str(x["horse_id"])]
+                      matches=[(rid,a) for rid,g in groups.items() for a in g if T.E.exact(h,a) and not T.V.conflict(h,a)]
+                      if len(matches)!=1 or matches[0][0] not in verified:continue
+                      rid,a=matches[0];rr=[z for z in verified[rid]["runners"] if J.horse(z["horse"])==J.horse(a["horse"])]
+                      if len(rr)==1:outcome=J.outcome(rr[0])
+                      elif not rr and J.eligibility(a) in ("NON_RUNNER","RESERVE"):outcome=("NR",None)
+                      else:continue
+                      actual=[]
+                      for oldid,co in c.execute("select id,course from historical_races where race_date=?",(R.PREV,)):
+                          if T.venue(co)!=T.venue(a["course"]) or not T.eligible_ref(refs.get(oldid)):continue
+                          _,hh=T.get_full(c,oldid)
+                          actual.extend(u for u in hh if T.E.exact(h,T.V.aid(u)) and not T.V.conflict(h,T.V.aid(u)) and T.V.st(u)[0]!="NR")
+                      if outcome[0]=="NR" and not actual and x.get("last_run_matched") and x.get("eligible_latest")==x.get("expected"):
+                          x["status"]="VERIFIED_RULES_HISTORY"
+                      elif outcome[0]!="NR" and len(actual)==1 and T.V.st(actual[0])==outcome:
+                          x.update(status="VERIFIED_RULES_HISTORY",latest=R.PREV,eligible_latest=R.PREV,last_run_matched=True)
+                      else:continue
+                      overlap_proofs.append({"horse_id":str(h["horse_id"]),"race_id":rid,"outcome":list(outcome)})
+          T.dump("stage456-output/recovery-diagnostics.json",{"target":R.TARGET,"initial_gap_horses":len(initial_gap_ids),"targeted_dates":dates,"provider_errors":provider_errors,"repair_actions":audit_actions,"unresolved_requests":requests,"intake_source_run":(intake/"source-run.txt").read_text().strip() if (intake/"source-run.txt").is_file() else None,"intake_status":state.get("status","NO_CHECKPOINT"),"intake_declared":state.get("declared",0),"intake_verified":state.get("verified",0),"intake_pending_count":len(state.get("pending",[])),"intake_future_count":len(state.get("future",[])),"merge_actions":merged,"held":held,"overlaps_verified":overlap_proofs,"full_day_census_ready":day_complete,"rate_validation":"PENDING_CURRENT_WINDOW_REBUILD_AND_INDEPENDENT_CHECKS","score_ready":False,"production_changed":False})
+          work=[{"horse":cards[str(x["horse_id"])]["horse"],"horse_id":x["horse_id"],"expected":x.get("expected"),"status":x["status"],"course":cards[str(x["horse_id"])]["course"],"race_time":cards[str(x["horse_id"])]["race_time"]} for x in rows if R.gap(x) or x["status"]=="PENDING_SAME_DAY_RESULT"]
+          monthly_gaps=[{"horse_id":x["horse_id"],"horse":cards[str(x["horse_id"])]["horse"],"dates":sorted({e["date"] for e in x["missing_starts"]}),"conflicts":len(x["conflicts"]),"feature_gaps":len(x["richer_source_fields"])} for x in monthly["shared"] if x["missing_starts"] or x["conflicts"] or x["richer_source_fields"]]
+          db=R.DB/"shared/candidate.sqlite";ref=R.DB/"shared/candidate-reference.csv"
+          with sqlite3.connect(db) as c:
+              assert c.execute("pragma quick_check").fetchone()==("ok",) and not c.execute("pragma foreign_key_check").fetchone()
+              last,n=c.execute("select max(race_date),count(*) from historical_races").fetchone()
+              assert last<R.TARGET
+          report={"target":R.TARGET,"status":"SHADOW_RECOVERY_EVALUATED","source_run":pointer["shadow_run"],"source_version":version,"canonical_baseline_release":pointer["baseline_release_id"],"canonical_baseline_through":pointer["through"],"races":len({h["race_id"] for h in active}),"active_horses":len(active),"meetings":dict(C.Counter(h["course"] for h in active)),"status_counts":dict(C.Counter(x["status"] for x in rows)),"unique_gap_horses":len({str(x["horse_id"]) for x in work+monthly_gaps}),"historical_through":last,"historical_races":n,"monthly_source_audit":"ALL_RUNNERS_AUDITED_V"+str(version),"full_career_import":imported["status"],"previous_results":"VERIFIED_CHECKPOINT_THROUGH_19_DEC","current_results":state.get("status","PENDING"),"full_day_census_ready":day_complete,"initial_gap_horses":len(initial_gap_ids),"final_form_coverage":round(100*(len(active)-len({str(x["horse_id"]) for x in work+monthly_gaps}))/len(active),2),"targeted_dates":dates,"provider_errors":provider_errors,"rates":"NOT_YET_INDEPENDENTLY_VALIDATED","views":["shared"],"production_changed":False,"score_ready":False}
+          T.dump("stage456-output/summary.json",report)
+          T.dump("stage456-output/active-declarations-light.json",[{k:h.get(k) for k in ("horse","horse_id","sire","dam","country","course","race_time","race_id","trainer","jockey","form","last_run")} for h in active])
+          T.dump("stage456-output/gap-worklist.json",{"form":work,"monthly":monthly_gaps})
+          T.dump(R.OUT/"shared-monthly-source-audit.json",monthly["shared"])
+          T.dump(R.OUT/"shared-form-review.json",rows)
+          T.dump(R.DB/"manifest.json",{**T.read(R.DB/"manifest.json"),"target":R.TARGET,"target_exclusive":R.PREV,"production_changed":False,"views":{"shared":{"through":last,"races":n,"database_sha256":T.sha(db),"reference_sha256":T.sha(ref)}},"score_ready":False})
+          shutil.rmtree(R.W/"retained-kaggle",ignore_errors=True)
+          print("STAGE456_SUMMARY",json.dumps(report),flush=True)
+          print("STAGE456_GAP_WORKLIST",json.dumps({"form":[{k:v for k,v in x.items() if k!="horse_id"} for x in work],"monthly":[{k:v for k,v in x.items() if k!="horse_id"} for x in monthly_gaps]}),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage456-monday-diagnostics-${{ github.run_id }}
+          path: |
+            stage456-output/summary.json
+            stage456-output/gap-worklist.json
+            stage456-output/recovery-diagnostics.json
+            stage456-output/active-declarations-light.json
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Seal private recovered state and audit reports
+        timeout-minutes: 18
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage456-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          tar -cf - stage239-work/restored stage239-output | gzip -1 | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 3<<<"$HISTORY_BACKUP_PASSPHRASE" | split -b 256M -d -a 3 - stage456-output/state.tar.gz.gpg.part-
+          (cd stage456-output && sha256sum summary.json gap-worklist.json recovery-diagnostics.json active-declarations-light.json state.tar.gz.gpg.part-* > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage456-monday-shadow-${{ github.run_id }}
+          path: stage456-output/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Clean private files
+        if: always()
+        run: rm -rf stage456-input stage456-intake stage239-work stage239-output "$RUNNER_TEMP/stage456-gnupg" "$RUNNER_TEMP/stage456-restore-gnupg"
