@@ -1,0 +1,142 @@
+name: Stage458 Monday - private five-check rate gate
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['data/stage458-monday-external-rate-evidence.json']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage458-monday-private-rate-gate
+  cancel-in-progress: false
+jobs:
+  reconcile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      CANONICAL_HISTORY_REQUIRED: '1'
+      TARGET_DAY: '2026-12-21'
+      ASKED_DATE: '2026-12-21'
+      RESULT_DAY: '2026-12-20'
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore exact Stage457 rate checkpoint once
+        run: |
+          set -euo pipefail
+          mkdir -p stage458-input stage458-output
+          export GNUPGHOME="$RUNNER_TEMP/stage458-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          test "$(TZ=Europe/Dublin date +%F)" = "2026-12-20"
+          evidence=data/stage458-monday-external-rate-evidence.json
+          jq -e '.target=="2026-12-21" and .from=="2026-12-07" and .as_of=="2026-12-20" and (.checks|length)==5' "$evidence" >/dev/null
+          aid=$(jq -er .checkpoint_artifact "$evidence");run=$(jq -er .checkpoint_run "$evidence");sha=$(jq -er .checkpoint_sha256 "$evidence")
+          [[ "$aid" =~ ^[0-9]+$ && "$run" =~ ^[0-9]+$ && "$sha" =~ ^[a-f0-9]{64}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .path==".github/workflows/stage457-monday-final-recovery.yml"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run and .name==("stage457-monday-rate-checkpoint-"+($run|tostring))' >/dev/null
+          curl --fail --location --show-error --retry 2 --connect-timeout 15 --max-time 1200 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output stage458-input/archive.zip "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          echo "$sha  stage458-input/archive.zip" | sha256sum --check
+          unzip -q stage458-input/archive.zip -d stage458-input
+          rm stage458-input/archive.zip
+          (cd stage458-input && sha256sum --check --strict SHA256SUMS)
+          cat stage458-input/state.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz
+          rm stage458-input/state.tar.gz.gpg.part-*
+          python -m pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7' 'beautifulsoup4>=4.12,<5'
+      - name: Confirm five independent dated profile comparisons against exact private rate values
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json,pathlib as P,collections as C,datetime as D
+          from scripts import stage248_form_hpr as R,stage32_form_rebuild as F
+          T=R.T; out=P.Path("stage458-output"); root=P.Path("stage458-input")
+          prior=T.read(root/"summary.json")
+          assert prior["target"]==R.TARGET=="2026-12-21" and prior["active_runners"]>0 and prior["races"]>0
+          assert prior["coverage"]==prior["historical_form_coverage"]==100 and prior["remaining_gaps"]==0 and prior["full_day_census_ready"] is True
+          assert prior["sunday_results"]["declared"]==prior["sunday_results"]["verified"]>0 and prior["matched_fields"]==prior["external_census_fields"]>0 and prior["field_holds"]==prior["person_gaps"]==0 and prior["runners"]>0
+          assert prior["rate_rebuild_complete"] is True
+          m=T.read(R.DB/"manifest.json");db=R.DB/"shared/candidate.sqlite";ref=R.DB/"shared/candidate-reference.csv"
+          assert m["target"]==R.TARGET and m["source_version"]==143 and m["canonical_baseline_release"]==487995297 and T.sha(db)==m["views"]["shared"]["database_sha256"] and T.sha(ref)==m["views"]["shared"]["reference_sha256"]
+          rates=T.read(R.OUT/"strike-rates.json"); receipt=T.read(R.OUT/"rate-receipt.json")
+          assert receipt==T.read(root/"rate-receipt.json") and rates==T.read(root/"strike-rates.json")
+          assert rates["as_of"]==receipt["as_of"]=="2026-12-20" and receipt["from"]=="2026-12-07"
+          assert T.sha(R.OUT/"strike-rates.json")==receipt["rates_sha256"]
+          period=rates["periods"]["14"];assert period["coverage_complete"] is True and period["races"]==prior["matched_fields"] and period["runners"]==prior["runners"] and not any(period["identity_gaps"].values())
+          assert period["dates_available"]==[(D.date(2026,12,7)+D.timedelta(days=i)).isoformat() for i in range(14)]
+          people=T.read(R.OUT/"target-person-rates.json"); assert {k:len(v) for k,v in people.items()}==prior["people_matched"]
+          assert not T.read(R.OUT/"people-gaps.json") and not T.read(R.OUT/"rates-holds.json")
+          inactive=T.read(R.OUT/"inactive-people.json"); assert len(inactive)==prior["no_matched_activity"]
+          active=T.read(R.OUT/"historical-declaration-snapshot.json")["runners"];assert len(active)==prior["active_runners"]
+          review=T.read(R.OUT/"shared-form-review.json"); assert len(review)==len(active) and C.Counter(x["status"] for x in review)==prior["status_counts"]
+          assert {str(x["horse_id"]) for x in review}=={str(h["horse_id"]) for h in active}
+          alias_pairs=T.read(R.OUT/"reviewed-person-aliases.json")
+          aliases={F.person_key(a):F.person_key(b) for a,b in alias_pairs}
+          def person(n):return aliases.get(F.person_key(n),F.person_key(n))
+          for role,plural in (("trainer","trainers"),("jockey","jockeys")):
+              wanted={person(h[role]) for h in active};assert wanted==set(people[role]),(role,len(wanted),len(people[role]))
+              for h in active:
+                  k=person(h[role]);pid=h.get(role+"_id") or "name:"+k
+                  assert period[plural][pid]==people[role][k],(role,h["horse"],pid)
+          external=T.read(P.Path("data/stage458-monday-external-rate-evidence.json"))
+          assert external["target"]==R.TARGET and external["from"]=="2026-12-07" and external["as_of"]==R.PREV
+          checks=external["checks"];assert len(checks)==5 and len({(e["role"],e["name"]) for e in checks})==5
+          assert C.Counter(e["role"] for e in checks)=={"trainer":3,"jockey":2}
+          evidence={(e["role"],e["name"]):e for e in checks}
+          for e in checks:
+              assert e["scope"]=="UK_IRE_RULES" and e["verified_by"]=="external_review"
+              assert len(e["detail"].strip())>=40 and len(e["sources"])>=1 and all(u.startswith("https://") for u in e["sources"])
+              assert len(e["expected"])==len(e["observed"])==2 and all(isinstance(v,int) and v>=0 for v in e["expected"]+e["observed"])
+              assert e["expected"][0]>=e["expected"][1] and e["observed"][0]>=e["observed"][1]
+              if e["observed"]!=e["expected"]:assert len(e["sources"])>=2 and len(e["detail"])>=80
+          spots=T.read(R.OUT/"spot-checks.json");assert spots==T.read(root/"spot-checks.json") and {(s["role"],s["name"]) for s in spots}==set(evidence) and len(spots)==5
+          comparisons=[]
+          for s in spots:
+              e=evidence[s["role"],s["name"]];actual=[s["starts"],s["wins"]];assert s["window_start"]=="2026-12-07" and s["window_end"]=="2026-12-20"
+              assert actual==e["expected"],(s["name"],actual,e)
+              plural="trainers" if s["role"]=="trainer" else "jockeys";key="runs" if s["role"]=="trainer" else "rides"
+              cand=[v for v in period[plural].values() if person(v["name"])==person(s["name"])]
+              assert cand and all([v[key],v["wins"]]==actual for v in cand),s["name"]
+              x={"name":s["name"],"actual":actual,"external":e["expected"],"matches":True,"evidence":e}
+              comparisons.append(x);print("STAGE453_EXTERNAL_COMPARISON",json.dumps(x),flush=True)
+          T.dump(R.OUT/"dated-profile-comparison.json",comparisons);T.dump(out/"dated-profile-comparison.json",comparisons)
+          for filename in ("strike-rates.json","target-person-rates.json","people-gaps.json","inactive-people.json","rates-census.json","rates-holds.json","spot-checks.json","reviewed-distinct-trainers.json"):
+              if (R.OUT/filename).exists():T.dump(out/filename,T.read(R.OUT/filename))
+          report={**prior,"independent_current_window_spot_checks":"PASS","external_spots_matched":5,"trainer_jockey_rates":"VALIDATED","rates":"VALIDATED","score_ready":False,"production_changed":False}
+          T.dump(out/"summary.json",report);T.dump(out/"remaining.json",{"fields":[],"people":[]})
+          receipt={**receipt,"comparison_receipt_matches":True,"external_checks_matched":5,"score_rate_gate_ready":True,"source_run":int(external["checkpoint_run"]),"source_artifact":int(external["checkpoint_artifact"])}
+          T.dump(out/"rate-receipt.json",receipt);T.dump(R.OUT/"rate-receipt.json",receipt)
+          assert T.sha(db)==m["views"]["shared"]["database_sha256"] and T.sha(R.OUT/"strike-rates.json")==receipt["rates_sha256"]
+          print("STAGE453_RATE_GATE",json.dumps(receipt),flush=True);print("STAGE453_SUMMARY",json.dumps(report),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage458-monday-rate-diagnostics-${{ github.run_id }}
+          path: stage458-output/*.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Preserve only validated private checkpoint for scoring
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/stage458-gnupg"
+          tar -cf - stage239-work/restored stage239-output | gzip -1 | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 3<<<"$HISTORY_BACKUP_PASSPHRASE" | split -b 256M -d -a 3 - stage458-output/state.tar.gz.gpg.part-
+          (cd stage458-output && sha256sum *.json state.tar.gz.gpg.part-* > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage458-monday-private-rate-checkpoint-${{ github.run_id }}
+          path: stage458-output/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Clean private files
+        if: always()
+        run: rm -rf stage458-input stage458-output stage239-work stage239-output "$RUNNER_TEMP/stage458-gnupg"
