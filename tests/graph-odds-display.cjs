@@ -1,0 +1,20 @@
+// All tabs must use the same selected high/low, decimal prices and movement percentage.
+const assert=require('node:assert/strict');
+const fs=require('node:fs'),path=require('node:path');
+const html=fs.readFileSync(path.join(__dirname,'../index.html'),'utf8');
+const script=fs.readFileSync(path.join(__dirname,'../scripts/hot_pots_all_runners.js'),'utf8');
+const {priceMoves}=require('../scripts/hot_pots_all_runners.js');
+const start=html.indexOf('function hotSpark(row)'),end=html.indexOf('function rhp158HotRaceButton',start);
+assert(start>=0&&end>start);
+const graph=new Function('rhpExtreme','rhpExtremeLabel','safe','when','rhpOddsInteractivePlot','rhpChartHistoryNote',html.slice(start,end)+';return hotSpark')(q=>priceMoves(q).extreme,r=>r.basis==='high'?'Highest recorded':'Lowest recorded',String,String,()=>'<svg></svg>',()=>'');
+const q={bookmaker:'William Hill',current:6.5,quoteAt:'2026-12-20T09:03:00Z',points:[{at:'2026-12-19T20:03:00Z',od:6},{at:'2026-12-19T23:03:00Z',od:7}]};
+const low=graph(q);
+assert(low.includes('Lowest recorded · 6.00 → 6.50 · −10.0%'));
+assert.equal(low.split('William Hill').length-1,1);
+assert(graph({...q,current:5}).includes('Highest recorded · 7.00 → 5.00 · +33.3%'));
+assert(graph({...q,points:[]}).includes('Recorded high/low movement unavailable'));
+assert(html.includes('const odds=rcDisplay.odds&&x?hotSpark(x)'));
+assert(html.includes('return (x?hotSpark(x)'));
+assert(script.includes("q?hotSpark(q):''"));
+assert(!script.includes('priceInfo('));
+console.log('PASS: shared decimal graph heading and percentage, one bookmaker label, no redundant expanded odds block');
