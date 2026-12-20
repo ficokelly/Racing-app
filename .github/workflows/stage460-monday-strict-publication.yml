@@ -1,5 +1,8 @@
 name: Stage460 Monday - strict full-field QA and conditional publication
 on:
+  push:
+    branches: [main]
+    paths: ['data/stage460-monday-publication-repair.json']
   workflow_run:
     workflows: ['Stage459 Monday - private Balanced v2 scoring']
     types: [completed]
@@ -12,7 +15,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   assess:
-    if: github.event.workflow_run.conclusion == 'success'
+    if: (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') || github.event_name == 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -20,7 +23,7 @@ jobs:
       HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
       PYTHONPATH: .:scripts
       TARGET_DAY: '2026-12-21'
-      SCORING_RUN: ${{ github.event.workflow_run.id }}
+      SCORING_RUN: ${{ github.event.workflow_run.id || '50671528401' }}
       RECOVERY_DECLARATION_PHASE: publication
       RECOVERY_DECLARATION_RECEIPT: stage345-output/racecard-cooldown.json
     steps:
@@ -37,7 +40,13 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SCORING_RUN" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .path==".github/workflows/stage459-monday-private-balanced-scoring.yml"' >/dev/null
           a=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SCORING_RUN/artifacts" | jq -cer --arg n "daily-balanced-scoring-v2-$SCORING_RUN" '[.artifacts[] | select(.name==$n and .expired==false and (.digest|test("^sha256:[a-f0-9]{64}$")))] | if length==1 then .[0] else error("Expected one scoring checkpoint") end')
           printf 'SCORING_ARTIFACT=%s\nSCORING_SHA256=%s\n' "$(jq -r .id <<<"$a")" "$(jq -r .digest <<<"$a" | cut -d: -f2)" >> "$GITHUB_ENV"
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            jq -e '.target=="2026-12-21" and .scoring_run==50671528401 and .prior_publication_run==50674340068 and .probability_artifact==17386180240 and .probability_sha256=="8dffbba754492f2eee5382c1c0fd4e95dbcb1d207d17df452ab73d96234a19a4" and .alias.race_id=="rac_32308245164" and .alias.horse_id=="hrs_64487983" and .alias.trainer_id=="trn_259884"' data/stage460-monday-publication-repair.json >/dev/null
+            jq -e '.id==17385223895 and .digest=="sha256:aa94e33df5aab28d525cfbca2ed9aaad84492e1b6a023a211ff8afe5dda917ba"' <<<"$a" >/dev/null
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/50674340068" | jq -e '.status=="completed" and .conclusion=="failure" and .path==".github/workflows/stage460-monday-strict-publication.yml"' >/dev/null
+          fi
       - name: Compile assessment adapter
+        if: github.event_name != 'push'
         run: |
           set -euo pipefail
           cat > "$RUNNER_TEMP/stage345.py" <<'PY'
@@ -196,6 +205,7 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SCORING_RUN" | jq -e '.status=="completed" and .conclusion=="success"' >/dev/null
           fetch score "$SCORING_ARTIFACT" "$SCORING_RUN" "$SCORING_SHA256"
       - name: Restore historical top-two settlement evidence
+        if: github.event_name != 'push'
         run: |
           set -euo pipefail
           export GNUPGHOME="$RUNNER_TEMP/stage345-gnupg"
@@ -215,7 +225,23 @@ jobs:
 
           restore sp 16469371377 48673793325 0a3452ebccfc37dd46146b73c6e228b4f58ca2c59772e79df63b60baa1597144
       - name: Recompute and validate probability estimates for every field
+        if: github.event_name != 'push'
         run: python -u "$RUNNER_TEMP/stage345.py"
+      - name: Restore sealed probability checkpoint from held publication
+        if: github.event_name == 'push'
+        run: |
+          set -euo pipefail
+          aid=17386180240; sha=8dffbba754492f2eee5382c1c0fd4e95dbcb1d207d17df452ab73d96234a19a4
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" '.expired==false and .digest==$sha and .workflow_run.id==50674340068' >/dev/null
+          d=stage345-output; mkdir -p "$d"
+          curl --fail --location --show-error --retry 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$RUNNER_TEMP/stage460-probability.zip" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+          echo "$sha  $RUNNER_TEMP/stage460-probability.zip" | sha256sum --check
+          unzip -q "$RUNNER_TEMP/stage460-probability.zip" -d "$d"
+          jq -e '.target=="2026-12-21" and .source_runs==[50671528401] and .races==.eligible_races and .pending_races==0 and .rankings_changed==0 and .production_changed==false' "$d/receipt.json" >/dev/null
+          python - <<'PY'
+          import json
+          assert json.load(open("stage345-output/scoring-cards.json"))==json.load(open("stage345-score/private/scoring-cards.json"))
+          PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -238,6 +264,9 @@ jobs:
           unzip -q "$d/archive.zip" -d "$d"; rm "$d/archive.zip"
           jq -e '.target=="2026-12-21" and .as_of=="2026-12-20" and .score_rate_gate_ready==true and .external_checks_matched==5 and .person_gaps==0 and .matched_fields>0 and .rate_rebuild_complete==true' "$d/rate-receipt.json" >/dev/null
           echo "$(jq -r .rates_sha256 "$d/rate-receipt.json")  $d/strike-rates.json" | sha256sum --check
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            test "$run" = 50671087014 && test "$aid" = 17384660946 && test "$sha" = 94a9e91f8bc8df2ef947ab5960d49ab425dc328388895277c29e48e76cc5a0f9
+          fi
       - name: Refresh declarations only if current racecard snapshot is stale
         env:
           RACING_API_USERNAME: ${{ secrets.RACING_API_USERNAME }}
@@ -282,6 +311,21 @@ jobs:
                       g[rid][hid]=h
               return g
           old=group(frozen);current=group(fresh)
+          repair=None
+          if os.environ.get("GITHUB_EVENT_NAME")=="push":
+              repair=read("data/stage460-monday-publication-repair.json")
+              proof=repair["alias"]
+              assert repair["target"]==DAY and proof["verified_by"]=="external_review"
+              assert (proof["race_id"],proof["horse_id"],proof["trainer_id"],proof["old"],proof["new"])==("rac_32308245164","hrs_64487983","trn_259884","Mr Mark Walford","Mark Walford")
+              assert set(proof["sources"])=={"https://www.racingpost.com/racecards/16/musselburgh/2026-12-21/","https://www.irishracing.com/racecards/Mon-21st-December-2026/Musselburgh"}
+              assert any(x["old"]==proof["old"] and x["new"]==proof["new"] and x["verified_by"]=="external_review" for x in read("data/stage457-monday-final-inputs.json")["person_aliases"])
+              ratepath=P.Path(os.environ["RUNNER_TEMP"])/"stage460-rates"
+              exact_rate=read(ratepath/"strike-rates.json")["periods"]["14"]["trainers"][proof["trainer_id"]]
+              assert exact_rate==read(ratepath/"target-person-rates.json")["trainer"]["markwalford"] and exact_rate["name"]==proof["new"]
+          def verified_alias(rid,i,a,c):
+              if repair is None:return False
+              q=repair["alias"]
+              return (rid,i,a.get("trainer"),c.get("trainer"),a.get("trainer_id"),c.get("trainer_id"))==(q["race_id"],q["horse_id"],q["old"],q["new"],q["trainer_id"],q["trainer_id"]) and all(a.get(k)==c.get(k) and a.get(k) not in (None,"") for k in ("date","race_id","horse_id","horse","sire","dam","jockey","jockey_id","course","race_time","type","surface","distance_f"))
           assert len(picks)==len(rankings)==len(provenance)==expected
           assert receipt["horses"]==sum(len(v) for v in old.values())
           assert {p["race_id"] for p in picks}==set(rankings)==set(provenance)
@@ -306,19 +350,27 @@ jobs:
               if date(p["race_time"])<=now:reasons.append("OFF_BEFORE_PUBLICATION")
               # Preserve immutable scored card values and explicitly report substantive
               # changes rather than silently claiming the current features were scored.
-              keys=("course","race_time","race_name","type","surface","distance_f","going","race_class","horse","sire","dam","trainer","jockey","age","sex","lbs","draw","ofr","form","last_run","headgear")
+              keys=("course","race_time","race_name","type","surface","distance_f","going","race_class","horse","sire","dam","trainer","trainer_id","jockey","jockey_id","age","sex","lbs","draw","ofr","form","last_run","headgear")
               feature_changes=[]
               for i in sorted(orig&new):
                   assert i in old[rid],(rid,i)
                   a,c=old[rid][i],current[rid][i]
                   diff={k:{"scored":a.get(k),"current":c.get(k)} for k in keys if str(a.get(k) or "").strip()!=str(c.get(k) or "").strip()}
-                  if diff:feature_changes.append({"horse":c["horse"],"horse_id":i,"changes":diff})
+                  if diff:
+                      item={"horse":c["horse"],"horse_id":i,"changes":diff}
+                      if "trainer" in diff and verified_alias(rid,i,a,c):
+                          item["verified_trainer_alias"]=repair["alias"]
+                      feature_changes.append(item)
               if feature_changes:
                   changes.append({"race_id":rid,"course":p["course"],"time":p["race_time"],"feature_changes":feature_changes})
                   # Do not suppress valid scored fields for routine overnight feature updates.
                   # A changed horse identity or race identity remains a hard hold.
                   identity_keys={"horse","sire","dam","course","race_time","type","surface","distance_f"}
-                  if any(identity_changes(x["changes"]) or {"trainer","jockey"}&set(x["changes"]) for x in feature_changes):reasons.append("CURRENT_IDENTITY_PERSON_OR_RACE_SCOPE_CHANGES")
+                  def blocks(x):
+                      delta=dict(x["changes"])
+                      if "verified_trainer_alias" in x:delta.pop("trainer")
+                      return identity_changes(delta) or {"trainer","trainer_id","jockey","jockey_id"}&set(delta)
+                  if any(blocks(x) for x in feature_changes):reasons.append("CURRENT_IDENTITY_PERSON_OR_RACE_SCOPE_CHANGES")
               if reasons:
                   pending.append({"race_id":rid,"course":p["course"],"time":p["race_time"],"reasons":reasons,"added":sorted(added),"removed":sorted(removed)})
                   continue
