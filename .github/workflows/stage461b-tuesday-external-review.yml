@@ -1,0 +1,70 @@
+name: Stage461B Tuesday - independent early gap review
+on:
+  workflow_run:
+    workflows: ['Stage461 - Tuesday early shadow recovery (existing credentials only)']
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      early_run:
+        type: string
+        required: true
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: stage461b-tuesday-early-review
+  cancel-in-progress: false
+jobs:
+  evidence:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TARGET_DAY: '2026-12-22'
+      ASKED_DATE: '2026-12-22'
+      RESULT_DAY: '2026-12-21'
+      PYTHONPATH: .:scripts
+      EARLY: ${{ github.event.workflow_run.id || inputs.early_run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Fetch and hash exact completed early diagnostics
+        run: |
+          set -euo pipefail
+          test "$(TZ=Europe/Dublin date +%F)" = "2026-12-21"
+          [[ "$EARLY" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$EARLY" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .path==".github/workflows/stage461-tuesday-early-shadow-recovery.yml"' >/dev/null
+          a=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$EARLY/artifacts" | jq -cer --arg n "stage461-tuesday-diagnostics-$EARLY" '[.artifacts[]|select(.name==$n and .expired==false and (.digest|test("^sha256:[a-f0-9]{64}$")))]|if length==1 then .[0] else error("diagnostic missing") end')
+          mkdir early stage462-review
+          aid=$(jq -r .id <<<"$a"); sha=$(jq -r .digest <<<"$a"|cut -d: -f2)
+          curl -fsSL --retry 2 -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" -o early/archive.zip
+          echo "$sha  early/archive.zip"|sha256sum --check
+          unzip -q early/archive.zip -d early
+          jq -e '.target=="2026-12-22" and .score_ready==false and .production_changed==false' early/summary.json >/dev/null
+          jq -n --argjson run "$EARLY" --argjson aid "$aid" --arg sha "$sha" '{early_run:$run,early_diagnostic:$aid,early_diagnostic_sha256:$sha,target:"2026-12-22"}' > stage462-review/source.json
+      - name: Test independent public gap evidence before final results
+        run: |
+          python -m pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7' 'beautifulsoup4>=4.12,<5'
+          python - <<'PY'
+          import json
+          from scripts import stage462_automatic_review as A
+          def read(p):return json.load(open(p))
+          active=read("early/active-declarations-light.json")
+          summary=read("early/summary.json")
+          work=read("early/gap-worklist.json")
+          assert len(active)==summary["active_horses"]
+          A.scope(active,work,read("data/stage457-monday-final-inputs.json")["scope_proofs"])
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage461b-tuesday-external-review-${{ github.run_id }}
+          path: stage462-review/
+          if-no-files-found: warn
+          retention-days: 7
