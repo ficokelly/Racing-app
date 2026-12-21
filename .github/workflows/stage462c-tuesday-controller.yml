@@ -1,0 +1,125 @@
+name: Stage462C Tuesday - bounded automatic recovery handoff
+on:
+  workflow_run:
+    workflows: ['Stage248 - Hourly all-discipline results reconciliation','Stage461B Tuesday - independent early gap review','Stage461 - Tuesday early shadow recovery (existing credentials only)']
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage462c-tuesday-controller.yml']
+  schedule:
+    - cron: '7 12,14,16,18 21 12 *'
+    - cron: '37,47,57 20 21 12 *'
+    - cron: '7,17,27,37,47,57 21 21 12 *'
+    - cron: '7,17,27,37,47,57 22 21 12 *'
+permissions:
+  contents: read
+  actions: write
+concurrency:
+  group: stage462c-tuesday-bounded-controller
+  cancel-in-progress: false
+jobs:
+  advance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Validate actual completed artifacts; dispatch once only
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import datetime as D,hashlib,io,json,os,subprocess,zipfile
+          from zoneinfo import ZoneInfo
+          now=D.datetime.now(ZoneInfo("Europe/Dublin"))
+          if now.date().isoformat()!="2026-12-21":
+              print("OUTSIDE_BOUNDED_TRIAL");raise SystemExit(0)
+          repo=os.environ["GITHUB_REPOSITORY"];base=f"repos/{repo}/actions/"
+          early="stage461-tuesday-early-shadow-recovery.yml"
+          review="stage461b-tuesday-external-review.yml"
+          intake="stage248-incremental-results.yml"
+          final="stage462-tuesday-final-recovery.yml"
+          def api(path):
+              return json.loads(subprocess.check_output(["gh","api",base+path]))
+          def runs(path):
+              return [r for r in api(f"workflows/{path}/runs?per_page=50")["workflow_runs"] if r["head_branch"]=="main" and r["created_at"].startswith("2026-12-21") and r["path"]==".github/workflows/"+path]
+          def artifacts(run,name):
+              return [a for a in api(f"runs/{run['id']}/artifacts")["artifacts"] if a["name"]==name and not a["expired"] and a.get("digest","").startswith("sha256:")]
+          def ref(run,a):
+              return {"run":run["id"],"artifact":a["id"],"sha256":a["digest"].split(":")[1]}
+          def zipped(run,a):
+              assert run["status"]=="completed" and run["conclusion"]=="success"
+              md=api(f"artifacts/{a['id']}")
+              assert md["workflow_run"]["id"]==run["id"] and md["digest"]==a["digest"] and not md["expired"]
+              b=subprocess.check_output(["gh","api",f"{base}artifacts/{a['id']}/zip"])
+              assert hashlib.sha256(b).hexdigest()==a["digest"].split(":")[1]
+              return zipfile.ZipFile(io.BytesIO(b))
+          def read(z,name):return json.loads(z.read(name))
+          def note(state,**kw):
+              print("STAGE462C",json.dumps({"state":state,**kw}),flush=True)
+          def dispatch(path,inputs):
+              payload=json.dumps({"ref":"main","inputs":inputs}).encode()
+              subprocess.run(["gh","api","--method","POST",base+"workflows/"+path+"/dispatches","--input","-"],input=payload,check=True)
+          existing=runs(final)
+          if existing:
+              note("FINAL_ALREADY_DISPATCHED",run=existing[0]["id"],status=existing[0]["status"],conclusion=existing[0]["conclusion"]);raise SystemExit(0)
+          er=runs(early)
+          if not er or er[0]["status"]!="completed" or er[0]["conclusion"]!="success":
+              note("EARLY_NOT_READY",latest=[(r["id"],r["status"],r["conclusion"]) for r in er[:2]]);raise SystemExit(0)
+          e=er[0]
+          ea=artifacts(e,f"stage461-tuesday-shadow-{e['id']}")
+          ed=artifacts(e,f"stage461-tuesday-diagnostics-{e['id']}")
+          assert len(ea)==len(ed)==1
+          z=zipped(e,ed[0]);summary=read(z,"summary.json");work=read(z,"gap-worklist.json")
+          assert summary["target"]=="2026-12-22" and summary["score_ready"] is False and summary["production_changed"] is False and summary["source_version"]==143
+          note("EARLY_AUDIT",run=e["id"],coverage=summary["final_form_coverage"],gaps=summary["unique_gap_horses"],declared=summary["active_horses"],races=summary["races"])
+          rrs=runs(review)
+          if not rrs:
+              age=(now-D.datetime.fromisoformat(e["updated_at"].replace("Z","+00:00"))).total_seconds()
+              if age>600:
+                  dispatch(review,{"early_run":str(e["id"])});note("EARLY_REVIEW_FALLBACK_DISPATCHED",early_run=e["id"])
+              else:note("WAITING_FOR_AUTOMATIC_EARLY_REVIEW")
+              raise SystemExit(0)
+          rr=rrs[0]
+          if rr["status"]!="completed" or rr["conclusion"]!="success":
+              note("EARLY_REVIEW_NOT_READY",run=rr["id"],status=rr["status"],conclusion=rr["conclusion"]);raise SystemExit(0)
+          ra=artifacts(rr,f"stage461b-tuesday-external-review-{rr['id']}")
+          assert len(ra)==1
+          rz=zipped(rr,ra[0]);src=read(rz,"source.json");proof=read(rz,"scope.json")
+          assert src["early_run"]==e["id"] and src["early_diagnostic"]==ed[0]["id"] and src["early_diagnostic_sha256"]==ed[0]["digest"].split(":")[1]
+          note("EXTERNAL_REVIEW",run=rr["id"],proofs=len(proof["scope_proofs"]),holds=proof["holds"],denied_hosts=proof["denied_hosts"])
+          if now.time()<D.time(20,30):
+              note("WAITING_FOR_LAST_RACE");raise SystemExit(0)
+          if work["monthly"]:
+              note("MONTHLY_CONFLICT_HOLD",work=work["monthly"]);raise SystemExit(0)
+          # Never treat a partial/green intake as final. Check newest actual
+          # same-day artifact, digest, manifest state, and final date/time.
+          candidates=[]
+          for r in runs(intake):
+              if r["status"]!="completed" or r["conclusion"]!="success":continue
+              aa=artifacts(r,"stage248-intake-2026-12-21")
+              if aa:candidates.append((r,aa[0]));break
+          valid=None
+          if candidates:
+              r,a=candidates[0];z=zipped(r,a);state=read(z,"state.json");doc=read(z,"verified-results.json")
+              must=("pending","future","metadata_reviews","abandoned","source_errors","missing_metadata")
+              t=D.datetime.fromisoformat(state["checked_at"].replace("Z","+00:00")).astimezone(ZoneInfo("Europe/Dublin"))
+              if state["result_day"]=="2026-12-21" and state["status"]=="VERIFIED_DAY_INTAKE" and state["declared"]==state["verified"]>0 and all(not state.get(k) for k in must) and not doc.get("held") and not doc.get("abandoned") and t.date()==now.date() and t.time()>=D.time(20,30):
+                  valid=(r,a)
+              else:note("INTAKE_INCOMPLETE",run=r["id"],declared=state.get("declared"),verified=state.get("verified"),pending=len(state.get("pending",[])),future=len(state.get("future",[])),metadata=len(state.get("metadata_reviews",[])),source_errors=state.get("source_errors"))
+          if not valid:
+              ir=runs(intake)
+              active=[r for r in ir if r["status"]!="completed"]
+              since=[r for r in ir if r["created_at"]>="2026-12-21T20:30:00Z"]
+              if not active and not since and now.time()>=D.time(20,40):
+                  dispatch(intake,{"result_day":"2026-12-21"});note("TARGETED_FINAL_INTAKE_FALLBACK_DISPATCHED")
+              else:note("WAIT_FOR_EXISTING_INTAKE",active=[r["id"] for r in active])
+              raise SystemExit(0)
+          r,a=valid
+          # Recheck after network reads; serialize via controller concurrency.
+          if runs(final):note("FINAL_ALREADY_DISPATCHED");raise SystemExit(0)
+          inputs={"target":"2026-12-22","result_day":"2026-12-21","early":ref(e,ea[0]),"review":ref(rr,ra[0]),"intake":ref(r,a)}
+          dispatch(final,{"references":json.dumps(inputs,separators=(",",":"))})
+          note("DISPATCHED_FINAL_RECOVERY",references=inputs,declared=state["declared"],verified=state["verified"])
+          PY
