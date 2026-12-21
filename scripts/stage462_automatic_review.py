@@ -65,12 +65,41 @@ def explicit_pedigree(doc,h):
     # The profile heading and separately labeled sire/dam or pedigree anchors
     # must identify the exact horse; a random text occurrence is insufficient.
     heading=doc.select("h1")
-    if len(heading)!=1 or not key(heading[0].get_text(" ",strip=True)).startswith(key(h["horse"])):return False
+    if len(heading)!=1 or key(re.sub(r"\s*[-–]\s*Horse Profile.*$","",heading[0].get_text(" ",strip=True),flags=re.I))!=key(h["horse"]):return False
     txt=doc.get_text(" ",strip=True)
     for label,field in (("sire","sire"),("dam","dam")):
         matches=re.findall(r"\b"+label+r"\s*:?\s*([^|•]{1,65})",txt,re.I)
-        if not any(key(x).startswith(key(h[field])) for x in matches):return False
+        if not any(re.match(r"^\s*"+re.escape(str(h[field]))+r"(?:\s*\([A-Z]{2,3}\)|\s*\(|\s+|$)",x,re.I) for x in matches):return False
     return True
+def atr_card(h):
+    course=key(h["course"]).removesuffix("aw")
+    if course not in MEETINGS:return None
+    try:off=D.datetime.fromisoformat(h["race_time"].replace("Z","+00:00")).strftime("%H%M")
+    except (ValueError,TypeError):return None
+    # Public racecard path with exact dated scheduled time.
+    return "https://www.attheraces.com/racecard/"+MEETINGS[course][2]+"/22-December-2026/"+off
+def atr_debut(h):
+    cu=atr_card(h)
+    if not cu:return None
+    doc=get(cu)
+    if doc is None:return None
+    for name,u,anchor in links(doc,cu,r"/form/horse/"):
+        if key(name)!=key(h["horse"]):continue
+        profile=get(u)
+        if profile is None or not explicit_pedigree(profile,h):continue
+        txt=profile.get_text(" ",strip=True)
+        # Exact lifetime aggregates, rather than a blank or unloaded form tab.
+        if (re.search(r"All Flat Races\s+0\s+0",txt,re.I) and re.search(r"All Jumps Races\s+0\s+0",txt,re.I)):
+            return [cu,u]
+        # An explicit debut statement from the runner's own racecard section,
+        # not a general preview or a debut for a different stable/discipline.
+        for parent in list(anchor.parents)[:6]:
+            names={key(n) for n,v,a in links(parent,cu,r"/form/horse/") if n.strip()}
+            if names!={key(h["horse"])}:continue
+            local=parent.get_text(" ",strip=True)
+            if re.search(r"\b(?:racecourse debut|unraced|making (?:his|her) (?:racecourse )?debut|first racecourse start)\b",local,re.I) and not re.search(r"\b(?:stable|hurdling|chase|handicap|yard|seasonal|Flat|jumps) debut\b",local,re.I):
+                return [cu,u]
+    return None
 def scope(active,work,previous):
     proof=[];holds=[]
     by={str(h["horse_id"]):h for h in active}
@@ -78,6 +107,13 @@ def scope(active,work,previous):
     # date and prior Rules history match. Never carry a prior debut forward.
     prior={str(e["horse_id"]):e for e in previous if e["classification"]!="VERIFIED_DEBUTANT"}
     cardurls=list(cards(active))
+    for h in active:
+        k=key(h["course"]).removesuffix("aw")
+        if k not in MEETINGS:continue
+        try:off=D.datetime.fromisoformat(h["race_time"].replace("Z","+00:00")).strftime("%H%M")
+        except (ValueError,TypeError):continue
+        u="https://www.irishracing.com/racecards/Tue-22nd-Dec-2026/"+MEETINGS[k][2]+"/"+off
+        if u not in cardurls:cardurls.append(u)
     for g in work["form"]:
         h=by[str(g["horse_id"])]
         if g["status"]=="PENDING_SAME_DAY_RESULT":continue
@@ -89,6 +125,11 @@ def scope(active,work,previous):
             holds.append({"horse":h["horse"],"status":g["status"],"reason":"No automatic exact dated scope or Rules-field proof"});continue
         found=[]
         for cu in cardurls:
+            if found:break
+            if "irishracing" in cu and re.search(r"/\d{4}$",cu):
+                try:off=D.datetime.fromisoformat(h["race_time"].replace("Z","+00:00")).strftime("%H%M")
+                except (ValueError,TypeError):continue
+                if not cu.endswith("/"+off):continue
             c=get(cu)
             for name,u,a in links(c,cu,r"/(?:profile/horse|horse)/"):
                 if key(name)!=key(h["horse"]):continue
@@ -104,9 +145,12 @@ def scope(active,work,previous):
                     txt=sub.get_text(" ",strip=True)
                     if explicit_pedigree(doc,h) and re.search(r"\bNo race record for this horse\b",txt,re.I) and re.search(r"\bNo form for this horse\b",txt,re.I):
                         found.append((cu,u,v))
+        if not found:
+            alt=atr_debut(h)
+            if alt:found.append(alt)
         if found:
             urls=list(dict.fromkeys(found[0]))
-            proof.append({**ident,"date":TARGET,"classification":"VERIFIED_DEBUTANT","verified_by":"provider_crosscheck","sources":urls,"detail":"Exact current card/profile identity and labeled sire/dam; explicit published no prior race record/form statement, with no eligible canonical start. Final intake rechecks."})
+            proof.append({**ident,"date":TARGET,"classification":"VERIFIED_DEBUTANT","verified_by":"provider_crosscheck","sources":urls,"detail":"Exact current card/profile identity and labeled sire/dam; explicit published debut statement or zero lifetime record, with no eligible canonical start. Final intake rechecks."})
         else:holds.append({"horse":h["horse"],"status":g["status"],"reason":"No explicit public debut confirmation with exact pedigree"})
     out={"scope_proofs":proof,"holds":holds,"errors":ERRORS,"denied_hosts":sorted(BLOCKED)}
     T.dump(ROOT/"scope.json",out)
@@ -121,7 +165,15 @@ def rate_evidence(spots,active,aliases,docs):
     for s in spots:
         role=s["role"];name=s["name"];wanted=person(name)
         urls=set()
-        for cu in cards(active):
+        candidates=list(cards(active))
+        for h in active:
+            if person(h.get(role))!=wanted:continue
+            k=key(h["course"]).removesuffix("aw")
+            if k not in MEETINGS:continue
+            try:off=D.datetime.fromisoformat(h["race_time"].replace("Z","+00:00")).strftime("%H%M")
+            except (ValueError,TypeError):continue
+            candidates.append("https://www.irishracing.com/racecards/Tue-22nd-Dec-2026/"+MEETINGS[k][2]+"/"+off)
+        for cu in dict.fromkeys(candidates):
             if "irishracing" not in cu:continue
             for n,u,a in links(get(cu),cu,r"/"+role+r"/"):
                 if person(n)==wanted:urls.add(u)
