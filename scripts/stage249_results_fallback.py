@@ -101,7 +101,7 @@ def day_tables(I,day,errors):
 def reviewed_people_rows(I,day,rid,declared,rows):
     """Only override a rider on an exact date/race/runner and two-source fact.
     All callers match the complete field; this is not a global person alias."""
-    doc=I.read(I.DATA/"stage249-sunday-results-review.json",{})
+    doc=I.read(I.DATA/("stage249-terminal-review-"+day+".json"),I.read(I.DATA/"stage249-sunday-results-review.json",{}))
     if doc.get("result_day")!=day:return rows
     out=copy.deepcopy(rows)
     off=I.moment(declared[0]["race_time"])
@@ -121,6 +121,35 @@ def reviewed_people_rows(I,day,rid,declared,rows):
         h.setdefault("person_evidence",{})["jockey"]=urls
         if previous!=h["jockey"]:
             h.setdefault("reviewed_person_corrections",[]).append({"field":"jockey","previous":previous,"accepted":h["jockey"],"sources":urls})
+    for spec in doc.get("people_fill_fields",[]):
+        if spec.get("race_id")!=rid or I.course(spec.get("course"))!=I.course(declared[0]["course"]) or spec.get("time")!=off.strftime("%H:%M"):continue
+        urls=spec.get("sources",[])
+        if len({urlparse(u).hostname for u in urls if urlparse(u).scheme=="https"})<2:continue
+        expected={I.horse(h["horse"]):h for h in spec["starters"]}
+        nonrunners={I.horse(n) for n in spec["nonrunners"]}
+        card={I.horse(h["horse"]):h for h in declared}
+        actual={I.horse(h["horse"]):h for h in out}
+        if len(expected)!=len(spec["starters"]) or len(card)!=len(declared) or len(actual)!=len(out):continue
+        if set(expected)&nonrunners or set(expected)|nonrunners!=set(card):continue
+        if set(actual)-set(expected)-nonrunners or set(expected)-set(actual):continue
+        if any(I.outcome(actual[n])[0]!="NR" for n in nonrunners&set(actual)):continue
+        def state(e):
+            v=e["outcome"]
+            return ("FINISHED",v) if isinstance(v,int) else (v,None)
+        if any(I.outcome(actual[n])!=state(e) for n,e in expected.items()):continue
+        # A reviewed result gives actual people; prefer exact declaration
+        # spelling only when it is among those independently confirmed.
+        changes=[]
+        for n,e in expected.items():
+            h=actual[n]
+            for k in ("trainer","jockey"):
+                variants=e[k+"_names"]
+                if h.get(k):continue
+                v=card[n].get(k)
+                accepted=v if v and any(I.metadata_equal(k,v,a) for a in variants) else variants[0]
+                h[k]=accepted;h.setdefault("person_evidence",{})[k]=urls
+                changes.append({"horse":h["horse"],"field":k,"accepted":accepted})
+        if changes:print("STAGE249_REVIEWED_PEOPLE_FILL",rid,changes,flush=True)
     return out
 
 
