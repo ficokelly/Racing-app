@@ -100,6 +100,37 @@ def atr_debut(h):
             if re.search(r"\b(?:racecourse debut|unraced|making (?:his|her) (?:racecourse )?debut|first racecourse start)\b",local,re.I) and not re.search(r"\b(?:stable|hurdling|chase|handicap|yard|seasonal|Flat|jumps) debut\b",local,re.I):
                 return [cu,u]
     return None
+def dated_scope(h,g,cardurls):
+    expected=g.get("expected")
+    if not expected or expected>=TARGET:return None
+    d=D.date.fromisoformat(expected)
+    # Only a precise dated record plus an explicit Rules-debut/zero-Rules
+    # statement supports an excluded start without earlier Rules activity.
+    dates=[d.strftime("%d%b%y"),d.strftime("%d %b %Y"),d.strftime("%d/%m/%Y"),d.isoformat()]
+    for cu in cardurls:
+        for name,u,a in links(get(cu),cu,r"/(?:profile/horse|horse|form/horse)/"):
+            if key(name)!=key(h["horse"]):continue
+            base=get(u)
+            if not explicit_pedigree(base,h):continue
+            profiles=[(u,base)]
+            for _,v,_ in links(base,u,r"/profile/horse/[^/]+/[^/]+/form/?$"):
+                if v!=u:
+                    sub=get(v)
+                    if sub is not None:profiles.append((v,sub))
+            for v,doc in profiles:
+                txt=doc.get_text(" ",strip=True)
+                stated=bool(re.search(r"\b(?:makes? (?:his |her )?(?:British or Irish |British and Irish )?rules debut|first start under rules|first run under rules|no previous runs under rules|under rules total\s+0\s+0)\b",txt,re.I))
+                if not stated:continue
+                for tr in doc.select("tr"):
+                    row=tr.get_text(" ",strip=True)
+                    if not any(x.lower() in row.lower() for x in dates):continue
+                    if re.search(r"\b(?:point.to.point|PTP|P2P)\b",row,re.I):
+                        cls="POINT_TO_POINT_EXCLUDED"
+                    elif re.search(r"\b(?:French Rules|France|\(FR\))\b",row,re.I) and re.search(r"\b(?:British|Irish|UK)\s+(?:and Irish\s+)?rules debut\b",txt,re.I):
+                        cls="FRENCH_FORM_EXCLUDED"
+                    else:continue
+                    return {**{k:h[k] for k in ("horse_id","horse","sire","dam")},"date":expected,"classification":cls,"verified_by":"provider_crosscheck","sources":list(dict.fromkeys([cu,u,v])),"earlier_rules_reviewed":True,"detail":"Exact pedigree and current declaration linked to profile; explicit dated excluded start and explicit Rules debut or zero Rules starts. Final canonical readback requires no earlier eligible run."}
+    return None
 def scope(active,work,previous):
     proof=[];holds=[]
     by={str(h["horse_id"]):h for h in active}
@@ -122,7 +153,10 @@ def scope(active,work,previous):
         if p and p.get("date")==g.get("expected") and all(key(p.get(k))==key(h.get(k)) for k in ("horse","sire","dam")) and p.get("earlier_rules_reviewed") is True and p.get("prior_date")==g.get("eligible_latest"):
             proof.append(p);continue
         if g["status"]!="POSSIBLE_DEBUT" or g.get("expected") or g.get("eligible_starts"):
-            holds.append({"horse":h["horse"],"status":g["status"],"reason":"No automatic exact dated scope or Rules-field proof"});continue
+            routed=dated_scope(h,g,cardurls)
+            if routed:proof.append(routed)
+            else:holds.append({"horse":h["horse"],"status":g["status"],"reason":"No automatic exact dated scope or Rules-field proof"})
+            continue
         found=[]
         for cu in cardurls:
             if found:break
