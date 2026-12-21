@@ -192,7 +192,7 @@ def reviewed_candidates(I,day,groups,candidates,now,errors,allow_remote=True):
     before admitting any changed candidate. Add absent race only on a second
     source exact match to the independently reviewed full field and SP list."""
     candidates=apply_official_amendments(I,day,groups,candidates,now)
-    doc=I.read(I.DATA/"stage249-sunday-results-review.json",{})
+    doc=I.read(I.DATA/("stage249-terminal-review-"+day+".json"),I.read(I.DATA/"stage249-sunday-results-review.json",{}))
     if doc.get("result_day")!=day:return candidates
     actions=[]
     updated=list(candidates)
