@@ -9,7 +9,7 @@ import re
 import sys
 import urllib.request
 import urllib.error
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, unquote
 from bs4 import BeautifulSoup
 from scripts import stage248_form_hpr as R, stage32_form_rebuild as F
 from scripts import stage248_incremental_results as J
@@ -176,13 +176,13 @@ def rate_evidence(spots,active,aliases,docs):
         for cu in dict.fromkeys(candidates):
             if "irishracing" not in cu:continue
             for n,u,a in links(get(cu),cu,r"/"+role+r"/"):
-                if person(n)==wanted:urls.add(u)
+                if person(n)==wanted or person(unquote(urlparse(u).path.rstrip("/").split("/")[-2]).replace("-"," ").replace("_"," "))==wanted:urls.add(u)
         observed=None;evidence=[];detail=""
         for u in sorted(urls):
             d=get(u)
             if d is None:continue
             h=d.select("h1")
-            if len(h)!=1 or person(re.sub(r"\s+(?:Trainer|Jockey|Form|Statistics)$","",h[0].get_text(" ",strip=True),flags=re.I))!=wanted:continue
+            if len(h)!=1 or person(re.sub(r"^(?:Trainer|Jockey)\s*[-–:]\s*","",re.sub(r"\s+(?:Trainer|Jockey|Form|Statistics)$","",h[0].get_text(" ",strip=True),flags=re.I),flags=re.I))!=wanted:continue
             found={};bad=False;dates=[]
             for n,v,a in links(d,u,r"/raceresults/"):
                 m=re.search(r"/raceresults/[A-Za-z]+-(\d{1,2})(?:st|nd|rd|th)-([A-Za-z]{3})-(\d{4})/([^/]+)/(\d{4})",v)
@@ -192,14 +192,27 @@ def rate_evidence(spots,active,aliases,docs):
                 if not n or not re.match(r"\d{1,2}[A-Za-z]{3}\d{2}\b",n):continue
                 dates.append(day)
                 if not START<=day<=END:continue
-                course=key(m.group(4))
+                course=key(unquote(m.group(4)))
+                # Explicit overseas venues are not UK/Irish Rules activity.
+                if course in {"meydan","shatin","happyvalley","jebelali","abudhabi","riyadh","doha","chantilly","auteuil","deauville","longchamp","pau","cagnessurmer","fontainebleau"}:continue
                 # Verify race is in independently matched dated UK/IE census.
                 candidates=[r for r in docs[day]["results"] if key(r["course"]).removesuffix("aw")==course.removesuffix("aw")]
                 if not candidates:bad=True;break
                 pos=re.search(r"\b(\d+)(?:st|nd|rd|th)\s+of\s+\d+\b",n,re.I)
-                terminal=re.search(r"\b(?:pulled up|fell|unseated|brought down|refused|ran out|PU|UR|F|BD|REF|RO)\b",n,re.I)
+                terminal=re.search(r"\b(?:pulled up|fell|unseated|brought down|refused|ran out)\b",n,re.I)
                 if re.search(r"\b(?:non-runner|non runner|NR)\b",n,re.I):continue
                 if not pos and not terminal:bad=True;break
+                # Confirm actual race time/runner for the dated result link; do not
+                # infer a start from a different result on the same day.
+                off=m.group(5)[:2]+":"+m.group(5)[2:]
+                exact=[]
+                for r in candidates:
+                    if F.off_key(r.get("off_dt") or r.get("race_time") or r.get("off"))!=off:continue
+                    pre=re.split(r"\b\d{1,2}-\d{1,2}\s*\[",n,maxsplit=1)[0]
+                    for h in r["runners"]:
+                        if J.outcome(h)[0]=="NR" or person(h.get(role))!=wanted:continue
+                        if re.search(r"(?<![A-Za-z0-9])"+re.escape(h["horse"])+r"(?![A-Za-z0-9])",pre,re.I):exact.append(h)
+                if len(exact)!=1 or (pos and J.outcome(exact[0])!=("FINISHED",int(pos.group(1)))) or (not pos and J.outcome(exact[0])[0] in ("FINISHED","UNKNOWN","NR")):bad=True;break
                 # One trainer may have multiple starters in the same race.
                 k=(v,n)
                 found[k]=(day,1 if pos and int(pos.group(1))==1 else 0)
