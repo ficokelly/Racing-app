@@ -142,6 +142,17 @@ def reviewed_people_rows(I,day,rid,declared,rows):
         changes=[]
         for n,e in expected.items():
             h=actual[n]
+            # Exact published SP can supersede only the two explicitly reviewed
+            # rounded representations, and only after full field identity/outcomes match.
+            review=e.get("sp_review")
+            if review:
+                purls=review.get("sources",[])
+                accepted=review.get("accepted")
+                old=h.get("sp")
+                if len({urlparse(u).hostname for u in purls if urlparse(u).scheme=="https"})>=2 and price(accepted) is not None and old not in (None,"") and any(I.metadata_equal("sp",old,v) for v in review["retained_values"]):
+                    h["sp"]=accepted
+                    h.setdefault("reviewed_sp_corrections",[]).append({"previous":old,"accepted":accepted,"sources":purls})
+                    changes.append({"horse":h["horse"],"field":"sp","previous":old,"accepted":accepted})
             for k in ("trainer","jockey"):
                 variants=e[k+"_names"]
                 if h.get(k):continue
