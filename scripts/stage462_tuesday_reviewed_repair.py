@@ -38,21 +38,25 @@ def existing_field(T, db, ref, h, hid, e):
             starters=[u for u in rows if T.V.st(u)[0]!="NR"]
             by={Identity.key(u[3]):u for u in starters}
             if key not in by:continue
-            seen.append({"race_id":rid,"reference":refs.get(rid,{}),"starters":{u[3]:list(T.V.st(u)) for u in starters},"focal":by[key]})
-            if len(by)!=len(starters) or set(by)!=set(wanted) or not T.eligible_ref(refs.get(rid)):continue
-            if Identity.key(race[3])!=Identity.key(e["discipline"]):continue
-            if any(T.V.st(u)!=wanted[n] for n,u in by.items() if n!=key):continue
             x=by[key]
-            if T.V.st(x) not in (wanted[key],("UNKNOWN",None)):continue
-            if Identity.conflict_value(x[3],h["horse"]):continue
-            if x[2] and str(x[2]).startswith("hrs_") and str(x[2])!=hid:continue
-            if x[17] and Identity.conflict_value(x[17],h["sire"]):continue
-            # Nonblank sire is essential unless a matching canonical ID already proves it.
-            if not x[17] and str(x[2])!=hid:continue
-            if x[18] and not any(Identity.key(x[18])==Identity.key(d) and not Identity.conflict_value(x[18],d) for d in e.get("dam_aliases",[e["dam"]])):continue
-            if not x[18] and str(x[2])!=hid:continue
-            if any(not u[9] or not u[10] for u in starters):continue
-            if not all(race[i] for i in (3,4,5,6)):continue
+            observation={"race_id":rid,"reference":refs.get(rid,{}),"starters":{u[3]:list(T.V.st(u)) for u in starters},"focal":x,"race_metadata":race,"missing_people":[{"horse":u[3],"trainer_missing":not bool(u[9]),"jockey_missing":not bool(u[10])} for u in starters if not u[9] or not u[10]],"reject_reasons":[]}
+            seen.append(observation)
+            reasons=observation["reject_reasons"]
+            if len(by)!=len(starters):reasons.append("DUPLICATE_STARTER_KEYS")
+            if set(by)!=set(wanted):reasons.append("STARTER_CENSUS_MISMATCH")
+            if not T.eligible_ref(refs.get(rid)):reasons.append("INELIGIBLE_RACE_REFERENCE")
+            if Identity.key(race[3])!=Identity.key(e["discipline"]):reasons.append("DISCIPLINE_MISMATCH")
+            if any(T.V.st(u)!=wanted[n] for n,u in by.items() if n!=key and n in wanted):reasons.append("OTHER_STARTER_OUTCOME_MISMATCH")
+            if T.V.st(x) not in (wanted[key],("UNKNOWN",None)):reasons.append("FOCAL_OUTCOME_MISMATCH")
+            if Identity.conflict_value(x[3],h["horse"]):reasons.append("FOCAL_NAME_CONFLICT")
+            if x[2] and str(x[2]).startswith("hrs_") and str(x[2])!=hid:reasons.append("FOCAL_CANONICAL_ID_CONFLICT")
+            if x[17] and Identity.conflict_value(x[17],h["sire"]):reasons.append("SIRE_CONFLICT")
+            if not x[17] and str(x[2])!=hid:reasons.append("SIRE_MISSING_WITHOUT_EXACT_ID")
+            if x[18] and not any(Identity.key(x[18])==Identity.key(d) and not Identity.conflict_value(x[18],d) for d in e.get("dam_aliases",[e["dam"]])):reasons.append("DAM_CONFLICT")
+            if not x[18] and str(x[2])!=hid:reasons.append("DAM_MISSING_WITHOUT_EXACT_ID")
+            if observation["missing_people"]:reasons.append("FIELD_TRAINER_OR_JOCKEY_MISSING")
+            if not all(race[i] for i in (3,4,5,6)):reasons.append("RACE_METADATA_MISSING")
+            if reasons:continue
             options.append((rid,x))
         if len(options)!=1:
             return {"horse":h["horse"],"state":"HOLD_NO_UNIQUE_VERIFIED_EXISTING_FIELD","matches":len(options),"observations":seen}
