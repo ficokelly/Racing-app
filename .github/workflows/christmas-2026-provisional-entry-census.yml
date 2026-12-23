@@ -1,0 +1,125 @@
+name: Christmas 2026 provisional entry census
+on:
+  push:
+    branches: [research/christmas-exact-trend-holdout-20261223]
+    paths: [.github/workflows/christmas-2026-provisional-entry-census.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Install public-card parser
+        run: python -m pip install --quiet requests beautifulsoup4
+      - name: Capture the ten scoped meeting-day pages; no production publication
+        run: |
+          cat > entry-sources.json <<'JSON'
+          {"cards":[{"date":"2026-12-26","meeting":"Kempton","expected_races":6,"url":"https://www.irishracing.com/racecards/Sat-26th-Dec-2026/Kempton"},{"date":"2026-12-27","meeting":"Kempton","expected_races":6,"url":"https://www.irishracing.com/racecards/Sun-27th-Dec-2026/Kempton"},{"date":"2026-12-26","meeting":"Leopardstown","expected_races":7,"url":"https://www.irishracing.com/racecards/Sat-26th-December-2026/Leopardstown"},{"date":"2026-12-27","meeting":"Leopardstown","expected_races":7,"url":"https://www.irishracing.com/racecards/Sun-27th-Dec-2026/Leopardstown"},{"date":"2026-12-28","meeting":"Leopardstown","expected_races":8,"url":"https://www.irishracing.com/racecards/Mon-28th-Dec-2026/Leopardstown"},{"date":"2026-12-29","meeting":"Leopardstown","expected_races":8,"url":"https://www.irishracing.com/racecards/Tue-29th-Dec-2026/Leopardstown"},{"date":"2026-12-26","meeting":"Limerick","expected_races":7,"url":"https://www.irishracing.com/racecards/Sat-26th-Dec-2026/Limerick"},{"date":"2026-12-27","meeting":"Limerick","expected_races":7,"url":"https://www.irishracing.com/racecards/Sun-27th-Dec-2026/Limerick"},{"date":"2026-12-28","meeting":"Limerick","expected_races":7,"url":"https://www.irishracing.com/racecards/Mon-28th-Dec-2026/Limerick"},{"date":"2026-12-29","meeting":"Limerick","expected_races":7,"url":"https://www.irishracing.com/racecards/Tue-29th-Dec-2026/Limerick"}]}
+          JSON
+          cat > intake.py <<'PY'
+          import csv,json,re,time,datetime as dt,collections as C
+          from pathlib import Path
+          from urllib.parse import urljoin,urlparse,unquote
+          from bs4 import BeautifulSoup
+          import requests
+          OUT=Path("early-intake");OUT.mkdir(exist_ok=True)
+          CARDS=json.loads(Path("entry-sources.json").read_text())
+          s=requests.Session()
+          s.headers.update({"User-Agent":"Christmas festival form research entry census/1.0 (read-only)"})
+          def norm(a):return re.sub(r"[^a-z0-9]+"," ",str(a or "").casefold()).strip()
+          def href(a):return urlparse(urljoin("https://www.irishracing.com",a.get("href") or "")).path
+          def entity(a,kind):
+              p=href(a)
+              m=re.fullmatch(r"/"+kind+r"/([^/]+)/(\d+)/?",p,re.I)
+              if not m:return None
+              return (m[2],a.get_text(" ",strip=True),unquote(m[1]))
+          def race_anchor(a,meeting,day):
+              path=href(a)
+              m=re.fullmatch(r"/racecards/([^/]+)/([^/]+)/(\d{3,4})/?",path,re.I)
+              if not m or norm(m[2])!=norm(meeting) or day[8:]+"th" not in m[1] or "2026" not in m[1]:return None
+              label=a.get_text(" ",strip=True)
+              if len(label)<8 or not re.search(r"hurd|h.dle|hdl|hdle|chase|s.cha|hcp sch|bumper|flat race|h.cap s|m.dn|maiden|novice|hunter",label,re.I):return None
+              return m[3].zfill(4),label,urljoin("https://www.irishracing.com",a.get("href"))
+          def row_for(a):
+              for p in list(a.parents)[:8]:
+                  if p.name in ("body","html","table","tbody"):break
+                  hs={entity(z,"horse")[0] for z in p.select("a[href]") if entity(z,"horse")}
+                  if len(hs)!=1:continue
+                  tr=[entity(z,"trainer") for z in p.select("a[href]") if entity(z,"trainer")]
+                  if p.name=="tr" or tr:return p
+              return None
+          def parse(body,card):
+              soup=BeautifulSoup(body,"html.parser")
+              hh=" ".join(x.get_text(" ",strip=True) for x in soup.select("h1"))
+              d=card["date"];c=card["meeting"]
+              if norm(c) not in norm(hh) or str(int(d[-2:]))+"th" not in norm(hh) or "2026" not in hh:
+                  raise ValueError(f"meeting/date heading mismatch: {hh[:180]}")
+              # Locate actual full-race title anchors in DOM order; no odds or result fields.
+              races={};rows={};current=None
+              for a in soup.select("a[href]"):
+                  rr=race_anchor(a,c,d)
+                  if rr:
+                      current=rr[0]
+                      races.setdefault(current,{"date":d,"meeting":c,"time":current[:2]+":"+current[2:],"race_name":rr[1],"race_url":rr[2],"entry_count":0})
+                      continue
+                  horse=entity(a,"horse")
+                  if not current or horse is None:continue
+                  hid,name,slug=horse
+                  if not name or len(name)>90 or re.search(r"^image|^silk",name,re.I):continue
+                  node=row_for(a)
+                  if node is None:continue
+                  trainers=[entity(z,"trainer") for z in node.select("a[href]") if entity(z,"trainer")]
+                  jockeys=[entity(z,"jockey") for z in node.select("a[href]") if entity(z,"jockey")]
+                  country=re.search(r"-(IRE|GB|FR|GER|USA|AUS|NZ|JPN|ITY|SPA|CZE|CAN|ARG|SAF|BRZ|URU|POL|BEL|SWE|DEN|NOR|SUI|AUT|HUN|NED)$",slug,re.I)
+                  # Prefer direct cell text, but leave missing ages/weights explicitly missing.
+                  cells=node.find_all("td",recursive=False) if node.name=="tr" else []
+                  age=weight=None
+                  for cell in cells:
+                      if a in cell.find_all("a"):
+                          after=cell.get_text(" ",strip=True)
+                          m=re.search(r"\b([2-9]|1[0-9])\s+([0-9]{1,2})\s*-\s*([0-9]{1,2})\b",after)
+                          if m and int(m[3])<=13:age=int(m[1]);weight=14*int(m[2])+int(m[3])
+                  k=(current,hid)
+                  rows[k]={"date":d,"meeting":c,"time":races[current]["time"],"race_name":races[current]["race_name"],"race_url":races[current]["race_url"],"source_horse_id":hid,"horse_name":name,"country":country[1].upper() if country else None,"horse_url":urljoin("https://www.irishracing.com",a.get("href")),"trainer":trainers[0][1] if trainers else None,"jockey":jockeys[0][1] if jockeys else None,"age":age,"weight_lbs":weight,"status":"PROVISIONAL_REQUIRES_DECLARATION_AND_FORM_MATCH"}
+              for k in rows:races[k[0]]["entry_count"]+=1
+              actual=[r for r in races.values() if r["entry_count"]]
+              return actual,list(rows.values())
+          allr=[];allrace=[];audits=[]
+          for card in CARDS["cards"]:
+              try:
+                  rsp=s.get(card["url"],timeout=35)
+                  if rsp.status_code!=200:
+                      raise ValueError(f"HTTP {rsp.status_code}")
+                  if urlparse(rsp.url).netloc not in ("www.irishracing.com","irishracing.com"):raise ValueError("unexpected source redirect")
+                  races,entries=parse(rsp.content,card)
+                  ok=len(races)==card["expected_races"] and all(z["entry_count"]>=2 for z in races)
+                  status="PROVISIONAL_CAPTURED_COUNTS_MATCH" if ok else "PARTIAL_NEEDS_REVIEW"
+                  audit={**card,"status":status,"races_captured":len(races),"entry_rows":len(entries),"source_status":rsp.status_code}
+                  allr.extend(entries);allrace.extend(races)
+              except Exception as e:
+                  audit={**card,"status":"SOURCE_OR_PARSE_UNAVAILABLE","races_captured":0,"entry_rows":0,"error":str(e)[:250]}
+              audits.append(audit);print("CARD",json.dumps(audit),flush=True);time.sleep(1.2)
+          counts=C.Counter(x["meeting"] for x in allr)
+          keys={(x["source_horse_id"]) for x in allr}
+          summary={"snapshot_utc":dt.datetime.now(dt.timezone.utc).isoformat(),"source":"IrishRacing","provisional":True,"expected_races":sum(x["expected_races"] for x in CARDS["cards"]),"races_captured":len(allrace),"entry_rows":len(allr),"unique_source_horse_ids":len(keys),"rows_per_meeting":dict(counts),"cards":audits,"trainer_known":sum(bool(x["trainer"]) for x in allr),"age_known":sum(x["age"] is not None for x in allr),"weight_known":sum(x["weight_lbs"] is not None for x in allr),"canonical_form_audited":False,"score_ready":False,"publication_changed":False,"ready_for_identity_review":len(allrace)==70 and all(a["status"]=="PROVISIONAL_CAPTURED_COUNTS_MATCH" for a in audits)}
+          (OUT/"summary.json").write_text(json.dumps(summary,indent=2)+"\n")
+          (OUT/"races.json").write_text(json.dumps(allrace,indent=2,ensure_ascii=False)+"\n")
+          cols=["date","meeting","time","race_name","race_url","source_horse_id","horse_name","country","horse_url","trainer","jockey","age","weight_lbs","status"]
+          with (OUT/"entries.csv").open("w",encoding="utf-8",newline="") as f:
+              w=csv.DictWriter(f,fieldnames=cols);w.writeheader();w.writerows(allr)
+          print("SUMMARY",json.dumps({k:v for k,v in summary.items() if k!="cards"}),flush=True)
+          
+          PY
+          python -m py_compile intake.py
+          python intake.py
+      - name: Upload source census and review flags
+        uses: actions/upload-artifact@v4
+        with:
+          name: christmas-2026-provisional-entry-census
+          path: |
+            early-intake/
+            entry-sources.json
+            intake.py
+          retention-days: 30
