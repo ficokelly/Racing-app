@@ -82,6 +82,9 @@ jobs:
           assert len(entries)==241 and len({x['irishracing_horse_id'] for x in entries})==241
           assert collections.Counter(e['meeting'] for e in entries)=={'Kempton':47,'Leopardstown':100,'Limerick':94}
           assert all(e['date']=='2026-12-26' and e['entry_status']=='provisional' for e in entries)
+          evidence={x['irishracing_horse_id']:x for x in csv.DictReader((root/'entries-2026-12-26-age-evidence.csv').open())}
+          assert set(evidence)=={e['irishracing_horse_id'] for e in entries}
+          assert all(evidence[e['irishracing_horse_id']]['meeting']==e['meeting'] for e in entries)
           def norm(s):
               return ''.join(x for x in unicodedata.normalize('NFKD',str(s or '').casefold()) if x.isascii() and x.isalnum())
           aliases={'ire':'IRE','irl':'IRE','ireland':'IRE','gb':'GB','gbr':'GB','uk':'GB','greatbritain':'GB','unitedkingdom':'GB','fr':'FR','fra':'FR','france':'FR','ger':'GER','deu':'GER','germany':'GER','usa':'USA','us':'USA','unitedstates':'USA'}
@@ -107,6 +110,18 @@ jobs:
           out=P(os.environ['AUDIT_PRIVATE'])/'audit'
           out.mkdir(mode=0o700)
           hits=collections.defaultdict(list)
+          country_diagnostics=collections.Counter()
+          known=set(aliases.values())
+          def country_evidence(name,raw):
+              field=country(raw)
+              suffix=re.search(r'\s*\(([A-Za-z]{2,3})\)\s*$',str(name or ''))
+              explicit=country(suffix[1]) if suffix else ''
+              explicit=explicit if explicit in known else ''
+              if field in known and explicit and field!=explicit:return '', 'FIELD_SUFFIX_CONFLICT'
+              if field in known:return field,'RECOGNIZED_FIELD'
+              if not field and explicit:return explicit,'EXPLICIT_NAME_SUFFIX'
+              if field:return '', 'UNRECOGNIZED_FIELD'
+              return '', 'COUNTRY_MISSING'
           with sqlite3.connect(db.resolve().as_uri()+'?mode=ro',uri=True) as conn:
               required={'horse_name','horse_country','horse_source_id','race_id','age'}
               assert required.issubset({r[1] for r in conn.execute('pragma table_info(historical_runs)')})
@@ -116,29 +131,37 @@ jobs:
               for name,c,id,n,first,last,ymin,ymax in conn.execute(query,(through,)):
                   k=key(name,c)
                   if k not in target:continue
-                  hits[k].append(dict(name=name,country=country(c),canonical_id=str(id or ''),runs=n,first=first,last=last,birth_min=ymin,birth_max=ymax))
+                  co,kind=country_evidence(name,c)
+                  country_diagnostics[kind]+=1
+                  hits[k].append(dict(name=name,country=co,country_evidence=kind,raw_country=str(c or ''),canonical_id=str(id or ''),runs=n,first=first,last=last,birth_min=ymin,birth_max=ymax))
           rows=[]
           for k,es in target.items():
               for e in es:
                   matches=hits.get(k,[])
                   c=country(e['breeding_country'])
-                  same=[m for m in matches if m['country']==c]
-                  unknown=[m for m in matches if not m['country']]
-                  ids={m['canonical_id'] for m in same if m['canonical_id']}
-                  cohort_min=[m['birth_min'] for m in same if m['birth_min'] is not None]
-                  cohort_max=[m['birth_max'] for m in same if m['birth_max'] is not None]
-                  if not matches:status='NO_BASELINE_NAME_MATCH_NEEDS_EXTERNAL_DEBUTANT_OR_GAP_CHECK'
-                  elif not same:status='NAME_FOUND_COUNTRY_UNCONFIRMED_OR_CONFLICT'
-                  elif len(ids)!=1 or unknown or any(not m['canonical_id'] for m in same):status='MULTIPLE_OR_INCOMPLETE_CANONICAL_IDENTITIES'
-                  elif cohort_min and cohort_max and max(cohort_max)-min(cohort_min)>1:status='AGE_COHORT_CONFLICT'
-                  else:status='ONE_NAME_COUNTRY_CANDIDATE_VERIFY_EXTERNAL_IDENTITY'
-                  rows.append(dict(**e,status=status,canonical_candidate_count=len(same),name_match_count=len(matches),candidate_history_runs=sum(m['runs'] for m in same),candidate_last_run=max((m['last'] for m in same),default=None),candidates=matches,post_baseline_reconcile_required=True))
+                  ev=evidence[e['irishracing_horse_id']]
+                  birth=2026-int(ev['card_age'])
+                  has_form=ev['displayed_form'] not in ('','-')
+                  age_match=[m for m in matches if m['birth_min']==m['birth_max']==birth]
+                  same=[m for m in age_match if m['country']==c]
+                  unknown=[m for m in age_match if not m['country'] and m['country_evidence']!='FIELD_SUFFIX_CONFLICT']
+                  compatible=same+unknown
+                  conflicting=[m for m in age_match if m not in compatible]
+                  unresolved_age=[m for m in matches if m['birth_min'] is None or m['birth_max'] is None or m['birth_min']!=m['birth_max']]
+                  ids={m['canonical_id'] for m in compatible if m['canonical_id']}
+                  if not matches:status='NO_BASELINE_NAME_MATCH_CARD_FORM_PRESENT' if has_form else 'NO_BASELINE_NAME_MATCH_CARD_FORM_BLANK_UNVERIFIED_DEBUTANT'
+                  elif not age_match:status='AGE_COHORT_UNVERIFIED_OR_CONFLICT'
+                  elif conflicting:status='EXPLICIT_COUNTRY_CONFLICT_REQUIRES_EXTERNAL_CHECK'
+                  elif unresolved_age or len(ids)!=1 or any(not m['canonical_id'] for m in compatible):status='MULTIPLE_OR_INCOMPLETE_CANONICAL_IDENTITIES'
+                  elif same and not unknown:status='NAME_COUNTRY_AGE_CANDIDATE_REQUIRES_EXTERNAL_CONFIRMATION'
+                  else:status='NAME_AGE_CANDIDATE_COUNTRY_UNAVAILABLE_REQUIRES_EXTERNAL_CONFIRMATION'
+                  rows.append(dict(**e,status=status,card_age=int(ev['card_age']),card_displayed_form=ev['displayed_form'],card_source=ev['source'],canonical_candidate_count=len(compatible),name_match_count=len(matches),candidate_history_runs=sum(m['runs'] for m in compatible),candidate_last_run=max((m['last'] for m in compatible),default=None),candidates=matches,post_baseline_reconcile_required=True))
           assert len(rows)==len(entries)
           with (out/'horse-identity-audit.jsonl').open('w') as f:
               for row in rows:f.write(json.dumps(row,ensure_ascii=False)+'\n')
           counts=collections.Counter(r['status'] for r in rows)
           per_meeting={m:dict(collections.Counter(r['status'] for r in rows if r['meeting']==m)) for m in sorted({r['meeting'] for r in rows})}
-          summary={'stage':'PROVISIONAL_CANONICAL_IDENTITY_SCREEN','target':'2026-12-26','canonical_version':manifest['version'],'canonical_through':through,'entries':len(rows),'races':len({(r['meeting'],r['off_time']) for r in rows}),'identity_screen_counts':dict(counts),'per_meeting':per_meeting,'requires_external_identity_and_post_baseline_audit':len(rows),'confirmed_complete_form':0,'score_ready':False,'publication_changed':False,'disclaimer':'Name+country candidates are not confirmed joins; unmatched is not proof of debutant. No career coverage claim until external identity, baseline coverage and subsequent starts are reconciled.'}
+          summary={'stage':'PROVISIONAL_CANONICAL_IDENTITY_AGE_COUNTRY_SCREEN','card_evidence_rows':len(evidence),'country_evidence_counts_for_matching_groups':dict(country_diagnostics),'card_form_present':sum(r['card_displayed_form'] not in ('','-') for r in rows),'target':'2026-12-26','canonical_version':manifest['version'],'canonical_through':through,'entries':len(rows),'races':len({(r['meeting'],r['off_time']) for r in rows}),'identity_screen_counts':dict(counts),'per_meeting':per_meeting,'requires_external_identity_and_post_baseline_audit':len(rows),'confirmed_complete_form':0,'score_ready':False,'publication_changed':False,'disclaimer':'Name+country+age and name+age candidates are not confirmed joins; missing country is not an explicit conflict; blank card form is not proof of debutant. No career coverage claim until external identity, baseline coverage and subsequent starts are reconciled.'}
           (out/'summary.json').write_text(json.dumps(summary,indent=2)+'\n')
           print('CHRISTMAS_IDENTITY_SCREEN',json.dumps(summary),flush=True)
           PY
