@@ -1,0 +1,139 @@
+name: Christmas 2026 V151 reconciliation (research only)
+on:
+  push:
+    branches: [research/christmas-exact-trend-holdout-20261223]
+    paths: [.github/workflows/christmas-2026-v151-recent-reconciliation.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  reconcile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore immutable source and independent results
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/v151"/{candidate,intake,private,out}
+          cd "$RUNNER_TEMP/v151"
+          restore() {
+            local run="$1" id="$2" digest="$3" dest="$4"
+            test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" --jq .conclusion)" = success
+            test "$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" --jq .workflow_run.id)" = "$run"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$dest.zip"
+            echo "$digest  $dest.zip" | sha256sum -c
+            unzip -q "$dest.zip" -d "$dest"
+          }
+          restore 51381995775 17685202610 a28d2408e76cb86894b83b313a6a497451bfc5efd6049ef1b61be1f725f00415 candidate
+          restore 51259692802 17632545943 2fcab15a40ec6f17a31fae1c221bfdc5deb3d15c98b387866b2561cd4fa367bf intake
+          test -n "$HISTORY_BACKUP_PASSPHRASE"
+          archive=$(find candidate -name recent-source-candidate.tar.gz.gpg -type f)
+          test -f "$archive"
+          printf '%s' "$HISTORY_BACKUP_PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --decrypt "$archive" > private/source.tar.gz
+          tar -xzf private/source.tar.gz -C private
+      - name: Cross-check 22 December result fields and hold earlier discrepancies
+        shell: bash
+        run: |
+          set -euo pipefail
+          pip -q install requests beautifulsoup4
+          python - <<'PY'
+          import collections as C, datetime as D, json, os, sqlite3
+          from pathlib import Path
+          from fractions import Fraction
+          from scripts import stage248_incremental_results as J
+          root=Path(os.environ["RUNNER_TEMP"])/"v151"
+          def unique(base,name):
+              hits=list((root/base).rglob(name))
+              assert len(hits)==1,(name,len(hits))
+              return hits[0]
+          def read(base,name):return json.loads(unique(base,name).read_text())
+          day="2026-12-22"
+          state=read("intake","checkpoint.json")
+          assert state["result_day"]==day and state["payload_sha256"]==J.digest(state["payload"])
+          groups=J.census(day,state["payload"]["declarations"],[],[])
+          assert len(groups)==23
+          def course(v):return J.course(v).removesuffix("aw")
+          assert dict(C.Counter(course(g[0]["course"]) for g in groups.values()))=={"lingfield":7,"sedgefield":7,"wolverhampton":9}
+          now=D.datetime.now(J.TZ)
+          accepted={}
+          def add(q):
+              matching=[rid for rid,g in groups.items() if J.validate(q,g,now) is None]
+              assert len(matching)==1,(q["course"],q["off_dt"],matching)
+              rid=matching[0]
+              if rid in accepted:assert J.signature(q)==J.signature(accepted[rid])
+              accepted[rid]=q
+          for q in read("intake","verified-results.json")["results"]: add(q)
+          assert len(accepted)==21
+          # Independently reviewed complete published fields; these records
+          # resolve the two fractional-SP presentation conflicts, not identity.
+          reviews=[
+            ("Lingfield","13:00","https://www.racingpost.com/results/31/lingfield/2026-12-22/933771/",[
+              ("In Limbo","11/8","Chris Honour","Jack Stenhouse"),("Just Forty","16/1","Michael Madgwick","Chad Bament"),("Iskar d'Airy","25/1","Jamie Moore & Josh Moore","Cian Murphy"),("The Bellhop","11/4","Jamie Moore & Josh Moore","Freddie Mitchell"),("Touquet","85/40","Nick Gifford","Benjamin Macey")],"Cuzco Du Mathan"),
+            ("Wolverhampton","16:30","https://www.racingpost.com/results/513/wolverhampton-aw/2026-12-22/933943/",[
+              ("Provencal","6/1","William Haggas","Cieren Fallon"),("Why Not Win","1/1","Charlie Johnston","Oliver Stammers"),("Sergei Breeze","85/40","Kathy Turner","Charlie Tucker"),("Mt Rushmore","100/1","D Donovan","George Wood"),("Mohave Desert","80/1","Ivan Furtado","Elle-May Croot"),("Zaffiro","7/2","George Boughey","Billy Loughnane"),("Last Man Standing","150/1","Philip Kirby","Aiden Brookes"),("Fridaysman","100/1","Philip Kirby","Cam Hardie"),("Micro Flame","300/1","John Butler","Luke Morris")],"Wild Rock")]
+          review_holds=[]
+          for co,clock,url,rows,nr in reviews:
+              matches=[(rid,g) for rid,g in groups.items() if course(g[0]["course"])==course(co) and J.moment(g[0]["race_time"]).strftime("%H:%M")==clock]
+              assert len(matches)==1
+              rid,g=matches[0]
+              q={"date":day,"course":g[0]["course"],"off_dt":g[0]["race_time"],"status":"final","runners":[{"horse":h,"position":i,"status":"ran","sp":sp,"trainer":t,"jockey":j} for i,(h,sp,t,j) in enumerate(rows,1)],"external_verification":{"source":"Racing Post independently reviewed published result","source_race_id":url,"full_field_confirmed":True}}
+              if J.horse(nr) in {J.horse(a["horse"]) for a in g}:q["runners"].append({"horse":nr,"position":None,"status":"NR"})
+              err=J.validate(q,g,now)
+              if err:review_holds.append({"race_id":rid,"reason":err,"source":url})
+              else:add(q)
+          db=sqlite3.connect("file:"+str(unique("private","recent-source.sqlite"))+"?mode=ro",uri=True)
+          db.row_factory=sqlite3.Row
+          assert db.execute("pragma integrity_check").fetchone()[0]=="ok"
+          assert db.execute("select count(*) from historical_runs").fetchone()[0]==1452
+          races=list(db.execute("select * from historical_races where race_date=?",(day,)))
+          assert len(races)==23
+          def normsp(v):
+              if v is None or v=="":return None
+              try:
+                  v=str(v).lower().strip()
+                  if v in ("evs","evens"):return 2.
+                  if "/" in v:return float(Fraction(v))+1
+                  return float(v)
+              except (ValueError,TypeError,ZeroDivisionError):return None
+          matched={};held=[];metadata=[];used=set()
+          for rid,q in accepted.items():
+              expected=J.signature(q)
+              options=[]
+              for race in races:
+                  if course(race["course"])!=course(q["course"]):continue
+                  raw=[dict(r) for r in db.execute("select * from historical_runs where race_id=?",(race["id"],))]
+                  mapped=[{"horse":h["horse_name"],"position":h["finish_pos"],"status":h["outcome"]} for h in raw]
+                  if J.signature({"runners":mapped})==expected:options.append((race["id"],raw))
+              if len(options)!=1 or options[0][0] in used:
+                  held.append({"race_id":rid,"reason":"NO_UNIQUE_EXACT_STARTER_OUTCOME_MATCH","matches":len(options)});continue
+              source_id,raw=options[0];used.add(source_id);matched[rid]=source_id
+              lookup={J.horse(h["horse_name"]):h for h in raw}
+              declared={J.horse(h["horse"]):h for h in groups[rid]}
+              for h in q["runners"]:
+                  if J.outcome(h)[0]=="NR":continue
+                  n=J.horse(h["horse"]);a=lookup[n];d=declared[n]
+                  for k in ("sire","dam"):
+                      if not a.get(k) or not d.get(k) or J.horse(a[k])!=J.horse(d[k]):metadata.append({"race_id":rid,"horse":h["horse"],"field":k,"candidate":a.get(k),"independent":d.get(k)})
+                  for k in ("trainer","jockey"):
+                      if not a.get(k) or not h.get(k) or not J.metadata_equal(k,a[k],h[k]):metadata.append({"race_id":rid,"horse":h["horse"],"field":k,"candidate":a.get(k),"independent":h.get(k)})
+                  sp1,sp2=normsp(a.get("sp_decimal")),normsp(h.get("sp"))
+                  if sp1 is None or sp2 is None or abs(sp1-sp2)>0.00001:metadata.append({"race_id":rid,"horse":h["horse"],"field":"sp","candidate":sp1,"independent":sp2})
+          overlap=read("candidate","overlap-audit.json")
+          evidence={"independent_results":accepted,"public_review_holds":review_holds,"exact_outcome_matches":matched,"unmatched":held,"metadata_review":metadata,"earlier_overlap":overlap}
+          (root/"private"/"reconciliation.json").write_text(json.dumps(evidence,indent=2,default=str))
+          summary={"source_version":151,"date":day,"declared_races":len(groups),"independently_verified_fields":len(accepted),"exact_candidate_outcome_matches":len(matched),"candidate_metadata_discrepancies":len(metadata),"metadata_by_field":dict(C.Counter(x["field"] for x in metadata)),"unmatched_candidate_fields":len(held),"public_review_holds":len(review_holds),"earlier_held_fields":21,"promotion_ready":False,"score_ready":False,"production_changed":False}
+          (root/"out"/"summary.json").write_text(json.dumps(summary,indent=2))
+          print(json.dumps(summary,indent=2))
+          PY
+          printf '%s' "$HISTORY_BACKUP_PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --symmetric --cipher-algo AES256 --output "$RUNNER_TEMP/v151/out/reconciliation.json.gpg" "$RUNNER_TEMP/v151/private/reconciliation.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: christmas-v151-reconciliation-research-only
+          path: ${{ runner.temp }}/v151/out/
+          retention-days: 30
