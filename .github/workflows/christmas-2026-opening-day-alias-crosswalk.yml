@@ -1,0 +1,155 @@
+name: Christmas 2026 opening day historical identity and course alias crosswalk
+on:
+  push:
+    branches: [research/christmas-exact-trend-holdout-20261223]
+    paths: [.github/workflows/christmas-2026-opening-day-alias-crosswalk.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  reconcile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set isolated temporary path
+        run: echo "PRIVATE=$RUNNER_TEMP/christmas-opening-alias-crosswalk" >> "$GITHUB_ENV"
+      - name: Restore exact verified V143-derived December 21 results checkpoint
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -m 700 "$PRIVATE" "$PRIVATE/sealed" "$PRIVATE/extract"
+          run=51046628955
+          aid=17542608617
+          digest=27c5812abc7ed0245649317ec446675a0be99e440568eba05921d8f5b9c0aa59
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .path==".github/workflows/chat-only-2026-12-22-recovery.yml"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$digest" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run and .name==("chat-only-tuesday-rate-candidate-"+($run|tostring))' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$PRIVATE/sealed/archive.zip"
+          echo "$digest  $PRIVATE/sealed/archive.zip" | sha256sum --check
+          unzip -q "$PRIVATE/sealed/archive.zip" -d "$PRIVATE/sealed"
+          rm "$PRIVATE/sealed/archive.zip"
+          (cd "$PRIVATE/sealed" && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$PRIVATE/gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          cat "$PRIVATE/sealed"/state.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$PRIVATE/extract"
+          python - <<'PY'
+          import json,os,sqlite3
+          from pathlib import Path
+          from scripts.canonical_history_source import read_pointer,sha
+          p=read_pointer(); root=Path(os.environ['PRIVATE']); sealed=root/'sealed'; ext=root/'extract'
+          a=json.loads((sealed/'summary.json').read_text())
+          assert a['canonical_baseline_through']==p['through']=='2026-12-17' and a['canonical_baseline_release']==p['baseline_release_id'] and a['source_version']==p['version']==143
+          assert a['historical_through']=='2026-12-21' and a['full_day_census_ready'] and a['field_holds']==0 and a['matched_fields']==a['external_census_fields']==461
+          assert a['production_changed'] is False and a['score_ready'] is False and a['independent_current_window_spot_checks']=='PENDING'
+          census=json.loads((sealed/'rates-census.json').read_text())
+          days={x['date']:x for x in census}
+          dates=['2026-12-18','2026-12-19','2026-12-20','2026-12-21']
+          assert all(d in days and days[d]['expected']==days[d]['matched'] and days[d]['matched']>0 for d in dates)
+          base=ext/'stage239-work/restored'
+          m=json.loads((base/'manifest.json').read_text())
+          assert m['source_version']==143 and m['canonical_baseline_release']==p['baseline_release_id'] and m['target']=='2026-12-22'
+          v=m['views']['shared']; db=base/'shared/candidate.sqlite';ref=base/'shared/candidate-reference.csv'
+          assert sha(db)==v['database_sha256'] and sha(ref)==v['reference_sha256']
+          with sqlite3.connect(db.resolve().as_uri()+'?mode=ro',uri=True) as c:
+              assert c.execute('pragma quick_check').fetchone()==('ok',)
+              assert c.execute('select max(race_date) from historical_races').fetchone()==('2026-12-21',)
+              assert c.execute('select count(*) from historical_races where race_date>=?',('2026-12-26',)).fetchone()==(0,)
+          (root/'verified-bridge.json').write_text(json.dumps({'canonical_version':143,'baseline_through':p['through'],'historical_through':'2026-12-21','source_run':51046628955,'source_artifact':17542608617,'verified_days':{d:days[d] for d in dates},'score_ready':False}))
+          print('VERIFIED_RECENT_BRIDGE', (root/'verified-bridge.json').read_text(),flush=True)
+          PY
+
+
+
+      - name: Restore prior proven audit records
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$PRIVATE/audit" "$PRIVATE/reconcile" "$PRIVATE/report"
+          restore() {
+            local run="$1" id="$2" digest="$3" dest="$4" file="$5"
+            test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" --jq .conclusion)" = success
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" | jq -e --arg sha "sha256:$digest" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$dest/archive.zip"
+            echo "$digest  $dest/archive.zip" | sha256sum -c
+            unzip -q "$dest/archive.zip" -d "$dest"
+            (cd "$dest" && sha256sum --check --strict SHA256SUMS)
+            gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$dest/$file.json.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE" > "$dest/$file.json"
+          }
+          restore 51405564513 17694655519 912699b932496ff0e26873ddb1520500de9e08b1a7b80e97a37436cc3ba704c9 "$PRIVATE/audit" start-review
+          restore 51439295659 17708720943 96c98e98391a4321fb877663cc2e8607a5308e0b1af7725cb3c7109a1a278120 "$PRIVATE/reconcile" targeted-review
+      - name: Crosswalk aliases to original matched record keys
+        run: |
+          set -euo pipefail
+          umask 077
+          python - <<'PY'
+          import collections as C,json,os,re,sqlite3
+          from pathlib import Path
+          from scripts import horse_identity_policy as H
+          root=Path(os.environ["PRIVATE"])
+          src=Path("research/christmas-2026-prospective")
+          old=json.loads((root/"audit/start-review.json").read_text())
+          reviews={str(r["horse_id"]):r for r in old}
+          latest=json.loads((root/"reconcile/targeted-review.json").read_text())
+          profiles={str(x["id"]):x for x in json.loads((src/"opening-day-external-profile-evidence-20261223.json").read_text())["exact_id_profiles"]}
+          db=root/"extract/stage239-work/restored/shared/candidate.sqlite"
+          def norm(s):
+              s=str(s).lower()
+              s=re.sub(r"\b(?:aw|a/w|gb|ire|irl|uk|br|polytrack|turf|all weather)\b","",s)
+              return re.sub(r"[^a-z]","",s)
+          def eq(a,b):
+              a,b=norm(a),norm(b)
+              aliases={"chelmsfordcity":"chelmsford","newmarketjuly":"newmarket","newmarketrowley":"newmarket","newmarketrowleymile":"newmarket","royalascot":"ascot","epsomdowns":"epsom","dundalkstadium":"dundalk"}
+              return aliases.get(a,a)==aliases.get(b,b)
+          out=[]; pairs=C.Counter()
+          with sqlite3.connect(db.resolve().as_uri()+'?mode=ro',uri=True) as c:
+              c.row_factory=sqlite3.Row
+              print("SCHEMA_RUN_COLUMNS",json.dumps([r[1] for r in c.execute("pragma table_info(historical_runs)")]),flush=True)
+              print("SCHEMA_RACE_COLUMNS",json.dumps([r[1] for r in c.execute("pragma table_info(historical_races)")]),flush=True)
+              for item in latest:
+                  x=item["external"];orig=item["status"];status=orig
+                  candidates=item["canonical_candidates"]
+                  prior=[a for a in reviews[x["horse_id"]]["review"] if a["external"]["date"]==x["date"] and a["external"]["course"]==x["course_code"]]
+                  prior_matches=[r for a in prior for r in a["candidate_matches"]]
+                  if orig=="ABSENT_CANONICAL_START_REPAIR_REQUIRED":
+                      prior_equal=[r for r in prior_matches if r["result"]==x["verified_result"]]
+                      if len(prior_equal)==1:
+                          r=prior_equal[0]
+                          pairs[(r["course"],x["venue"])]+=1
+                          status="ORIGINAL_KEY_DATE_OUTCOME_VENUE_AGREE" if eq(r["course"],x["venue"]) else "ORIGINAL_KEY_COURSE_ALIAS_REVIEW"
+                      elif prior_matches:status="ORIGINAL_KEY_OUTCOME_OR_IDENTITY_REVIEW"
+                      else:
+                          p=profiles[x["horse_id"]]
+                          witness={"horse":p["horse"]+" ("+p["country"]+")","sire":p["sire"],"dam":p["dam"]}
+                          day=c.execute("select u.*,r.race_date,r.course,r.race_type,r.surface from historical_runs u join historical_races r on r.id=u.race_id where r.race_date=?",(x["date"],)).fetchall()
+                          candidates=[]
+                          for raw in day:
+                              rr=dict(raw)
+                              if H.split(rr["horse_name"])[0]!=H.key(p["horse"]):continue
+                              rr["horse"]=rr["horse_name"]
+                              candidates.append({"race_id":rr["race_id"],"runner_key":rr["runner_key"],"course":rr["course"],"race_type":rr["race_type"],"exact_pedigree":H.exact(witness,rr),"same_normalized_course":eq(rr["course"],x["venue"])})
+                          status="SAME_DAY_NAME_CANDIDATE_REVIEW" if candidates else "GENUINE_MISSING_DATE_NAME_CANDIDATE"
+                  out.append({"external":x,"prior_status":orig,"status":status,"original_keys":prior_matches,"canonical_candidates":candidates})
+          summary={"stage":"ORIGINAL_MATCH_KEY_ALIAS_CROSSWALK","source_rows":len(out),"statuses":dict(C.Counter(x["status"] for x in out)),"alias_pairs":[{"canonical":a,"external":b,"count":n} for (a,b),n in pairs.items()],"confirmed_complete_form":0,"score_ready":False,"production_changed":False,"note":"No insertions or edits; original exact pedigree/date/outcome keys retained. Course alias differences and identity/official result amendments remain held until resolved."}
+          (root/"report/summary.json").write_text(json.dumps(summary,indent=2))
+          (root/"alias-review.json").write_text(json.dumps(out,indent=2))
+          print("ALIAS_SUMMARY",json.dumps(summary),flush=True)
+          for r in out:
+              if r["status"] in {"GENUINE_MISSING_DATE_NAME_CANDIDATE","SAME_DAY_NAME_CANDIDATE_REVIEW","ORIGINAL_KEY_COURSE_ALIAS_REVIEW","ORIGINAL_KEY_OUTCOME_OR_IDENTITY_REVIEW","EXISTING_ROW_IDENTITY_REVIEW","EXACT_ID_OFFICIAL_RESULT_CORRECTION_REQUIRED"}:
+                  x=r["external"];print("PENDING",json.dumps({"horse":x["horse"],"date":x["date"],"venue":x["venue"],"status":r["status"],"result_url":x["result_url"],"verified_result":x["verified_result"]}),flush=True)
+          PY
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 --output "$PRIVATE/report/alias-review.json.gpg" "$PRIVATE/alias-review.json" 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          (cd "$PRIVATE/report" && sha256sum summary.json alias-review.json.gpg > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: christmas-2026-opening-day-course-alias-crosswalk
+          path: ${{ runner.temp }}/christmas-opening-alias-crosswalk/report/
+          retention-days: 30
+      - name: Clean private history
+        if: always()
+        run: rm -rf "$PRIVATE"
