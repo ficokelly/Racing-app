@@ -1,0 +1,97 @@
+name: Christmas 2026 opening day targeted form gap and course triage
+on:
+  push:
+    branches: [research/christmas-exact-trend-holdout-20261223]
+    paths: [.github/workflows/christmas-2026-opening-day-gap-triage.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  reconcile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set isolated temporary path
+        run: echo "PRIVATE=$RUNNER_TEMP/christmas-opening-gap-triage" >> "$GITHUB_ENV"
+
+      - name: Restore verified dated audit
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -m 700 "$PRIVATE" "$PRIVATE/report" "$PRIVATE/audit"
+          run=51405564513
+          id=17694655519
+          digest=912699b932496ff0e26873ddb1520500de9e08b1a7b80e97a37436cc3ba704c9
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" --jq .conclusion)" = success
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" | jq -e --arg sha "sha256:$digest" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$PRIVATE/audit/archive.zip"
+          echo "$digest  $PRIVATE/audit/archive.zip" | sha256sum -c
+          unzip -q "$PRIVATE/audit/archive.zip" -d "$PRIVATE/audit"
+          (cd "$PRIVATE/audit" && sha256sum --check --strict SHA256SUMS)
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$PRIVATE/audit/start-review.json.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE" > "$PRIVATE/audit/review.json"
+      - name: Isolate targeted discrepancies
+        run: |
+          set -euo pipefail
+          umask 077
+          python - <<'PY'
+          import collections as C,json,os,re
+          from pathlib import Path
+          root=Path(os.environ["PRIVATE"])
+          src=Path("research/christmas-2026-prospective")
+          data=json.loads((root/"audit/review.json").read_text())
+          p=json.loads((src/"opening-day-external-profile-evidence-20261223.json").read_text())
+          profiles={str(x["id"]):x for x in p["exact_id_profiles"]}
+          # Course-directory names, not proof of the abbreviation's identity.
+          venues="""Ballinrobe|Bellewstown|Clonmel|Cork|Curragh|Down Royal|Downpatrick|Dundalk|Fairyhouse|Galway|Gowran Park|Kilbeggan|Killarney|Laytown|Leopardstown|Limerick|Listowel|Naas|Navan|Punchestown|Roscommon|Sligo|Thurles|Tipperary|Tramore|Wexford|Aintree|Ascot|Ayr|Bangor-on-Dee|Bath|Beverley|Brighton|Carlisle|Cartmel|Catterick|Chelmsford City|Cheltenham|Chepstow|Chester|Doncaster|Epsom|Exeter|Fakenham|Ffos Las|Folkestone|Fontwell|Goodwood|Hamilton|Haydock|Hereford|Hexham|Huntingdon|Kelso|Kempton|Leicester|Lingfield|Ludlow|Market Rasen|Musselburgh|Newbury|Newcastle|Newmarket|Newton Abbot|Nottingham|Perth|Plumpton|Pontefract|Redcar|Ripon|Salisbury|Sandown|Sedgefield|Southwell|Stratford|Taunton|Thirsk|Towcester|Uttoxeter|Warwick|Wetherby|Wincanton|Windsor|Wolverhampton|Worcester|Yarmouth|York""".split("|")
+          def norm(s):return re.sub(r"[^a-z]","",str(s).lower())
+          def options(code):return [v for v in venues if norm(v).startswith(norm(code))]
+          def course_agrees(c,v):
+              n=norm(c);w=norm(v)
+              return n==w or n in {w+"aw",w+"gb",w+"ire",w+"uk",w+"br"} or (w=="chelmsfordcity" and n=="chelmsford") or (w=="gowranpark" and n=="gowran") or (w=="bangorondee" and n=="bangor")
+          findings=C.Counter(); by=C.defaultdict(C.Counter); queues=[]; public=[]
+          for horse in data:
+              hid=str(horse["horse_id"]); profile=profiles.get(hid)
+              if not profile:
+                  findings["IDENTITY_PENDING"]+=1
+                  continue
+              for x in horse["review"]:
+                  e=x["external"];candidates=options(e["course"])
+                  same=[r for r in x["candidate_matches"] if r["result"]==e["result"] and e["result"] is not None]
+                  if x["status"]=="DATE_OUTCOME_AGREE_COURSE_UNVERIFIED":
+                      matching=[v for v in candidates if course_agrees(same[0]["course"],v)]
+                      if len(candidates)==1 and len(matching)==1:status="UNIQUE_UK_IE_PREFIX_CORROBORATION"
+                      elif len(matching)==1:status="AMBIGUOUS_PREFIX_CANONICAL_COURSE_PLAUSIBLE"
+                      else:status="COURSE_CODE_OR_CANONICAL_VENUE_REVIEW"
+                  elif not candidates:status="NO_UK_IE_PREFIX_SCOPE_REVIEW"
+                  elif x["status"]=="DATE_PRESENT_OUTCOME_UNRESOLVED":status="OUTCOME_DISCREPANCY"
+                  else:status="POTENTIAL_MISSING_UK_IE_START"
+                  findings[status]+=1;by[horse["meeting"]][status]+=1
+                  if status not in {"UNIQUE_UK_IE_PREFIX_CORROBORATION","AMBIGUOUS_PREFIX_CANONICAL_COURSE_PLAUSIBLE"}:
+                      row={"id":hid,"horse":profile["horse"],"source_url":profile["source_url"],"date":e["date"],"course_code":e["course"],"external_result":e["result"],"status":status,"uk_ie_venue_candidates":candidates}
+                      public.append(row)
+                      queues.append({**row,"candidate_matches":x["candidate_matches"]})
+              for r in horse["unmatched_canonical"]:
+                  queues.append({"id":hid,"status":"UNMATCHED_CANONICAL_START","canonical":r})
+          summary={"stage":"PROVISIONAL_TARGETED_GAP_TRIAGE","findings":dict(findings),"per_meeting":{m:dict(c) for m,c in by.items()},"external_review_queue":len(public),"private_queue_rows":len(queues),"confirmed_complete_form":0,"score_ready":False,"production_changed":False,"note":"Course prefix matching is corroboration only, not verified scope. Foreign races, ambiguous courses, duplicates, debutants and missing feature metadata remain under review."}
+          (root/"report/summary.json").write_text(json.dumps(summary,indent=2))
+          (root/"gap-queue.json").write_text(json.dumps(queues,indent=2))
+          print("TRIAGE_SUMMARY",json.dumps(summary),flush=True)
+          for x in public:print("EXTERNAL_REVIEW",json.dumps(x,ensure_ascii=False),flush=True)
+          PY
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 --output "$PRIVATE/report/gap-queue.json.gpg" "$PRIVATE/gap-queue.json" 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          (cd "$PRIVATE/report" && sha256sum summary.json gap-queue.json.gpg > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: christmas-2026-opening-day-targeted-gap-triage
+          path: ${{ runner.temp }}/christmas-opening-gap-triage/report/
+          retention-days: 30
+      - name: Clean private history
+        if: always()
+        run: rm -rf "$PRIVATE"
