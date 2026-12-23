@@ -1,0 +1,72 @@
+name: Christmas meeting historical readback
+on:
+  push:
+    branches: ['research/christmas-meeting-readback-20261223']
+    paths: ['.github/workflows/christmas-meeting-readback.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: christmas-meeting-readback
+  cancel-in-progress: false
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore verified original settlement and taxonomy
+        run: |
+          set -euo pipefail
+          mkdir -p stage340-input stage340-output
+          export GNUPGHOME="$RUNNER_TEMP/stage340-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          restore() {
+            local label="$1" aid="$2" run="$3" sha="$4" d="stage340-input/$1"
+            mkdir -p "$d/private"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+            curl --fail --location --show-error --retry 2 --header "Authorization: Bearer $GH_TOKEN" --header "Accept: application/vnd.github+json" --output "$d/archive.zip" "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+            echo "$sha  $d/archive.zip" | sha256sum --check
+            unzip -q "$d/archive.zip" -d "$d"
+            rm "$d/archive.zip"
+            (cd "$d" && sha256sum --check --strict SHA256SUMS)
+            gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$d/state.tar.gz.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$d/private"
+          }
+          restore settlement 16555248236 48846207276 0c83bb0e07feba68dbf6df543fd448ebd583d2ccc83604a85db06bb537e575af
+          restore taxonomy 16543067855 48822389261 2899ad0da3a1810ec0d3eca41763a64028d546ecf2cb895887811dcd7768d750
+      - name: Read settlement by meeting and year
+        run: |
+          python - <<'PY'
+          import json, pathlib as P, collections as C, math, hashlib
+          root=P.Path("stage340-input")
+          def read(p): return json.loads(P.Path(p).read_text())
+          for d in root.iterdir():
+              r=read(d/("report.json" if (d/"report.json").is_file() else "receipt.json"))
+              assert {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in (d/"private").iterdir()}==r["files"]
+          tax=read(root/"taxonomy/private/canonical-race-types.json")
+          rows=read(root/"settlement/private/settled-selections.json")
+          ix={(r["model"],r["race_id"],r["rank"]):r for r in rows}
+          routes_v2={k:v["model"] for k,v in read("data/december-balanced-route-registry.json")["routes"].items()}
+          routes_old={"CHASE_BEGINNERS_CHASE":"D2:D2_ENHANCED_DISCIPLINE","CHASE_OPEN_HANDICAP":"STAGE99_E_BALANCED_NH_REPLAY","CHASE_RATED_NOVICE":"D2_ENHANCED_BOTH_DISCIPLINE","HURDLE_JUVENILE_HURDLE":"D2_ENHANCED_RANK2_SUBTYPE","HURDLE_MAIDEN":"STAGE148_B2_NATIVE_A_FEATURE_REPLAY","HURDLE_JUVENILE_MAIDEN_HURDLE":"STAGE148_B2_NATIVE_A_FEATURE_REPLAY","CHASE_NOVICE_HANDICAP":"D2_STAGE52_TRENDS_BOTH_DISCIPLINE","HURDLE_NOVICE":"LEGACY_A_NATIVE_HISTORICAL","HURDLE_OPEN_HANDICAP":"STAGE35:STAGE35_FROZEN_HIERARCHICAL","HURDLE_NOVICE_HANDICAP":"D2_STAGE52_TRENDS_BOTH_DISCIPLINE","AW_OPEN_HANDICAP":"LEGACY_A_NATIVE_HISTORICAL","AW_NOVICE":"LEGACY_C_V2_NATIVE_HISTORICAL","NH_FLAT_BUMPER_OPEN":"ABC:STAGE30_C-021-gap14","AW_CLASSIFIED_STAKES":"LEGACY_A_NATIVE_HISTORICAL","AW_MAIDEN":"LEGACY_A_NATIVE_HISTORICAL"}
+          print("YEARS", sorted({t["date"][:4] for t in tax.values()}))
+          for course, end in [("leopardstown",29),("kempton",27)]:
+              target={rid:t for rid,t in tax.items() if course in str(t["course"]).lower() and t["date"][5:7]=="12" and 26<=int(t["date"][8:10])<=end and t["canonical_discipline"].upper() in ("JUMPS","NH","HURDLE","CHASE","NH_FLAT")}
+              print("MEETING_TARGET",course,len(target),C.Counter(t["date"] for t in target.values()))
+              for version,routes in [("approved",routes_old),("balanced_v2",routes_v2)]:
+                  groups=C.defaultdict(list);missing=C.defaultdict(list)
+                  for rid,t in target.items():
+                      cat=t["canonical_type"]; model=routes.get(cat);r=ix.get((model,rid,1))
+                      year=t["date"][:4]
+                      if r is None: missing[year].append(cat);continue
+                      for y in (year,"ALL"): groups[y].append(r)
+                  for y,z in sorted(groups.items()):
+                      n=len(z);w=sum(int(r["win"]) for r in z);p=math.fsum(float(r["pnl"]) for r in z)
+                      print("XMAS_RESULT",json.dumps(dict(course=course,version=version,year=y,n=n,wins=w,sr=100*w/n,roi=100*p/n,profit=p,missing=len(missing[y]) if y!="ALL" else sum(map(len,missing.values())))))
+                  print("MISSING",course,version,dict(missing))
+          PY
