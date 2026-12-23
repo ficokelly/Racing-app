@@ -6,6 +6,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 jobs:
   audit:
     runs-on: ubuntu-latest
@@ -22,7 +23,51 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          python scripts/canonical_history_source.py "$AUDIT_PRIVATE" 2026-12-26
+          # Previously verified immutable V143 candidate artifact, now checked byte-for-byte against the approved pointer.
+          export GNUPGHOME="$RUNNER_TEMP/christmas-canonical-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          mkdir -m 700 "$AUDIT_PRIVATE"
+          mkdir -m 700 "$AUDIT_PRIVATE/sealed" "$AUDIT_PRIVATE/shared"
+          run=50287212367
+          aid=17223885213
+          digest=01e13b1f18c369cca4b781e2eaa348fa34fafc1dd342617b03667767192052cc
+          python - <<'PY'
+          from scripts.canonical_history_source import read_pointer
+          p=read_pointer()
+          assert p['version']==143 and p['through']=='2026-12-17'
+          assert p['candidate_run']==50287212367 and p['candidate_artifact']==17223885213
+          PY
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$digest" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+          d="$AUDIT_PRIVATE/sealed"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$d/archive.zip"
+          echo "$digest  $d/archive.zip" | sha256sum --check
+          unzip -q "$d/archive.zip" -d "$d"
+          rm "$d/archive.zip"
+          (cd "$d" && sha256sum --check --strict SHA256SUMS)
+          mkdir -m 700 "$AUDIT_PRIVATE/extracted"
+          cat "$d"/candidate.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$AUDIT_PRIVATE/extracted"
+          (cd "$AUDIT_PRIVATE/extracted" && sha256sum --check --strict SHA256SUMS)
+          python - <<'PY'
+          import json,os,sqlite3,shutil
+          from pathlib import Path
+          from scripts.canonical_history_source import read_pointer,sha
+          p=read_pointer(); root=Path(os.environ['AUDIT_PRIVATE']); ext=root/'extracted'
+          a=json.loads((ext/'acceptance-summary.json').read_text())
+          assert a['status']=='V143_INTEGRITY_PASSED_SHADOW_SCORING_REQUIRED' and a['promotion_ready'] is False
+          assert a['shadow_frozen_rates_reuse_allowed'] and a['rate_inputs_unchanged'] and not any(a['invariants'].values())
+          db=ext/'candidate.sqlite'; ref=ext/'candidate-reference.csv'
+          assert sha(db)==a['candidate_db_sha256']==p['database_sha256']
+          assert sha(ref)==a['reference_sha256']==p['reference_sha256']
+          with sqlite3.connect(db.resolve().as_uri()+'?mode=ro',uri=True) as conn:
+              assert conn.execute('pragma quick_check').fetchone()==('ok',)
+              assert conn.execute('select max(race_date) from historical_races').fetchone()==(p['through'],)
+          shutil.move(db,root/'shared/candidate.sqlite')
+          shutil.move(ref,root/'shared/candidate-reference.csv')
+          (root/'canonical-baseline-manifest.json').write_text(json.dumps({'version':p['version'],'through':p['through'],'database_sha256':p['database_sha256'],'reference_sha256':p['reference_sha256'],'source_artifact':p['candidate_artifact'],'source_run':p['candidate_run'],'score_ready':False,'source':'existing verified candidate artifact, exact same approved master hashes'}))
+          print('CANONICAL_MASTER_VERIFIED',json.dumps({'version':p['version'],'through':p['through'],'source_artifact':p['candidate_artifact'],'score_ready':False}),flush=True)
+          PY
+          rm -rf "$AUDIT_PRIVATE/sealed" "$AUDIT_PRIVATE/extracted" "$GNUPGHOME"
       - name: Reconcile provisional identities against read-only canonical baseline
         env:
           AUDIT_PRIVATE: ${{ runner.temp }}/christmas-26-private
