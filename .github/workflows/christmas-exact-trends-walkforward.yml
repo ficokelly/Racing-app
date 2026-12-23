@@ -1,0 +1,302 @@
+name: Christmas exact-race trends chronological holdout
+on:
+  push:
+    branches: ['research/christmas-exact-trend-holdout-20261223']
+    paths: ['.github/workflows/christmas-exact-trends-walkforward.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: christmas-exact-walkforward
+  cancel-in-progress: true
+jobs:
+  simulation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - name: Restore original data and blinded identity inventory
+        run: |
+          set -euo pipefail
+          mkdir db identity out
+          gh run download 43089770857 --repo "$GITHUB_REPOSITORY" --name stage2-historical-staging-database --dir db
+          gh run download 51334094083 --repo "$GITHUB_REPOSITORY" --name christmas-blinded-identity-inventory --dir identity
+          test -s db/historical_ukie_staging.sqlite
+          test -s identity/blinded-identity-inventory.csv
+      - name: Freeze scoring specification before holdout settlement
+        run: |
+          cat > experiment.py <<'PY'
+          import collections as C, csv, datetime as dt, hashlib, json, math, pathlib as P, re, sqlite3, sys
+          DB=P.Path("db/historical_ukie_staging.sqlite")
+          OUT=P.Path("out"); OUT.mkdir(exist_ok=True)
+          META=list(csv.DictReader(open("identity/blinded-identity-inventory.csv",encoding="utf-8-sig")))
+          def num(v):
+              try:
+                  x=float(v)
+                  return x if math.isfinite(x) and x>0 else None
+              except (TypeError,ValueError):return None
+          def normal(s):return re.sub(r"[^a-z0-9]+"," ",str(s or "").lower()).strip()
+          def dist(s):
+              s=str(s).lower()
+              if '½' in s:s=s.replace('½','.5')
+              m=re.search(r"(\d+(?:\.\d+)?)m",s);f=re.search(r"(\d+(?:\.\d+)?)f",s)
+              return (8*float(m[1]) if m else 0)+(float(f[1]) if f else 0)
+          def identity(r):
+              n=normal(r["race_name"]); t=normal(r["race_type"]); d=dist(r["distance"]);day=int(r["date"][-2:]);c=r["meeting"]; y=int(r["date"][:4])
+              def named(s,regime="standard"):return c+"|"+s+"|"+regime,"NAMED_LINEAGE"
+              def slot(s):return c+"|"+str(day)+"|"+s,"CONDITIONS_CANDIDATE"
+              h="handicap" in n; nv="novice" in n; maiden="maiden" in n; juv="juvenile" in n
+              flat="flat" in t or "flat race" in n
+              if c=="Kempton":
+                  if "king george" in n:return named("King George VI Chase")
+                  if "christmas hurdle" in n:return named("Christmas Hurdle")
+                  if "kauto star" in n or "feltham" in n:return named("Kauto Star/Feltham Novice Chase")
+                  if "wayward lad" in n:return named("Wayward Lad Novice Chase")
+                  if "desert orchid" in n:return named("Desert Orchid Chase","limited handicap" if h or y>=2023 else "weight for age")
+                  if "long walk" in n:return None,"TRANSFERRED_OTHER_EVENT"
+                  if day==26 and t=="chase" and nv and h:return slot("novice handicap chase ~2m4f")
+                  if day==26 and t=="hurdle" and maiden:return slot("maiden hurdle ~2m")
+                  if day==26 and t=="hurdle" and nv and not h:return slot("novice hurdle ~2m")
+                  if day==26 and t=="hurdle" and h and 19<=d<=22:return slot("handicap hurdle ~2m5f")
+                  if day==27 and t=="chase" and h and 23<=d<=25:return slot("handicap chase ~3m")
+                  if day==27 and t=="hurdle" and juv:return slot("juvenile hurdle ~2m")
+                  if day==27 and t=="hurdle" and h and "mares" in n:return slot("mares handicap hurdle ~3m")
+                  if day==27 and t=="hurdle" and h and 15<=d<=17:return slot("handicap hurdle ~2m")
+              else:
+                  if t=="chase" and nv and d>=23 and ("fort leney" in n or "long distance novice" in n or "neville hotels" in n or "topaz" in n):return named("Fort Leney Long Distance Novice Chase")
+                  if t=="chase" and nv and 15<=d<=18 and day==26 and "racing post" in n:return named("Racing Post Novice Chase")
+                  if day==27 and t=="chase" and 15<=d<=18 and ("dial a bet" in n or "rewards club" in n or "reward club" in n):return named("Paddy's Rewards Club/Dial-a-Bet Chase")
+                  if "future champions" in n and t=="hurdle":return named("Future Champions Novice Hurdle")
+                  if day==27 and t=="chase" and h and d>=23 and "paddy power" in n:return named("Paddy Power Handicap Chase")
+                  if day==28 and t=="chase" and d>=23 and ("lexus" in n or "savills" in n or "christmas chase" in n):return named("Savills/Lexus Chase")
+                  if day==28 and t=="hurdle" and d>=22 and ("christmas hurdle" in n or "savills hurdle" in n):return named("Leopardstown Christmas Hurdle")
+                  if "pertemps" in n and t=="hurdle":return named("Pertemps Qualifier")
+                  if day==29 and t=="hurdle" and 15<=d<=17 and any(z in n for z in ("december hurdle","matheson hurdle","ryanair hurdle","istabraq","neville hotels hurdle")):return named("December/Matheson/Ryanair Hurdle")
+                  if day==26 and maiden and t=="hurdle":
+                      if "thornton" in n:return named("Thorntons Recycling Maiden Hurdle")
+                      if "4yo" in n or "4 yo" in n or "tri equestrian" in n:return slot("4yo maiden hurdle ~2m")
+                      # The other maiden is a distinct slot; only include where unique (two unanchored races => ambiguous).
+                      return slot("4yo maiden hurdle ~2m") if y>=2013 and 15<=d<=18 else (None,"AMBIGUOUS_EARLY_MAIDEN")
+                  if day==26 and juv:return slot("juvenile hurdle")
+                  if day==26 and t=="hurdle" and h and nv:return slot("novice handicap hurdle")
+                  if day==26 and t=="hurdle" and h:return slot("open handicap hurdle")
+                  if day==26 and t=="chase" and h:return slot("handicap chase ~2m1f")
+                  if day==26 and flat:return slot("bumper ~2m")
+                  if day==27 and t=="hurdle" and maiden and ("3yo" in n or "3 y o" in n or "3 yo" in n):return slot("3yo maiden hurdle")
+                  if day==27 and t=="chase" and "beginners" in n:return slot("beginners chase ~2m1f")
+                  if day==27 and t=="hurdle" and h:return slot("handicap hurdle ~2m")
+                  if day==27 and flat:return slot("bumper ~2m4f")
+                  if day==28 and t=="hurdle" and maiden:return slot("maiden hurdle ~2m4f")
+                  if day==28 and t=="hurdle" and h and nv:return slot("novice handicap hurdle")
+                  if day==28 and t=="hurdle" and h and 18<=d<=21:return slot("handicap hurdle ~2m4f")
+                  if day in (28,29) and t=="chase" and "beginners" in n:return c+"|beginners chase ~2m5f","CONDITIONS_CANDIDATE"
+                  if day==28 and flat:return slot("bumper ~2m")
+                  if day==29 and t=="chase" and h and "opportunity" in n:return slot("opportunity handicap chase")
+                  if day==29 and t=="hurdle" and "academy" in n:return named("Academy Hurdle")
+                  if day==29 and t=="hurdle" and maiden:return slot("maiden hurdle ~2m4f")
+                  if day==29 and t=="hurdle" and "mares" in n and not h:return slot("EBF mares hurdle")
+                  if day==29 and t=="hurdle" and nv and h:return slot("EBF novice handicap hurdle")
+                  if day==29 and t=="hurdle" and h and "premier" in n:return slot("premier handicap hurdle")
+                  if day==29 and flat:return slot("bumper ~2m")
+              return None,"UNRESOLVED"
+          for r in META:
+              r["series"],r["identity_basis"]=identity(r)
+              r["year"]=int(r["date"][:4])
+          dup=C.Counter((r["series"],r["year"]) for r in META if r["series"])
+          for r in META:
+              if r["series"] and dup[r["series"],r["year"]]>1:r["series"]=None;r["identity_basis"]="AMBIGUOUS_DUPLICATE"
+          assert len({r["stage2_race_id"] for r in META})==len(META)
+          def save(p,obj):P.Path(p).write_text(json.dumps(obj,indent=2,ensure_ascii=False,allow_nan=False)+"\n")
+          def conn():
+              cx=sqlite3.connect("file:"+DB.resolve().as_posix()+"?mode=ro",uri=True)
+              cx.row_factory=sqlite3.Row
+              return cx
+          NR="lower(trim(coalesce(u.outcome,''))) not in ('nr','non runner','non-runner','nonrunner','withdrawn','n/r')"
+          def load_fields(cx,meta,labels):
+              cx.execute("drop table if exists selected")
+              cx.execute("create temp table selected(id text primary key)")
+              cx.executemany("insert into selected values(?)",[(r["stage2_race_id"],) for r in meta])
+              base="u.race_id,u.horse_name,u.horse_name_norm,u.horse_country,u.age,u.official_rating,u.weight_lbs,u.trainer,u.jockey,r.race_date,r.course,r.going,r.distance_f"
+              if labels:base+=",u.finish_pos,u.sp_decimal"
+              q="select "+base+" from selected s join historical_runs u on u.race_id=s.id join historical_races r on r.id=s.id where "+NR
+              out=C.defaultdict(list)
+              for row in cx.execute(q):out[str(row["race_id"])].append(dict(row))
+              return out
+          def hkey(r):return (normal(r["horse_name_norm"] or r["horse_name"]),normal(r["horse_country"]))
+          def win(r):return str(r.get("finish_pos","")).strip() in ("1","1.0")
+          def history(cx,fields,cutoff):
+              names={hkey(r)[0] for rs in fields.values() for r in rs}
+              cx.execute("drop table if exists horses");cx.execute("create temp table horses(name text primary key)")
+              cx.executemany("insert into horses values(?)",[(n,) for n in names if n])
+              # Preserve source normalization when it differs from plain word normalization.
+              raw={str(r["horse_name_norm"]) for rs in fields.values() for r in rs if r["horse_name_norm"]}
+              cx.executemany("insert or ignore into horses values(?)",[(n,) for n in raw])
+              sql="select u.horse_name,u.horse_name_norm,u.horse_country,r.race_date,r.course,r.going,r.distance_f,u.finish_pos from historical_runs u join horses h on h.name=u.horse_name_norm join historical_races r on r.id=u.race_id where r.race_date>= '2007-01-01' and r.race_date<? and "+NR+" order by r.race_date"
+              out=C.defaultdict(list)
+              for z in cx.execute(sql,(cutoff,)):
+                  r=dict(z);out[hkey(r)].append(r)
+              return out
+          def fvalue(r,field,hist):
+              age=num(r["age"]);orr=num(r["official_rating"]);weight=num(r["weight_lbs"]);ratings=sorted((x for x in (num(z["official_rating"]) for z in field) if x),reverse=True)
+              weights=sorted((x for x in (num(z["weight_lbs"]) for z in field) if x),reverse=True)
+              past=[z for z in hist.get(hkey(r),[]) if z["race_date"]<r["race_date"]]
+              prev=past[-5:];last=prev[-1] if prev else None
+              days=(dt.date.fromisoformat(r["race_date"][:10])-dt.date.fromisoformat(last["race_date"][:10])).days if last else None
+              trip=num(r["distance_f"]);going=normal(r["going"]);course=normal(r["course"])
+              return {
+               "age":str(int(age)) if age else None,
+               "rating_band":str(int(orr)//10*10) if orr else None,
+               "rating_rank":("top" if orr>=ratings[0] else "top3" if orr>=ratings[min(2,len(ratings)-1)] else "other") if orr and ratings else None,
+               "weight_band":str(int(weight)//7*7) if weight else None,
+               "weight_rank":("top" if weight>=weights[0] else "lower") if weight and weights else None,
+               "lto":("win" if win(last) else "placed" if num(last["finish_pos"]) and num(last["finish_pos"])<=3 else "other") if last else None,
+               "win_last5":str(any(win(z) for z in prev)) if prev else None,
+               "layoff":("0-30" if days<=30 else "31-60" if days<=60 else "61-120" if days<=120 else "121+") if days is not None else None,
+               "course_win":str(any(win(z) and normal(z["course"])==course for z in past)) if past else None,
+               "distance_win":str(any(win(z) and num(z["distance_f"]) and abs(num(z["distance_f"])-trip)<=1 for z in past)) if past and trip else None,
+               "going_win":str(any(win(z) and normal(z["going"])==going for z in past)) if past and going else None,
+               "trainer":normal(r["trainer"]) or None,"jockey":normal(r["jockey"]) or None}
+          PILLARS=[["age"],["rating_band","rating_rank"],["weight_band","weight_rank"],["lto","win_last5","layoff"],["course_win"],["distance_win"],["going_win"],["trainer"],["jockey"]]
+          def profile(editions,hist):
+              counts=C.defaultdict(lambda: C.defaultdict(lambda:[0.,0.]))
+              valid=[]
+              for meta,field in editions:
+                  wins=[r for r in field if win(r)]
+                  if not wins or len(field)<2 or len({hkey(r) for r in field})!=len(field):continue
+                  valid.append(meta)
+                  for r in field:
+                      for k,v in fvalue(r,field,hist).items():
+                          if v is None:continue
+                          counts[k][v][0]+=1
+                          counts[k][v][1]+=1/len(wins) if win(r) else 0
+              return {"editions":len(valid),"years":[r["year"] for r in valid],"aliases":[r["race_name"] for r in valid],"counts":{k:dict(v) for k,v in counts.items()}}
+          def scores(v,prof):
+              vals={}
+              for k,trait in v.items():
+                  group=prof["counts"].get(k,{})
+                  if trait is None or trait not in group:continue
+                  starts,wins=group[trait]; total=sum(x[0] for x in group.values());wtotal=sum(x[1] for x in group.values())
+                  if not total or not wtotal:continue
+                  share=starts/total
+                  # Six pseudo winning editions drawn proportionally from all runners. Fixed before testing.
+                  lift=(wins+6*share)/(wtotal+6)/share
+                  vals[k]=max(-1.5,min(1.5,math.log(lift)))
+              pillar=[sum(vals[x] for x in g if x in vals)/len(g) for g in PILLARS]
+              return sum(pillar)/len(PILLARS),vals
+          def build(year):
+              train=[r for r in META if r["year"]<year and r["series"]]
+              test=[r for r in META if r["year"]==year]
+              cx=conn();past=load_fields(cx,train,True);blind=load_fields(cx,test,False)
+              allfields=dict(past);allfields.update(blind)
+              hist=history(cx,allfields,str(year)+"-12-26");cx.close()
+              by=C.defaultdict(list)
+              for r in train:by[r["series"]].append((r,past.get(r["stage2_race_id"],[])))
+              prof={k:profile(sorted(z,key=lambda x:x[0]["date"]),hist) for k,z in by.items()}
+              save(OUT/f"profiles-before-{year}.json",prof)
+              return test,blind,hist,prof
+          def score(year):
+              test,blind,hist,prof=build(year)
+              selections=[];missing=[]
+              for m in test:
+                  rid=m["stage2_race_id"];p=prof.get(m["series"],{});field=blind.get(rid,[])
+                  reason=None
+                  if not m["series"]:reason=m["identity_basis"]
+                  elif not p.get("editions"):reason="NO_PRIOR_COMPARABLE_EDITION"
+                  elif len(field)<2 or len({hkey(r) for r in field})!=len(field):reason="FIELD_MISSING_OR_DUPLICATED"
+                  if reason:missing.append(dict(meta=m,reason=reason));continue
+                  ranked=[]
+                  for r in field:
+                      sc,parts=scores(fvalue(r,field,hist),p)
+                      ranked.append(dict(horse=r["horse_name"],horse_key=hkey(r),score=sc,signals=parts))
+                  ranked.sort(key=lambda x:(-x["score"],x["horse_key"]))
+                  selections.append(dict(meta=m,editions=p["editions"],prior_years=p["years"],rank1=ranked[0],rank2=ranked[1],tied=abs(ranked[0]["score"]-ranked[1]["score"])<1e-12,rankings=ranked))
+              assert len(selections)+len(missing)==len(test)
+              pub={"year":year,"train_through":year-1,"test_races":len(test),"selections":selections,"missing":missing}
+              save(OUT/f"locked-{year}.json",pub)
+              print("LOCKED",year,len(test),len(selections),C.Counter(x["reason"] for x in missing),hashlib.sha256((OUT/f"locked-{year}.json").read_bytes()).hexdigest(),flush=True)
+          def metrics(rows):
+              n=len(rows);priced=[x for x in rows if x["pnl"] is not None];w=sum(x["win"] for x in rows);p=sum(x["pnl"] for x in priced)
+              return dict(n=n,wins=w,sr=100*w/n if n else None,priced=len(priced),profit=p,roi=100*p/len(priced) if priced else None)
+          def settle(year):
+              p=OUT/f"locked-{year}.json";pub=json.loads(p.read_text());cx=conn();fields=load_fields(cx,[x["meta"] for x in pub["selections"]],True);cx.close()
+              rows=[];missing=list(pub["missing"])
+              for x in pub["selections"]:
+                  m=x["meta"];f=fields.get(m["stage2_race_id"],[]);w=[r for r in f if win(r)]
+                  h={hkey(r):r for r in f}
+                  if not w or len(h)!=len(f) or tuple(x["rank1"]["horse_key"]) not in h:missing.append(dict(meta=m,reason="SETTLEMENT_MISSING_OR_DUPLICATE"));continue
+                  r=h[tuple(x["rank1"]["horse_key"])];sp=num(r["sp_decimal"]);won=win(r)
+                  pnl=(sp/len(w)-1 if sp and sp>1 else None) if won else -1
+                  second=h.get(tuple(x["rank2"]["horse_key"]))
+                  rows.append(dict(course=m["meeting"],year=year,race=m["race_name"],series=m["series"],basis=m["identity_basis"],editions=x["editions"],horse=r["horse_name"],win=int(won),pnl=pnl,rank2_win=int(bool(second and win(second))),sp=sp,tied=x["tied"]))
+              report={"year":year,"locked_sha256":hashlib.sha256(p.read_bytes()).hexdigest(),"results":rows,"missing":missing}
+              save(OUT/f"settled-{year}.json",report)
+              for course in ("Kempton","Leopardstown"):
+                  z=[r for r in rows if r["course"]==course]
+                  print("YEAR_RESULT",json.dumps(dict(year=year,course=course,all=metrics(z),named=metrics([r for r in z if r["basis"]=="NAMED_LINEAGE"]),candidate=metrics([r for r in z if r["basis"]=="CONDITIONS_CANDIDATE"]),eightplus=metrics([r for r in z if r["editions"]>=8]),missing=[(r["meta"]["race_name"],r["reason"]) for r in missing if r["meta"]["meeting"]==course])),flush=True)
+          def final():
+              _,_,_,prof=build(2026)
+              save(OUT/"final-2011-2025-trend-profiles.json",prof)
+              save(OUT/"identity-audit.json",META)
+              rows=[r for y in (2023,2024,2025) for r in json.loads((OUT/f"settled-{y}.json").read_text())["results"]]
+              for course in ("Kempton","Leopardstown","Combined"):
+                  z=[r for r in rows if course=="Combined" or r["course"]==course]
+                  print("TOTAL_RESULT",json.dumps(dict(course=course,all=metrics(z),named=metrics([r for r in z if r["basis"]=="NAMED_LINEAGE"]),candidate=metrics([r for r in z if r["basis"]=="CONDITIONS_CANDIDATE"]),eightplus=metrics([r for r in z if r["editions"]>=8]))),flush=True)
+              print("FINAL_PROFILE_COUNT",len(prof),sum(p["editions"] for p in prof.values()),flush=True)
+          if sys.argv[1]=="score":score(int(sys.argv[2]))
+          elif sys.argv[1]=="settle":settle(int(sys.argv[2]))
+          else:final()
+          PY
+          python -m py_compile experiment.py
+          sha256sum experiment.py > out/scoring-specification.sha256
+          cp experiment.py out/scoring-specification.py
+      - name: Score 2023 using prior editions only
+        run: python experiment.py score 2023
+      - name: Seal 2023 pre-settlement predictions
+        uses: actions/upload-artifact@v4
+        with:
+          name: christmas-2023-locked-predictions
+          path: |
+            out/locked-2023.json
+            out/scoring-specification.sha256
+          if-no-files-found: error
+          retention-days: 90
+      - name: Reveal 2023 outcomes and settle level stakes
+        run: python experiment.py settle 2023
+      - name: Score 2024 using prior editions only
+        run: python experiment.py score 2024
+      - name: Seal 2024 pre-settlement predictions
+        uses: actions/upload-artifact@v4
+        with:
+          name: christmas-2024-locked-predictions
+          path: |
+            out/locked-2024.json
+            out/scoring-specification.sha256
+          if-no-files-found: error
+          retention-days: 90
+      - name: Reveal 2024 outcomes and settle level stakes
+        run: python experiment.py settle 2024
+      - name: Score 2025 using prior editions only
+        run: python experiment.py score 2025
+      - name: Seal 2025 pre-settlement predictions
+        uses: actions/upload-artifact@v4
+        with:
+          name: christmas-2025-locked-predictions
+          path: |
+            out/locked-2025.json
+            out/scoring-specification.sha256
+          if-no-files-found: error
+          retention-days: 90
+      - name: Reveal 2025 outcomes and settle level stakes
+        run: python experiment.py settle 2025
+      - name: Refit final profiles through 2025 and summarize
+        run: python experiment.py final
+      - name: Save coverage audits, all profiles, locked rankings and settlements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: christmas-exact-walkforward-complete
+          path: out/
+          if-no-files-found: error
+          retention-days: 90
