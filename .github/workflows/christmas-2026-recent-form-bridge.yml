@@ -1,0 +1,137 @@
+name: Christmas 2026 opening day verified recent-form bridge
+on:
+  push:
+    branches: [research/christmas-exact-trend-holdout-20261223]
+    paths: [.github/workflows/christmas-2026-recent-form-bridge.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  reconcile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      PRIVATE: ${{ runner.temp }}/christmas-recent-bridge
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Restore exact verified V143-derived December 21 results checkpoint
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -m 700 "$PRIVATE" "$PRIVATE/sealed" "$PRIVATE/extract"
+          run=51046628955
+          aid=17542608617
+          digest=27c5812abc7ed0245649317ec446675a0be99e440568eba05921d8f5b9c0aa59
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .path==".github/workflows/chat-only-2026-12-22-recovery.yml"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$digest" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run and .name==("chat-only-tuesday-rate-candidate-"+($run|tostring))' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$PRIVATE/sealed/archive.zip"
+          echo "$digest  $PRIVATE/sealed/archive.zip" | sha256sum --check
+          unzip -q "$PRIVATE/sealed/archive.zip" -d "$PRIVATE/sealed"
+          rm "$PRIVATE/sealed/archive.zip"
+          (cd "$PRIVATE/sealed" && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$PRIVATE/gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          cat "$PRIVATE/sealed"/state.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$PRIVATE/extract"
+          python - <<'PY'
+          import json,os,sqlite3
+          from pathlib import Path
+          from scripts.canonical_history_source import read_pointer,sha
+          p=read_pointer(); root=Path(os.environ['PRIVATE']); sealed=root/'sealed'; ext=root/'extract'
+          a=json.loads((sealed/'summary.json').read_text())
+          assert a['canonical_baseline_through']==p['through']=='2026-12-17' and a['canonical_baseline_release']==p['baseline_release_id'] and a['source_version']==p['version']==143
+          assert a['historical_through']=='2026-12-21' and a['full_day_census_ready'] and a['field_holds']==0 and a['matched_fields']==a['external_census_fields']==461
+          assert a['production_changed'] is False and a['score_ready'] is False and a['independent_current_window_spot_checks']=='PENDING'
+          census=json.loads((sealed/'rates-census.json').read_text())
+          days={x['date']:x for x in census}
+          dates=['2026-12-18','2026-12-19','2026-12-20','2026-12-21']
+          assert all(d in days and days[d]['expected']==days[d]['matched'] and days[d]['matched']>0 for d in dates)
+          base=ext/'stage239-work/restored'
+          m=json.loads((base/'manifest.json').read_text())
+          assert m['source_version']==143 and m['canonical_baseline_release']==p['baseline_release_id'] and m['target']=='2026-12-22'
+          v=m['views']['shared']; db=base/'shared/candidate.sqlite';ref=base/'shared/candidate-reference.csv'
+          assert sha(db)==v['database_sha256'] and sha(ref)==v['reference_sha256']
+          with sqlite3.connect(db.resolve().as_uri()+'?mode=ro',uri=True) as c:
+              assert c.execute('pragma quick_check').fetchone()==('ok',)
+              assert c.execute('select max(race_date) from historical_races').fetchone()==('2026-12-21',)
+              assert c.execute('select count(*) from historical_races where race_date>=?',('2026-12-26',)).fetchone()==(0,)
+          (root/'verified-bridge.json').write_text(json.dumps({'canonical_version':143,'baseline_through':p['through'],'historical_through':'2026-12-21','source_run':51046628955,'source_artifact':17542608617,'verified_days':{d:days[d] for d in dates},'score_ready':False}))
+          print('VERIFIED_RECENT_BRIDGE', (root/'verified-bridge.json').read_text(),flush=True)
+          PY
+      - name: Build pedigree-cohort and recent-start worklist on read-only reconciled history
+        run: |
+          set -euo pipefail
+          umask 077
+          python - <<'PY'
+          import collections as C,csv,json,os,sqlite3
+          from pathlib import Path
+          from scripts import horse_identity_policy as I
+          root=Path(os.environ['PRIVATE']); source=Path('research/christmas-2026-prospective')
+          entries=list(csv.DictReader((source/'entries-2026-12-26.csv').open()))
+          evidence={x['irishracing_horse_id']:x for x in csv.DictReader((source/'entries-2026-12-26-age-evidence.csv').open())}
+          assert len(entries)==len(evidence)==241 and {x['irishracing_horse_id'] for x in entries}==set(evidence)
+          targets=C.defaultdict(list)
+          for e in entries:
+              assert e['date']=='2026-12-26' and e['entry_status']=='provisional'
+              s=e['horse_slug'];suffix='-'+e['breeding_country'];assert s.endswith(suffix)
+              targets[I.key(s[:-len(suffix)].replace('-',' '))].append(e)
+          db=root/'extract/stage239-work/restored/shared/candidate.sqlite'
+          hit=C.defaultdict(list)
+          with sqlite3.connect(db.resolve().as_uri()+'?mode=ro',uri=True) as c:
+              required={'horse_name','horse_country','horse_source_id','sire','dam','age','race_id','outcome','finish_pos'}
+              assert required.issubset({r[1] for r in c.execute('pragma table_info(historical_runs)')})
+              q="""SELECT u.horse_name,u.horse_country,u.horse_source_id,u.sire,u.dam,u.age,r.race_date,r.course,r.id,u.outcome,u.finish_pos FROM historical_runs u JOIN historical_races r ON r.id=u.race_id WHERE r.race_date <= '2026-12-21'"""
+              for n,co,id,sire,dam,age,d,venue,rid,outcome,pos in c.execute(q):
+                  k,suffix=I.split(n)
+                  if k not in targets:continue
+                  field=str(co or '').strip().upper()
+                  field={'IRL':'IRE','GBR':'GB','FRA':'FR','DEU':'GER'}.get(field,field)
+                  country=field or suffix
+                  conflict=bool(field and suffix and field!=suffix)
+                  try:birth=int(d[:4])-int(age) if 2<=int(age)<=25 else None
+                  except (ValueError,TypeError):birth=None
+                  hit[k].append(dict(horse=n,horse_id=str(id or ''),sire=sire,dam=dam,country=country,conflict=conflict,birth=birth,date=d,course=venue,race_id=rid,outcome=outcome,position=pos))
+          rows=[]
+          for k,es in targets.items():
+              for e in es:
+                  ev=evidence[e['irishracing_horse_id']];birth=2026-int(ev['card_age'])
+                  candidates=[r for r in hit[k] if r['birth']==birth and not r['conflict'] and (not r['country'] or r['country']==e['breeding_country'])]
+                  groups=C.defaultdict(list)
+                  for r in candidates:
+                      pk=I.pedigree_key(r)
+                      if pk:groups[pk].append(r)
+                  conflicts=[r for r in hit[k] if r['birth']==birth and (r['conflict'] or (r['country'] and r['country']!=e['breeding_country']))]
+                  recent=[r for r in candidates if r['date']>'2026-12-17' and str(r['outcome'] or '').upper() not in ('NR','NONRUNNER','NON_RUNNER')]
+                  if not hit[k]:status='NO_BASELINE_MATCH_CARD_FORM_PRESENT' if ev['displayed_form']!='-' else 'NO_BASELINE_MATCH_BLANK_FORM_NOT_DEBUT_PROOF'
+                  elif not candidates:status='NO_COMPATIBLE_AGE_COUNTRY_COHORT'
+                  elif len(groups)!=1 or conflicts:status='MULTIPLE_OR_INCOMPLETE_PEDIGREE_COHORTS'
+                  else:status='ONE_CANONICAL_PEDIGREE_CANDIDATE_NEEDS_CURRENT_EXTERNAL_PARENTS'
+                  rows.append({**e,'card_age':int(ev['card_age']),'status':status,'canonical_pedigree_groups':[{'sire':v[0]['sire'],'dam':v[0]['dam'],'rows':len(v),'provider_ids':sorted({x['horse_id'] for x in v if x['horse_id']})} for v in groups.values()],'recent_candidate_starts':recent,'candidate_rows':len(candidates),'identity_verified':False,'form_verified':False})
+          assert len(rows)==241
+          b=json.loads((root/'verified-bridge.json').read_text())
+          summary={**b,'stage':'RECENT_RESULTS_BRIDGE_AND_PEDIGREE_WORKLIST','entries':len(rows),'identity_status_counts':dict(C.Counter(r['status'] for r in rows)),'per_meeting':{m:dict(C.Counter(r['status'] for r in rows if r['meeting']==m)) for m in sorted({r['meeting'] for r in rows})},'runners_with_candidate_subsequent_starts':sum(bool(r['recent_candidate_starts']) for r in rows),'candidate_subsequent_start_rows':sum(len(r['recent_candidate_starts']) for r in rows),'current_external_pedigrees_verified':0,'confirmed_complete_form':0,'requires_results_or_no_racing_verification':['2026-12-22','2026-12-23','2026-12-24','2026-12-25'],'publication_changed':False,'score_ready':False}
+          (root/'summary.json').write_text(json.dumps(summary,indent=2)+'\n')
+          with (root/'worklist.jsonl').open('w') as f:
+              for r in rows:f.write(json.dumps(r,ensure_ascii=False)+'\n')
+          print('CHRISTMAS_RECENT_BRIDGE',json.dumps(summary),flush=True)
+          PY
+      - name: Seal private pedigree and recent-start evidence
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir "$RUNNER_TEMP/christmas-recent-report"
+          cp "$PRIVATE/summary.json" "$RUNNER_TEMP/christmas-recent-report/"
+          tar -cz -C "$PRIVATE" worklist.jsonl summary.json | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 --output "$RUNNER_TEMP/christmas-recent-report/identity-worklist.tar.gz.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          test -s "$RUNNER_TEMP/christmas-recent-report/identity-worklist.tar.gz.gpg"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: christmas-2026-12-26-recent-form-bridge
+          path: ${{ runner.temp }}/christmas-recent-report/
+          retention-days: 30
+      - name: Clean private history
+        if: always()
+        run: rm -rf "$PRIVATE"
