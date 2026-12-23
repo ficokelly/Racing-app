@@ -1,0 +1,164 @@
+name: Christmas 2026 opening day dated start-by-start form audit
+on:
+  push:
+    branches: [research/christmas-exact-trend-holdout-20261223]
+    paths: [.github/workflows/christmas-2026-opening-day-start-audit.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  reconcile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set isolated temporary path
+        run: echo "PRIVATE=$RUNNER_TEMP/christmas-opening-start-audit" >> "$GITHUB_ENV"
+      - name: Restore exact verified V143-derived December 21 results checkpoint
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -m 700 "$PRIVATE" "$PRIVATE/sealed" "$PRIVATE/extract"
+          run=51046628955
+          aid=17542608617
+          digest=27c5812abc7ed0245649317ec446675a0be99e440568eba05921d8f5b9c0aa59
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .path==".github/workflows/chat-only-2026-12-22-recovery.yml"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$digest" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run and .name==("chat-only-tuesday-rate-candidate-"+($run|tostring))' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$PRIVATE/sealed/archive.zip"
+          echo "$digest  $PRIVATE/sealed/archive.zip" | sha256sum --check
+          unzip -q "$PRIVATE/sealed/archive.zip" -d "$PRIVATE/sealed"
+          rm "$PRIVATE/sealed/archive.zip"
+          (cd "$PRIVATE/sealed" && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$PRIVATE/gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          cat "$PRIVATE/sealed"/state.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$PRIVATE/extract"
+          python - <<'PY'
+          import json,os,sqlite3
+          from pathlib import Path
+          from scripts.canonical_history_source import read_pointer,sha
+          p=read_pointer(); root=Path(os.environ['PRIVATE']); sealed=root/'sealed'; ext=root/'extract'
+          a=json.loads((sealed/'summary.json').read_text())
+          assert a['canonical_baseline_through']==p['through']=='2026-12-17' and a['canonical_baseline_release']==p['baseline_release_id'] and a['source_version']==p['version']==143
+          assert a['historical_through']=='2026-12-21' and a['full_day_census_ready'] and a['field_holds']==0 and a['matched_fields']==a['external_census_fields']==461
+          assert a['production_changed'] is False and a['score_ready'] is False and a['independent_current_window_spot_checks']=='PENDING'
+          census=json.loads((sealed/'rates-census.json').read_text())
+          days={x['date']:x for x in census}
+          dates=['2026-12-18','2026-12-19','2026-12-20','2026-12-21']
+          assert all(d in days and days[d]['expected']==days[d]['matched'] and days[d]['matched']>0 for d in dates)
+          base=ext/'stage239-work/restored'
+          m=json.loads((base/'manifest.json').read_text())
+          assert m['source_version']==143 and m['canonical_baseline_release']==p['baseline_release_id'] and m['target']=='2026-12-22'
+          v=m['views']['shared']; db=base/'shared/candidate.sqlite';ref=base/'shared/candidate-reference.csv'
+          assert sha(db)==v['database_sha256'] and sha(ref)==v['reference_sha256']
+          with sqlite3.connect(db.resolve().as_uri()+'?mode=ro',uri=True) as c:
+              assert c.execute('pragma quick_check').fetchone()==('ok',)
+              assert c.execute('select max(race_date) from historical_races').fetchone()==('2026-12-21',)
+              assert c.execute('select count(*) from historical_races where race_date>=?',('2026-12-26',)).fetchone()==(0,)
+          (root/'verified-bridge.json').write_text(json.dumps({'canonical_version':143,'baseline_through':p['through'],'historical_through':'2026-12-21','source_run':51046628955,'source_artifact':17542608617,'verified_days':{d:days[d] for d in dates},'score_ready':False}))
+          print('VERIFIED_RECENT_BRIDGE', (root/'verified-bridge.json').read_text(),flush=True)
+          PY
+
+      - name: Restore verified profile identity review
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$PRIVATE"/{identity,report}
+          run=51402716737
+          id=17693660419
+          digest=3476b63e35a0465dc175c5fba72a7f4c05dca436a5b9de09d5cd3f3fe277ed57
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" --jq .conclusion)" = success
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" | jq -e --arg sha "sha256:$digest" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$PRIVATE/identity/archive.zip"
+          echo "$digest  $PRIVATE/identity/archive.zip" | sha256sum -c
+          unzip -q "$PRIVATE/identity/archive.zip" -d "$PRIVATE/identity"
+          (cd "$PRIVATE/identity" && sha256sum --check --strict SHA256SUMS)
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$PRIVATE/identity/profile-identity-review.json.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE" > "$PRIVATE/identity/review.json"
+      - name: Audit dated race outcomes against exact matched database records
+        run: |
+          set -euo pipefail
+          umask 077
+          python - <<'PY'
+          import collections as C,json,os,re,sqlite3
+          from pathlib import Path
+          root=Path(os.environ["PRIVATE"])
+          src=Path("research/christmas-2026-prospective")
+          ids=json.loads((root/"identity/review.json").read_text())
+          evidence={}
+          for i in range(1,4):
+              shard=json.loads((src/f"opening-day-external-start-evidence-20261223-{i}.json").read_text())
+              assert shard["observed_date"]=="2026-12-23"
+              for x in shard["profiles"]:
+                  assert x["id"] not in evidence
+                  assert x["source_url"].endswith("/"+x["id"])
+                  assert all(y["date"]<="2026-12-23" for y in x["rows"])
+                  evidence[x["id"]]=x
+          assert len(ids)==241 and len(evidence)==233
+          db=root/"extract/stage239-work/restored/shared/candidate.sqlite"
+          out=[]
+          def outcome(row):
+              v=str(row["outcome"] or "").strip().upper()
+              code=re.sub("[^A-Z]","",v)
+              aliases={"PULLEDUP":"PU","FELL":"F","UNSEATEDRIDER":"UR","UNSEATED":"UR","BROUGHTDOWN":"BD","RANOUT":"RO","REFUSED":"REF","SLIPPEDUP":"SU","CARRIEDOUT":"CO","DISQUALIFIED":"DSQ","U":"UR","P":"PU","B":"BD","R":"REF","D":"DSQ"}
+              if code in aliases:return aliases[code]
+              if code in {"PU","F","UR","BD","RO","REF","SU","CO","DSQ","NR"}:return code
+              pos=row.get("finish_pos")
+              if pos is None:
+                  pos=row.get("position",row.get("finish_position"))
+              try:
+                  f=float(pos)
+                  if f>0 and f.is_integer():return int(f)
+              except (ValueError,TypeError):pass
+              if v.isdigit() and int(v)>0:return int(v)
+              return None
+          with sqlite3.connect(db.resolve().as_uri()+'?mode=ro',uri=True) as c:
+              c.row_factory=sqlite3.Row
+              for ir in ids:
+                  hid=ir["irishracing_horse_id"];p=evidence.get(hid)
+                  actual=[]
+                  for k in ir["matched_run_keys"]:
+                      rr=c.execute("select u.*,r.race_date,r.course from historical_runs u join historical_races r on r.id=u.race_id where u.race_id=? and u.runner_key=?",(k["race_id"],k["runner_key"])).fetchall()
+                      assert len(rr)==1
+                      row=dict(rr[0]);assert row["race_date"]==k["date"]
+                      actual.append({**k,"result":outcome(row)})
+                  review=[];used=set()
+                  if p:
+                      for x in p["rows"]:
+                          if x["ptp"] or x["result"]=="NR":continue
+                          date_matches=[(i,r) for i,r in enumerate(actual) if r["date"]==x["date"] and i not in used]
+                          matches=[(i,r) for i,r in date_matches if x["result"] is not None and r["result"]==x["result"]]
+                          if len(matches)==1:
+                              i,r=matches[0];used.add(i)
+                              status="DATE_OUTCOME_AGREE_COURSE_UNVERIFIED"
+                          elif len(matches)>1:status="MULTIPLE_DATE_OUTCOME_MATCHES"
+                          elif date_matches:status="DATE_PRESENT_OUTCOME_UNRESOLVED"
+                          else:status="EXTERNAL_DATE_NEEDS_SCOPE_AND_FULL_RESULT_REVIEW"
+                          review.append({"external":x,"status":status,"candidate_matches":[r for _,r in date_matches]})
+                  findings=C.Counter(x["status"] for x in review)
+                  expected=p["expected_total"] if p else None
+                  if not p:status="EXTERNAL_IDENTITY_PENDING"
+                  elif not review:status="NO_DATED_RULES_EVIDENCE_OR_DEBUT_REVIEW"
+                  elif expected is None or expected!=len(review):status="EXTERNAL_SCOPE_OR_COUNT_REVIEW"
+                  elif findings.get("DATE_OUTCOME_AGREE_COURSE_UNVERIFIED",0)==len(review)==len(actual):status="ALL_DATES_AND_OUTCOMES_AGREE_COURSE_AND_FULL_FORM_PENDING"
+                  else:status="DATED_FORM_DIFFERENCES_REVIEW"
+                  out.append({"horse_id":hid,"meeting":ir["meeting"],"identity_status":ir["identity_status"],"status":status,"expected_lifetime_total":expected,"external_rows":len(review),"canonical_rows":len(actual),"findings":dict(findings),"review":review,"unmatched_canonical":[r for i,r in enumerate(actual) if i not in used],"form_complete":False})
+          summary={"stage":"PROVISIONAL_DATED_START_AUDIT","entries":len(out),"profiles":len(evidence),"statuses":dict(C.Counter(x["status"] for x in out)),"per_meeting":{m:dict(C.Counter(x["status"] for x in out if x["meeting"]==m)) for m in sorted({x["meeting"] for x in out})},"external_rows":sum(x["external_rows"] for x in out),"canonical_rows":sum(x["canonical_rows"] for x in out),"findings":dict(sum((C.Counter(x["findings"]) for x in out),C.Counter())),"confirmed_complete_form":0,"note":"Course codes are not independently mapped; date/outcome agreement is evidence only. Overseas scope, missing results, full race metadata and official declarations remain pending.","score_ready":False,"production_changed":False}
+          (root/"report/summary.json").write_text(json.dumps(summary,indent=2))
+          (root/"start-review.json").write_text(json.dumps(out,indent=2,ensure_ascii=False))
+          print(json.dumps(summary,indent=2),flush=True)
+          PY
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 --output "$PRIVATE/report/start-review.json.gpg" "$PRIVATE/start-review.json" 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          (cd "$PRIVATE/report" && sha256sum summary.json start-review.json.gpg > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: christmas-2026-opening-day-dated-start-audit
+          path: ${{ runner.temp }}/christmas-opening-start-audit/report/
+          retention-days: 30
+      - name: Clean private history
+        if: always()
+        run: rm -rf "$PRIVATE"
