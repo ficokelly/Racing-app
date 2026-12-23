@@ -1,0 +1,301 @@
+name: Christmas 2026 - pin latest Kaggle source and audit recent form
+on:
+  push:
+    branches: [research/christmas-exact-trend-holdout-20261223]
+    paths: ['.github/workflows/christmas-2026-kaggle-latest-candidate.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: christmas-2026-kaggle-latest-candidate
+  cancel-in-progress: false
+jobs:
+  retain:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Discover and pin explicit provider version (no inferred version)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/christmas-kaggle-report"
+          python - <<'PY'
+          import json,os,time,pathlib
+          from urllib.request import Request,urlopen
+          dataset='deltaromeo/horse-racing-results-ukireland-2015-2025'
+          for i in range(3):
+              try:
+                  with urlopen(Request('https://www.kaggle.com/api/v1/datasets/view/'+dataset,headers={'Accept':'application/json','User-Agent':'RacingApp-version-monitor/1.0'}),timeout=45) as f:m=json.load(f)
+                  v=next(int(m[k]) for k in ('currentVersionNumber','versionNumber','current_version_number','version_number') if str(m.get(k,'')).isdigit())
+                  assert v>143
+                  break
+              except Exception:
+                  if i==2:raise
+                  time.sleep(10*(i+1))
+          receipt={'version':v,'handle':dataset+'/versions/'+str(v),'provider_updated_at':m.get('lastUpdated') or m.get('last_updated'),'baseline_version':143,'baseline_through':'2026-12-17','production_changed':False,'score_ready':False}
+          (pathlib.Path(os.environ['RUNNER_TEMP'])/'christmas-kaggle-report/source-version.json').write_text(json.dumps(receipt,indent=2))
+          with open(os.environ['GITHUB_ENV'],'a') as f:f.write('KAGGLE_VERSION='+str(v)+'\nTAG=stage248-kaggle-source-v'+str(v)+'\nHANDLE='+receipt['handle']+'\n')
+          print('PINNED_KAGGLE_PROVIDER_METADATA',json.dumps(receipt),flush=True)
+          PY
+      - name: Check existing encrypted source release
+        id: existing
+        run: |
+          set -euo pipefail
+          test "${#HISTORY_BACKUP_PASSPHRASE}" -ge 32
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.tag_name==env.TAG)' > "$RUNNER_TEMP/stage248-existing.json"
+          if test -s "$RUNNER_TEMP/stage248-existing.json"; then
+            jq -e '.draft==true and ([.assets[].name]|index("SHA256SUMS"))!=null and ([.assets[].name]|index("source-manifest.json"))!=null and ([.assets[].name|select(startswith("source.tar.gz.gpg.part-"))]|length)>0' "$RUNNER_TEMP/stage248-existing.json" >/dev/null
+            echo "reuse=true" >> "$GITHUB_OUTPUT"
+            echo "Existing encrypted pinned source retained; no download"
+          else
+            echo "reuse=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Download exact version once, capture safe diagnostic if denied
+        if: steps.existing.outputs.reuse == 'false'
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          pip install kagglehub==0.4.3 kagglesdk==0.1.38
+          mkdir -p "$RUNNER_TEMP/stage248-kaggle/sealed"
+          python - <<'PY'
+          import hashlib,json,os,pathlib,kagglehub
+          from urllib.request import Request,urlopen
+          from urllib.error import HTTPError
+          try:
+              with urlopen(Request('https://www.kaggle.com/api/v1/datasets/view/deltaromeo/horse-racing-results-ukireland-2015-2025',headers={'Accept':'application/json','User-Agent':'RacingApp-version-monitor/1.0'}),timeout=30) as f:meta=json.load(f)
+              print('KAGGLE_METADATA',json.dumps({k:meta.get(k) for k in ('currentVersionNumber','versionNumber','current_version_number','version_number','lastUpdated','ref','id')}),flush=True)
+          except Exception as e:
+              print('KAGGLE_METADATA_UNAVAILABLE',type(e).__name__,getattr(e,'code',None),flush=True)
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])/'stage248-kaggle'
+          try:
+              p=pathlib.Path(kagglehub.dataset_download(os.environ['HANDLE'])).resolve()
+          except Exception as e:
+              response=getattr(e,'response',None)
+              code=getattr(response,'status_code',None) or getattr(e,'status_code',None)
+              if not isinstance(code,int):code=None
+              print('KAGGLE_SOURCE_DOWNLOAD_FAILED',json.dumps({'exception':type(e).__name__,'http_status':code,'handle':os.environ['HANDLE']}),flush=True)
+              raise SystemExit(1)
+          assert p.is_dir()
+          files=[x for x in sorted(p.rglob('*')) if x.is_file()]
+          assert files and all(not x.is_symlink() for x in files)
+          assert any(x.suffix.lower() in ('.csv','.zip','.gz') for x in files)
+          entries=[]
+          for x in files:
+              with x.open('rb') as f:sha=hashlib.file_digest(f,'sha256').hexdigest()
+              entries.append({'path':x.relative_to(p).as_posix(),'bytes':x.stat().st_size,'sha256':sha})
+          (root/'source-path').write_text(str(p))
+          (root/'sealed/source-manifest.json').write_text(json.dumps({'schema':'stage248-kaggle-source-v1','handle':os.environ['HANDLE'],'files':entries},indent=2))
+          assert os.environ['HANDLE'].endswith('/versions/'+os.environ['KAGGLE_VERSION'])
+          print('KAGGLE_SOURCE_DOWNLOADED',len(entries),sum(x['bytes'] for x in entries),flush=True)
+          print('KAGGLE_PINNED_FILE_INVENTORY',json.dumps(entries),flush=True)
+          PY
+      - name: Encrypt and verify raw source without publishing plaintext
+        if: steps.existing.outputs.reuse == 'false'
+        run: |
+          set -euo pipefail
+          w="$RUNNER_TEMP/stage248-kaggle";src=$(cat "$w/source-path")
+          export GNUPGHOME="$w/gnupg";mkdir -p -m 700 "$GNUPGHOME"
+          tar -C "$src" -cf - . | gzip -1 > "$w/source.tar.gz"
+          sha=$(sha256sum "$w/source.tar.gz" | cut -d' ' -f1)
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --cipher-algo AES256 --s2k-mode 3 --s2k-digest-algo SHA512 --compress-algo none --output "$w/source.tar.gz.gpg" --symmetric "$w/source.tar.gz" 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          test "$sha" = "$(gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$w/source.tar.gz.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE" | sha256sum | cut -d' ' -f1)"
+          split -b 900M -d -a 3 "$w/source.tar.gz.gpg" "$w/sealed/source.tar.gz.gpg.part-"
+          (cd "$w/sealed" && sha256sum source.tar.gz.gpg.part-* source-manifest.json > SHA256SUMS)
+      - name: Retain encrypted archive as persistent draft release
+        if: steps.existing.outputs.reuse == 'false'
+        run: |
+          set -euo pipefail
+          w="$RUNNER_TEMP/stage248-kaggle/sealed"
+          gh release create "$TAG" "$w"/source.tar.gz.gpg.part-* "$w/SHA256SUMS" "$w/source-manifest.json" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" --title "Encrypted pinned Kaggle source $TAG" --notes "Internal private encrypted source cache; do not publish. No production changes."
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[]|select(.tag_name==env.TAG)' | jq -e '.draft==true and ([.assets[].name]|index("SHA256SUMS"))!=null and ([.assets[].name]|index("source-manifest.json"))!=null and ([.assets[].name|select(startswith("source.tar.gz.gpg.part-"))]|length)>0' >/dev/null
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[]|select(.tag_name==env.TAG)|{id,tag_name,draft,assets:[.assets[]|{name,id,size,digest}]}'
+          echo "PINNED_KAGGLE_SOURCE_RETAINED"
+      - name: Restore retained raw source if reusing the exact release
+        if: steps.existing.outputs.reuse == 'true'
+        run: |
+          set -euo pipefail
+          umask 077
+          w="$RUNNER_TEMP/stage248-kaggle"
+          mkdir -p "$w/sealed" "$w/source" "$w/gnupg"
+          chmod 700 "$w/gnupg"
+          export GNUPGHOME="$w/gnupg"
+          jq -r '.assets[]|[.name,.id,.size,.digest]|@tsv' "$RUNNER_TEMP/stage248-existing.json" | while IFS=$'\t' read -r n id size digest; do
+            case "$n" in SHA256SUMS|source-manifest.json|source.tar.gz.gpg.part-*) ;; *) exit 1;; esac
+            gh api "repos/$GITHUB_REPOSITORY/releases/assets/$id" -H "Accept: application/octet-stream" > "$w/sealed/$n"
+            test "$(stat -c %s "$w/sealed/$n")" = "$size"
+            test "sha256:$(sha256sum "$w/sealed/$n" | cut -d' ' -f1)" = "$digest"
+          done
+          (cd "$w/sealed" && sha256sum --check --strict SHA256SUMS)
+          jq -e --arg h "$HANDLE" '.handle==$h' "$w/sealed/source-manifest.json"
+          cat "$w/sealed"/source.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$w/source"
+          echo "$w/source" > "$w/source-path"
+      - name: Stage recent rows and verify raw inventory and dates (private only)
+        run: |
+          set -euo pipefail
+          umask 077
+          python - <<'PY'
+          import pathlib as P,os,json,hashlib,sqlite3,collections as C,sys
+          import import_historical_ukie as I
+          w=P.Path(os.environ['RUNNER_TEMP'])/'stage248-kaggle'
+          root=P.Path((w/'source-path').read_text().strip())
+          report=P.Path(os.environ['RUNNER_TEMP'])/'christmas-kaggle-report'
+          m=json.loads((w/'sealed/source-manifest.json').read_text())
+          assert m['handle']==os.environ['HANDLE']
+          actual={x.relative_to(root).as_posix():x for x in root.rglob('*') if x.is_file()}
+          assert set(actual)=={e['path'] for e in m['files']}
+          for e in m['files']:
+              x=actual[e['path']]
+              assert not x.is_symlink() and x.stat().st_size==e['bytes']
+              with x.open('rb') as f:assert hashlib.file_digest(f,'sha256').hexdigest()==e['sha256']
+          db=w/'recent-source.sqlite'
+          s=I.process(root,db,'2026-12-18','2026-12-22','import')
+          assert s['integrity']=='ok' and s['inserted']>0 and s['duplicates']==0 and s['date_max']=='2026-12-22','recent source date/integrity/duplicate gate failed'
+          with sqlite3.connect(db) as c:
+              assert c.execute('pragma quick_check').fetchone()==('ok',)
+              days=[dict(date=d,races=r,runners=u) for d,r,u in c.execute('select race_date,count(distinct r.id),count(*) from historical_races r join historical_runs u on u.race_id=r.id group by race_date')]
+              assert c.execute("select count(*) from historical_races where race_date<'2026-12-18' or race_date>'2026-12-22'").fetchone()==(0,)
+              assert not c.execute('pragma foreign_key_check').fetchone()
+          result={k:v for k,v in s.items() if k!='files'}
+          result.update(days=days,version=int(os.environ['KAGGLE_VERSION']),status='SOURCE_STAGED_NOT_CANONICAL',score_ready=False,production_changed=False,scope_note='Unfiltered raw intake; rules/identity/full-field validation required before any canonical replacement')
+          (report/'recent-source-summary.json').write_text(json.dumps(result,indent=2)+'\n')
+          print('KAGGLE_RECENT_STAGED',json.dumps(result),flush=True)
+          PY
+      - name: Free large validated source copies before restoring checkpoint
+        run: |
+          set -euo pipefail
+          w="$RUNNER_TEMP/stage248-kaggle"
+          rm -rf "$HOME/.cache/kagglehub" "$w/source" "$w/sealed" "$w/source.tar.gz" "$w/source.tar.gz.gpg"
+      - name: Set isolated temporary path
+        run: echo "PRIVATE=$RUNNER_TEMP/christmas-kaggle-checkpoint" >> "$GITHUB_ENV"
+      - name: Restore exact verified V143-derived December 21 results checkpoint
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -m 700 "$PRIVATE" "$PRIVATE/sealed" "$PRIVATE/extract"
+          run=51046628955
+          aid=17542608617
+          digest=27c5812abc7ed0245649317ec446675a0be99e440568eba05921d8f5b9c0aa59
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .path==".github/workflows/chat-only-2026-12-22-recovery.yml"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$digest" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run and .name==("chat-only-tuesday-rate-candidate-"+($run|tostring))' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$PRIVATE/sealed/archive.zip"
+          echo "$digest  $PRIVATE/sealed/archive.zip" | sha256sum --check
+          unzip -q "$PRIVATE/sealed/archive.zip" -d "$PRIVATE/sealed"
+          rm "$PRIVATE/sealed/archive.zip"
+          (cd "$PRIVATE/sealed" && sha256sum --check --strict SHA256SUMS)
+          export GNUPGHOME="$PRIVATE/gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          cat "$PRIVATE/sealed"/state.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$PRIVATE/extract"
+          python - <<'PY'
+          import json,os,sqlite3
+          from pathlib import Path
+          from scripts.canonical_history_source import read_pointer,sha
+          p=read_pointer(); root=Path(os.environ['PRIVATE']); sealed=root/'sealed'; ext=root/'extract'
+          a=json.loads((sealed/'summary.json').read_text())
+          assert a['canonical_baseline_through']==p['through']=='2026-12-17' and a['canonical_baseline_release']==p['baseline_release_id'] and a['source_version']==p['version']==143
+          assert a['historical_through']=='2026-12-21' and a['full_day_census_ready'] and a['field_holds']==0 and a['matched_fields']==a['external_census_fields']==461
+          assert a['production_changed'] is False and a['score_ready'] is False and a['independent_current_window_spot_checks']=='PENDING'
+          census=json.loads((sealed/'rates-census.json').read_text())
+          days={x['date']:x for x in census}
+          dates=['2026-12-18','2026-12-19','2026-12-20','2026-12-21']
+          assert all(d in days and days[d]['expected']==days[d]['matched'] and days[d]['matched']>0 for d in dates)
+          base=ext/'stage239-work/restored'
+          m=json.loads((base/'manifest.json').read_text())
+          assert m['source_version']==143 and m['canonical_baseline_release']==p['baseline_release_id'] and m['target']=='2026-12-22'
+          v=m['views']['shared']; db=base/'shared/candidate.sqlite';ref=base/'shared/candidate-reference.csv'
+          assert sha(db)==v['database_sha256'] and sha(ref)==v['reference_sha256']
+          with sqlite3.connect(db.resolve().as_uri()+'?mode=ro',uri=True) as c:
+              assert c.execute('pragma quick_check').fetchone()==('ok',)
+              assert c.execute('select max(race_date) from historical_races').fetchone()==('2026-12-21',)
+              assert c.execute('select count(*) from historical_races where race_date>=?',('2026-12-26',)).fetchone()==(0,)
+          (root/'verified-bridge.json').write_text(json.dumps({'canonical_version':143,'baseline_through':p['through'],'historical_through':'2026-12-21','source_run':51046628955,'source_artifact':17542608617,'verified_days':{d:days[d] for d in dates},'score_ready':False}))
+          print('VERIFIED_RECENT_BRIDGE', (root/'verified-bridge.json').read_text(),flush=True)
+          PY
+      - name: Compare source against verified 18–21 December checkpoint
+        run: |
+          set -euo pipefail
+          umask 077
+          python - <<'PY'
+          import json,os,sqlite3,collections as C,re,hashlib
+          from pathlib import Path
+          import import_historical_ukie as I
+          from scripts import horse_identity_policy as H
+          w=Path(os.environ['RUNNER_TEMP'])/'stage248-kaggle'
+          root=Path(os.environ['PRIVATE'])
+          report=Path(os.environ['RUNNER_TEMP'])/'christmas-kaggle-report'
+          db=root/'extract/stage239-work/restored/shared/candidate.sqlite'
+          new=w/'recent-source.sqlite'
+          def ck(s):
+              x=I.normname(re.sub(r'\s*\((GB|IRE|AW|RH)\)\s*$','',s,flags=re.I))
+              return {'KEMPTONPARK':'KEMPTON','BANGOR':'BANGORONDEE','CHELMSFORDCITY':'CHELMSFORD','CATTERICKBR':'CATTERICK','CATTERICKBRIDGE':'CATTERICK'}.get(x,x)
+          def fetch(p):
+              rows=C.defaultdict(dict)
+              with sqlite3.connect(p.resolve().as_uri()+'?mode=ro',uri=True) as c:
+                  c.row_factory=sqlite3.Row
+                  for r in c.execute("select r.id,r.race_date,r.course,r.race_type,u.* from historical_races r join historical_runs u on u.race_id=r.id where race_date between '2026-12-18' and '2026-12-22'"):
+                      if str(r['outcome'] or '').upper().replace('-','') in ('NR','NONRUNNER','NON_RUNNER'):continue
+                      key=(r['race_date'],ck(r['course']))
+                      z=rows[key].setdefault(r['id'],[])
+                      z.append(dict(r))
+              return rows
+          a,b=fetch(db),fetch(new); counts=C.defaultdict(C.Counter); review=[]
+          def names(rs):return [H.key(H.split(r['horse_name'])[0]) for r in rs]
+          def norm(s):return I.normname(s or '')
+          def result(r):
+              if r['finish_pos'] is not None:return ('FINISHED',int(r['finish_pos']))
+              s=re.sub('[^A-Z0-9]','',str(r['outcome'] or '').upper())
+              return ({'P':'PU','PULLEDUP':'PU','FELL':'F','UNSEATEDRIDER':'UR','UNSEATED':'UR','DISQUALIFIED':'DQ','DSQ':'DQ'}.get(s,s),None)
+          for key,races in a.items():
+              d,co=key
+              for rid,old in races.items():
+                  counts[d]['canonical_fields']+=1
+                  matches=[(nr,rs) for nr,rs in b.get(key,{}).items() if len(set(names(rs)))==len(rs)==len(old) and set(names(rs))==set(names(old)) and len(set(names(old)))==len(old)]
+                  if len(matches)!=1:
+                      counts[d]['held_roster']+=1;review.append({'date':d,'course':co,'canonical_id':rid,'reason':'NO_UNIQUE_EXACT_ROSTER'});continue
+                  nr,rs=matches[0]; nmap=dict(zip(names(rs),rs))
+                  counts[d]['exact_roster']+=1
+                  reasons=C.Counter()
+                  for n,r in zip(names(old),old):
+                      z=nmap[n]
+                      parents=all(norm(r[k]) and norm(r[k])==norm(z[k]) for k in ('sire','dam'))
+                      ids=bool(r['horse_source_id'] and r['horse_source_id']==z['horse_source_id'])
+                      parent_conflict=any(norm(r[k]) and norm(z[k]) and norm(r[k])!=norm(z[k]) for k in ('sire','dam'))
+                      if parent_conflict or not (parents or ids):reasons['identity_unconfirmed']+=1
+                      if result(r)!=result(z):reasons['outcome_conflict']+=1
+                      if r['sp_decimal'] is not None and z['sp_decimal'] is not None and abs(r['sp_decimal']-z['sp_decimal'])>0.00001:reasons['sp_conflict']+=1
+                      if r['age'] and z['age'] and r['age']!=z['age']:reasons['age_conflict']+=1
+                  if reasons:
+                      counts[d]['held_identity_or_result']+=1;review.append({'date':d,'course':co,'canonical_id':rid,'source_id':nr,'reason':dict(reasons)})
+                  else:counts[d]['exact_identity_outcome_sp_field']+=1
+          for key,races in b.items():counts[key[0]]['source_fields']+=len(races)
+          result={'status':'OVERLAP_AUDIT_NOT_PROMOTED','version':int(os.environ['KAGGLE_VERSION']),'checkpoint_run':51046628955,'checkpoint_through':'2026-12-21','source_through':'2026-12-22','daily_counts':{d:dict(v) for d,v in sorted(counts.items())},'unresolved_review_fields':len(review),'new_day_requires_independent_census':'2026-12-22','score_ready':False,'production_changed':False}
+          (report/'overlap-audit.json').write_text(json.dumps(result,indent=2)+'\n')
+          (w/'overlap-review.json').write_text(json.dumps(review,indent=2)+'\n')
+          print('KAGGLE_OVERLAP_AUDIT',json.dumps(result),flush=True)
+          PY
+      - name: Seal recent candidate and audit evidence privately
+        run: |
+          set -euo pipefail
+          umask 077
+          w="$RUNNER_TEMP/stage248-kaggle"
+          r="$RUNNER_TEMP/christmas-kaggle-report"
+          tar -cz -C "$w" recent-source.sqlite overlap-review.json | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 --output "$r/recent-source-candidate.tar.gz.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          (cd "$r" && sha256sum *.json *.gpg > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: christmas-2026-kaggle-candidate-validation
+          path: ${{ runner.temp }}/christmas-kaggle-report/
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Remove private temporary files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/stage248-kaggle" "$HOME/.cache/kagglehub" "$RUNNER_TEMP/christmas-kaggle-checkpoint"
