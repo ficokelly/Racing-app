@@ -9,7 +9,8 @@ import base64
 import time
 import urllib.request
 import urllib.parse
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 from pathlib import Path
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -45,7 +46,12 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from scripts.stage209_dated_going import apply as apply_stage209_going
 
+coverage_start = datetime.now(ZoneInfo("Europe/Dublin")).date()
+fixture_coverage = {}
 for day in ("today", "tomorrow"):
+    coverage_date = (coverage_start + timedelta(days=int(day == "tomorrow"))).isoformat()
+    domestic_fixtures = 0
+    coverage_valid = True
     skip = 0
     while True:
         query = urllib.parse.urlencode({"day": day, "limit": 500, "skip": skip})
@@ -56,9 +62,16 @@ for day in ("today", "tomorrow"):
         with open_card_request(request, timeout=40) as response:
             data = json.load(response)
         racecards = data.get("racecards", [])
+        if not isinstance(data.get("racecards"), list) or any(k in data for k in ("error", "errors", "message", "detail")):
+            coverage_valid = False
         for race in racecards:
+            if not isinstance(race, dict) or not isinstance(race.get("region"), str) or not race["region"].strip():
+                coverage_valid = False
             if race.get("region") not in ("GB", "IRE"):
                 continue
+            domestic_fixtures += 1
+            if str(race.get("date"))[:10] != coverage_date:
+                coverage_valid = False
             metadata = {field: race.get(field) for field in RACE_FIELDS}
             # Preserve an externally confirmed abandonment even when the API is stale.
             if str(race.get("date"))[:10] == "2026-12-12" and str(race.get("course") or "").strip().casefold() == "doncaster":
@@ -91,11 +104,14 @@ for day in ("today", "tomorrow"):
             break
         skip += 500
         time.sleep(2)
+    if coverage_valid:
+        fixture_coverage[coverage_date] = domestic_fixtures
     time.sleep(2)
 
 output = {
     "collected_at": datetime.now(timezone.utc).isoformat(),
     "source": "The Racing API",
+    "fixture_coverage": fixture_coverage,
     "runners": all_runners,
 }
 Path("data").mkdir(exist_ok=True)

@@ -247,6 +247,7 @@ for race in races:
 snapshot = {
     "collected_at": collected_at,
     "races_returned": len(races),
+    "explicit_empty_feed": (isinstance(raw, list) and not raw) or (isinstance(raw, dict) and not any(k in raw for k in ("error", "errors", "message", "detail")) and len([k for k in ("races", "data", "results") if k in raw]) == 1 and any(isinstance(raw.get(k), list) and not raw[k] for k in ("races", "data", "results"))),
     "prices_collected": len(records),
     "prices": records
 }

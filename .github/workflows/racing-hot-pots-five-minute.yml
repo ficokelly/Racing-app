@@ -63,6 +63,7 @@ jobs:
           with open(os.environ['GITHUB_OUTPUT'],'a') as f: f.write(f'collect={str(needed).lower()}\n')
           PY
       - name: Collect one fresh odds snapshot
+        id: fresh_snapshot
         if: steps.guard.outputs.collect == 'true'
         env:
           PUNTERSEDGE_API_KEY: ${{ secrets.PUNTERSEDGE_API_KEY }}
@@ -74,15 +75,35 @@ jobs:
           import datetime as dt,json,os
           from pathlib import Path
           p=Path('data/latest-odds.json'); j=json.loads(p.read_text())
+          # Only accept a confirmed empty market from a successful odds response
+          # when a recent, complete independent racecard census agrees.
+          if j.get('explicit_empty_feed') is True and j.get('races_returned') == 0 and j.get('prices') == []:
+              from zoneinfo import ZoneInfo
+              local_day = dt.datetime.now(ZoneInfo('Europe/Dublin')).date()
+              days = [local_day.isoformat(), (local_day + dt.timedelta(days=1)).isoformat()]
+              try:
+                  cards = json.loads(Path('data/racecards.json').read_text())
+                  coverage = cards['fixture_coverage']
+                  age = (dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(cards['collected_at'].replace('Z', '+00:00'))).total_seconds()
+                  no_fixtures = (cards.get('source') == 'The Racing API' and 0 <= age <= 4500
+                                 and isinstance(cards['runners'], list) and isinstance(coverage, dict)
+                                 and all(type(coverage.get(day)) is int and coverage[day] == 0 for day in days)
+                                 and not any(str(row.get('date'))[:10] in days for row in cards['runners']))
+              except (OSError, ValueError, TypeError, KeyError, AttributeError): no_fixtures = False
+              if no_fixtures:
+                  print('NO_RACING: two current feeds confirm no domestic fixtures or markets; keeping last odds')
+                  with open(os.environ['GITHUB_OUTPUT'], 'a') as f: f.write('publish=false\n')
+                  raise SystemExit(0)
           assert isinstance(j.get('prices'),list) and j['prices'], 'Empty odds response; preserve published feed'
           assert any(isinstance(q,dict) and isinstance(q.get('decimal_odds'),(int,float)) and q['decimal_odds']>1 and not q.get('stale') for q in j['prices']), 'No usable odds; preserve published feed'
           stamp=dt.datetime.fromisoformat(j['collected_at'].replace('Z','+00:00'))
           age=(dt.datetime.now(dt.timezone.utc)-stamp).total_seconds()
           assert -120<=age<=600, 'Invalid collection timestamp'
           Path(os.environ['RUNNER_TEMP'],'stage162-odds.json').write_bytes(p.read_bytes())
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f: f.write('publish=true\n')
           PY
       - name: Merge snapshot onto latest main and publish without stale overwrite
-        if: steps.guard.outputs.collect == 'true'
+        if: steps.guard.outputs.collect == 'true' && steps.fresh_snapshot.outputs.publish == 'true'
         shell: bash
         run: |
           set -euo pipefail
