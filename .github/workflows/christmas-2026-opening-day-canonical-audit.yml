@@ -1,0 +1,120 @@
+name: Christmas 2026 opening day canonical form audit
+on:
+  push:
+    branches: [research/christmas-exact-trend-holdout-20261223]
+    paths: [.github/workflows/christmas-2026-opening-day-canonical-audit.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Restore approved canonical history into isolated temporary storage
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+          AUDIT_PRIVATE: ${{ runner.temp }}/christmas-26-private
+        run: |
+          set -euo pipefail
+          umask 077
+          python scripts/canonical_history_source.py "$AUDIT_PRIVATE" 2026-12-26
+      - name: Reconcile provisional identities against read-only canonical baseline
+        env:
+          AUDIT_PRIVATE: ${{ runner.temp }}/christmas-26-private
+        run: |
+          set -euo pipefail
+          umask 077
+          cat > "$RUNNER_TEMP/christmas_identity_audit.py" <<'PY'
+          import csv, json, sqlite3, re, unicodedata, collections, pathlib, os
+          P=pathlib.Path
+          root=P('research/christmas-2026-prospective')
+          entries=list(csv.DictReader((root/'entries-2026-12-26.csv').open()))
+          assert len(entries)==241 and len({x['irishracing_horse_id'] for x in entries})==241
+          assert collections.Counter(e['meeting'] for e in entries)=={'Kempton':47,'Leopardstown':100,'Limerick':94}
+          assert all(e['date']=='2026-12-26' and e['entry_status']=='provisional' for e in entries)
+          def norm(s):
+              return ''.join(x for x in unicodedata.normalize('NFKD',str(s or '').casefold()) if x.isascii() and x.isalnum())
+          aliases={'ire':'IRE','irl':'IRE','ireland':'IRE','gb':'GB','gbr':'GB','uk':'GB','greatbritain':'GB','unitedkingdom':'GB','fr':'FR','fra':'FR','france':'FR','ger':'GER','deu':'GER','germany':'GER','usa':'USA','us':'USA','unitedstates':'USA'}
+          def country(s):
+              k=norm(s)
+              return aliases.get(k,k.upper())
+          def key(s,co=''):
+              s=str(s or '')
+              m=re.search(r'\s*\(([A-Za-z]{2,3})\)\s*$',s)
+              if m and country(m[1]) in set(aliases.values()):
+                  s=s[:m.start()]
+              return norm(s)
+          target={}
+          for e in entries:
+              slug=e['horse_slug']
+              suffix='-'+e['breeding_country']
+              assert slug.endswith(suffix)
+              k=key(slug[:-len(suffix)])
+              target.setdefault(k,[]).append(e)
+          manifest=json.loads((P(os.environ['AUDIT_PRIVATE'])/'canonical-baseline-manifest.json').read_text())
+          through=manifest['through']
+          db=P(os.environ['AUDIT_PRIVATE'])/'shared/candidate.sqlite'
+          out=P(os.environ['AUDIT_PRIVATE'])/'audit'
+          out.mkdir(mode=0o700)
+          hits=collections.defaultdict(list)
+          with sqlite3.connect(db.resolve().as_uri()+'?mode=ro',uri=True) as conn:
+              required={'horse_name','horse_country','horse_source_id','race_id','age'}
+              assert required.issubset({r[1] for r in conn.execute('pragma table_info(historical_runs)')})
+              query="""SELECT u.horse_name,u.horse_country,u.horse_source_id,COUNT(*),MIN(r.race_date),MAX(r.race_date),MIN(CASE WHEN u.age BETWEEN 2 AND 25 THEN CAST(substr(r.race_date,1,4) AS INTEGER)-u.age END),MAX(CASE WHEN u.age BETWEEN 2 AND 25 THEN CAST(substr(r.race_date,1,4) AS INTEGER)-u.age END)
+              FROM historical_runs u JOIN historical_races r ON r.id=u.race_id
+              WHERE r.race_date <= ? GROUP BY u.horse_name,u.horse_country,u.horse_source_id"""
+              for name,c,id,n,first,last,ymin,ymax in conn.execute(query,(through,)):
+                  k=key(name,c)
+                  if k not in target:continue
+                  hits[k].append(dict(name=name,country=country(c),canonical_id=str(id or ''),runs=n,first=first,last=last,birth_min=ymin,birth_max=ymax))
+          rows=[]
+          for k,es in target.items():
+              for e in es:
+                  matches=hits.get(k,[])
+                  c=country(e['breeding_country'])
+                  same=[m for m in matches if m['country']==c]
+                  unknown=[m for m in matches if not m['country']]
+                  ids={m['canonical_id'] for m in same if m['canonical_id']}
+                  cohort_min=[m['birth_min'] for m in same if m['birth_min'] is not None]
+                  cohort_max=[m['birth_max'] for m in same if m['birth_max'] is not None]
+                  if not matches:status='NO_BASELINE_NAME_MATCH_NEEDS_EXTERNAL_DEBUTANT_OR_GAP_CHECK'
+                  elif not same:status='NAME_FOUND_COUNTRY_UNCONFIRMED_OR_CONFLICT'
+                  elif len(ids)!=1 or unknown or any(not m['canonical_id'] for m in same):status='MULTIPLE_OR_INCOMPLETE_CANONICAL_IDENTITIES'
+                  elif cohort_min and cohort_max and max(cohort_max)-min(cohort_min)>1:status='AGE_COHORT_CONFLICT'
+                  else:status='ONE_NAME_COUNTRY_CANDIDATE_VERIFY_EXTERNAL_IDENTITY'
+                  rows.append(dict(**e,status=status,canonical_candidate_count=len(same),name_match_count=len(matches),candidate_history_runs=sum(m['runs'] for m in same),candidate_last_run=max((m['last'] for m in same),default=None),candidates=matches,post_baseline_reconcile_required=True))
+          assert len(rows)==len(entries)
+          with (out/'horse-identity-audit.jsonl').open('w') as f:
+              for row in rows:f.write(json.dumps(row,ensure_ascii=False)+'\n')
+          counts=collections.Counter(r['status'] for r in rows)
+          per_meeting={m:dict(collections.Counter(r['status'] for r in rows if r['meeting']==m)) for m in sorted({r['meeting'] for r in rows})}
+          summary={'stage':'PROVISIONAL_CANONICAL_IDENTITY_SCREEN','target':'2026-12-26','canonical_version':manifest['version'],'canonical_through':through,'entries':len(rows),'races':len({(r['meeting'],r['off_time']) for r in rows}),'identity_screen_counts':dict(counts),'per_meeting':per_meeting,'requires_external_identity_and_post_baseline_audit':len(rows),'confirmed_complete_form':0,'score_ready':False,'publication_changed':False,'disclaimer':'Name+country candidates are not confirmed joins; unmatched is not proof of debutant. No career coverage claim until external identity, baseline coverage and subsequent starts are reconciled.'}
+          (out/'summary.json').write_text(json.dumps(summary,indent=2)+'\n')
+          print('CHRISTMAS_IDENTITY_SCREEN',json.dumps(summary),flush=True)
+          PY
+          python -m py_compile "$RUNNER_TEMP/christmas_identity_audit.py"
+          python "$RUNNER_TEMP/christmas_identity_audit.py"
+      - name: Seal horse-level research audit without exposing canonical source or identities
+        env:
+          HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+          AUDIT_PRIVATE: ${{ runner.temp }}/christmas-26-private
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/christmas-audit-results"
+          cp "$AUDIT_PRIVATE/audit/summary.json" "$RUNNER_TEMP/christmas-audit-results/summary.json"
+          tar -cz -C "$AUDIT_PRIVATE/audit" horse-identity-audit.jsonl summary.json | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 --output "$RUNNER_TEMP/christmas-audit-results/horse-identity-audit.tar.gz.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          test -s "$RUNNER_TEMP/christmas-audit-results/horse-identity-audit.tar.gz.gpg"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: christmas-2026-12-26-canonical-identity-audit
+          path: ${{ runner.temp }}/christmas-audit-results/
+          retention-days: 30
+      - name: Clean up private restored database
+        if: always()
+        run: rm -rf "${{ runner.temp }}/christmas-26-private" "${{ runner.temp }}/christmas_identity_audit.py"
