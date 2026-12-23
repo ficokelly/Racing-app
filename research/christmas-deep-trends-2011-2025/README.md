@@ -1,0 +1,1 @@
+Research only. Results from run 51346028684, historical editions 2011–2025; walk-forward 2023–2025. Do not use as live selections without independent validation. No target SP used for ranking. Four races without historical profiles excluded, five scored with fallback form. Generic condition matches provisional.
