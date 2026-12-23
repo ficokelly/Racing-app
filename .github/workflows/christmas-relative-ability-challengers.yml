@@ -1,0 +1,309 @@
+name: Christmas relative ability challengers
+on:
+  push:
+    branches: ['research/christmas-exact-trend-holdout-20261223']
+    paths: ['.github/workflows/christmas-relative-ability-challengers.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: christmas-relative-ability-challengers
+  cancel-in-progress: true
+jobs:
+  simulation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - name: Restore historical database and sealed original selections
+        run: |
+          set -euo pipefail
+          mkdir db base out
+          gh run download 43089770857 --repo "$GITHUB_REPOSITORY" --name stage2-historical-staging-database --dir db
+          for y in 2023 2024 2025; do
+            mkdir -p "base/$y"
+            gh run download 51346028684 --repo "$GITHUB_REPOSITORY" --name "christmas-deep-$y-locked-predictions" --dir "base/$y"
+            cp "base/$y/locked-$y.json" base/
+          done
+          test -s db/historical_ukie_staging.sqlite
+      - name: Freeze challenger specification
+        run: |
+          cat > experiment.py <<'PY'
+          import csv, json, sqlite3, math, collections as C, datetime as dt, pathlib as P, re, sys, hashlib, statistics as S
+          DB=P.Path("db/historical_ukie_staging.sqlite")
+          OUT=P.Path("out"); OUT.mkdir(exist_ok=True)
+          MODELS=("V1_DEEP_TRENDS","V2_WEIGHT_ABILITY","V3_OPPOSITION","V4_PROGRESSION","V5_RACE_TYPE")
+          def num(x):
+              try:
+                  v=float(x);return v if math.isfinite(v) and v>0 else None
+              except (ValueError,TypeError):return None
+          def normal(s):return re.sub(r"[^a-z0-9]+"," ",str(s or "").lower()).strip()
+          def date(s):return dt.date.fromisoformat(s[:10])
+          def key(r):return (normal(r["horse_name_norm"] or r["horse_name"]),normal(r["horse_country"]))
+          def valid(a,b):
+              x,y=num(a["age"]),num(b["age"])
+              return not(x and y and abs(int(a["race_date"][:4])-x-int(b["race_date"][:4])+y)>1)
+          def title(r):return normal(r.get("race_name") or "")
+          def code(r):
+              s=normal(r.get("race_type"));t=title(r)
+              if "chase" in s:return "chase"
+              if "hurdle" in s:return "hurdle"
+              if "nh flat" in s or "bumper" in t or "inh flat" in t:return "bumper"
+              if "flat" in s:return "flat"
+              return "unknown"
+          def typ(m):
+              t=m["race_type"].lower();n=m["race_name"].lower();s=m["series"].lower()
+              if "flat" in t:return "Bumper"
+              if "handicap" in n or "handicap" in s:return ("Novice " if "novice" in n else "")+"Handicap "+t
+              if "maiden" in n:return "Maiden "+t
+              if "juvenile" in n:return "Juvenile "+t
+              if "beginners" in n:return "Beginners "+t
+              if "novice" in n:return "Novice "+t
+              if "mares" in n:return "Mares "+t+" (non-HC)"
+              return "Open "+t+" (non-HC)"
+          def pos(r):return num(r.get("finish_pos"))
+          def win(r):return pos(r)==1
+          def top(r,n):return pos(r) is not None and pos(r)<=n
+          def mean(xs):
+              a=[x for x in xs if x is not None];return sum(a)/len(a) if a else None
+          def maxv(xs):
+              a=[x for x in xs if x is not None];return max(a) if a else None
+          def ratio(rs,fn):
+              return (sum(fn(r) for r in rs)+.5)/(len(rs)+1) if rs else None
+          def diff(a,b):return a-b if a is not None and b is not None else None
+          def read(n):return json.loads(P.Path(n).read_text())
+          def save(n,x):P.Path(n).write_text(json.dumps(x,indent=2,ensure_ascii=False,allow_nan=False)+"\n")
+          def conn():
+              cx=sqlite3.connect("file:"+DB.resolve().as_posix()+"?mode=ro",uri=True);cx.row_factory=sqlite3.Row;return cx
+          NR="lower(trim(coalesce(u.outcome,''))) not in ('nr','non runner','non-runner','nonrunner','withdrawn','n/r')"
+          FIELDS="u.race_id,u.horse_name,u.horse_name_norm,u.horse_country,u.foaled,u.age,u.sex,u.trainer,u.jockey,u.official_rating,u.weight_lbs,r.race_date,r.course,r.going,r.distance_f,r.race_type,r.race_class,d.pattern,d.race_name"
+          LABELS=",u.finish_pos,u.outcome,u.sp_decimal,u.rpr,u.topspeed,u.beaten"
+          def temp(cx,name,vals):
+              cx.execute("drop table if exists "+name);cx.execute("create temp table "+name+"(v text primary key)")
+              cx.executemany("insert or ignore into "+name+" values(?)",[(str(v),) for v in vals if v])
+          def load_fields(cx,ids,labels=False):
+              temp(cx,"race_ids",ids)
+              q="select "+FIELDS+(LABELS if labels else "")+" from race_ids s join historical_runs u on u.race_id=s.v join historical_races r on r.id=u.race_id left join stage65p_race_details d on d.race_id=r.id where "+NR
+              out=C.defaultdict(list)
+              for x in cx.execute(q):out[str(x["race_id"])].append(dict(x))
+              return out
+          def load_hist(cx,names,cutoff,lower="2005-01-01"):
+              temp(cx,"horse_names",names)
+              q="select "+FIELDS+LABELS+" from horse_names s join historical_runs u on u.horse_name_norm=s.v join historical_races r on r.id=u.race_id left join stage65p_race_details d on d.race_id=r.id where r.race_date>=? and r.race_date<? and "+NR+" order by r.race_date"
+              out=C.defaultdict(list)
+              for x in cx.execute(q,(lower,cutoff)):out[key(x)].append(dict(x))
+              return out
+          def recent_connections(cx,cutoff):
+              start=(date(cutoff)-dt.timedelta(days=14)).isoformat()
+              q="select u.trainer,u.jockey,u.finish_pos from historical_races r join historical_runs u on u.race_id=r.id where r.race_date>=? and r.race_date<? and "+NR
+              trainers=C.defaultdict(lambda:[0,0]);jockeys=C.defaultdict(lambda:[0,0])
+              for h in cx.execute(q,(start,cutoff)):
+                  for f,group in (("trainer",trainers),("jockey",jockeys)):
+                      if h[f]:
+                          v=group[normal(h[f])];v[0]+=1;v[1]+=int(num(h["finish_pos"])==1)
+              return trainers,jockeys
+          def history_for(r,hist,kind):
+              past=[h for h in hist.get(key(r),[]) if h["race_date"]<r["race_date"] and valid(r,h)]
+              same=[h for h in past if code(h)==kind or kind=="bumper" and code(h)=="flat" and ("nh flat" in normal(h["race_type"]) or "inh flat" in title(h))]
+              return past,same
+          def get_rivals(h,peers):
+              p=pos(h)
+              if not p:return []
+              candidates=[x for x in peers.get(str(h["race_id"]),[]) if key(x)!=key(h) and pos(x) and pos(x)>p]
+              return sorted(candidates,key=lambda x:(-(num(x["official_rating"]) or 0),pos(x),key(x)))[:3]
+          def percentile(values):
+              known=sorted(x for x in values if x is not None)
+              if len(known)<2 or known[0]==known[-1]:return [.5]*len(values)
+              import bisect
+              return [.5 if x is None else (bisect.bisect_left(known,x)+bisect.bisect_right(known,x)-1)/(2*(len(known)-1)) for x in values]
+          def blend(features,ranks,weights):
+              return sum(ranks[k]*w for k,w in weights.items())/sum(weights.values())
+          def form_features(r,kind,hc,hist,peers,rivals,connections,field_n,cutoff):
+              past,same=history_for(r,hist,kind)
+              recent=same[-5:];last3=same[-3:];day=date(r["race_date"]);orr=num(r["official_rating"]);wt=num(r["weight_lbs"]);trip=num(r["distance_f"]);going=normal(r["going"])
+              # Previous recorded RPR/TS are performance proxies, never today's ratings.
+              rprs=[num(h["rpr"]) for h in last3];recent_rpr=mean(rprs);rpr_peak=maxv(rprs);ts=mean([num(h["topspeed"]) for h in last3])
+              # Winning handicap marks: same discipline, past actual handicap wins within 24 months.
+              wh=[h for h in same if win(h) and "handicap" in title(h) and (day-date(h["race_date"])).days<=730 and num(h["official_rating"])]
+              last_win_mark=num(wh[-1]["official_rating"]) if wh else None
+              highest_win_mark=maxv([num(h["official_rating"]) for h in wh])
+              weight_success=[h for h in same if wt and num(h["weight_lbs"]) and num(h["weight_lbs"])>=wt-2]
+              # Current actual weight reflects known terms; no extra adjustment for inferred sex/age/penalties.
+              f=dict(net_or=diff(orr,wt),net_rpr=diff(recent_rpr,wt),mark_last_win=diff(last_win_mark,orr),mark_best_win=diff(highest_win_mark,orr),rpr_vs_mark=diff(recent_rpr,orr),weight_success=ratio(weight_success,lambda h:top(h,3)))
+              # Strength of prior fields and best beaten opponents; all observed before cutoff.
+              strongest=[];field_strength=[];collateral=[];race_results=[]
+              for h in recent:
+                  rr=peers.get(str(h["race_id"]),[])
+                  rated=[num(p["official_rating"]) for p in rr if key(p)!=key(h) and num(p["official_rating"])]
+                  if rated and pos(h):
+                      # Strong-field performance gives more credit to high finishing positions.
+                      field_strength.append(mean(sorted(rated,reverse=True)[:3])-3*(min(pos(h),10)-1))
+                  rs=get_rivals(h,peers); strongest.extend(num(p["official_rating"]) for p in rs if num(p["official_rating"]))
+                  if top(h,3):
+                      for p in rs:
+                          later=[x for x in rivals.get(key(p),[]) if valid(p,x) and h["race_date"]<x["race_date"]<cutoff and (date(x["race_date"])-date(h["race_date"])).days<=180]
+                          if later:collateral.append(any(win(x) for x in later))
+              f.update(strongest_beaten=maxv(strongest),field_quality=mean(field_strength),collateral=(sum(collateral)+.5)/(len(collateral)+1) if collateral else None)
+              # Progression (rating change, recent performance, completion, suitability and connections).
+              observed=[num(h["rpr"]) for h in same[-5:] if num(h["rpr"])]
+              progress=(mean(observed[-2:])-mean(observed[:-2])) if len(observed)>=3 else None
+              near=[h for h in same if trip and num(h["distance_f"]) and abs(num(h["distance_f"])-trip)<=1.5]
+              ground=[h for h in same if going and normal(h["going"])==going]
+              course=[h for h in same if normal(h["course"])==normal(r["course"])]
+              comparable_fields=[h for h in recent if abs(len(peers.get(str(h["race_id"]),[]))-field_n)<=3 and peers.get(str(h["race_id"]))]
+              tr,jk=connections
+              def sr(group,name):
+                  n,w=group.get(normal(name),[0,0]);return (w+1)/(n+8) if n else None
+              f.update(recent_rpr=recent_rpr,topspeed=ts,progress=progress,recent_finish=ratio(last3,lambda h:top(h,3)),completion=ratio(same[-8:],lambda h:pos(h) is not None),distance_fit=ratio(near,lambda h:top(h,3)),going_fit=ratio(ground,lambda h:top(h,3)),course_fit=ratio(course,lambda h:top(h,3)),field_fit=ratio(comparable_fields,lambda h:top(h,3)),trainer14=sr(tr,r["trainer"]),jockey14=sr(jk,r["jockey"]))
+              evidence=dict(career_runs=len(past),discipline_runs=len(same),recent_rpr_runs=len([x for x in rprs if x is not None]),prior_handicap_wins_with_mark=len(wh),collateral_rivals=len(collateral),current_mark=orr,current_weight=wt,age=num(r["age"]),sex=r["sex"],last_win_mark=last_win_mark,highest_win_mark=highest_win_mark)
+              return f,evidence
+          def weights_for(t):
+              if "Handicap" in t:return (.40,.35,.10,.15)
+              if t.startswith("Open") or t.startswith("Mares"):return (.30,.45,.15,.10)
+              if t.startswith("Novice") or t.startswith("Beginners"):return (.40,.20,.20,.20)
+              if t.startswith("Maiden") or t=="Bumper":return (.40,.10,.20,.30)
+              return (.40,.25,.15,.20)
+          def score(year):
+              # Only the sealed baseline predictions for this fold are loaded, not settled selections.
+              base=read(f"base/locked-{year}.json");cutoff=f"{year}-12-26"
+              cx=conn();fields=load_fields(cx,[x["meta"]["stage2_race_id"] for x in base["selections"]])
+              allr=[r for vs in fields.values() for r in vs];hist=load_hist(cx,{r["horse_name_norm"] for r in allr},cutoff)
+              races=set()
+              for x in base["selections"]:
+                  m=x["meta"];kind="bumper" if typ(m)=="Bumper" else m["race_type"].lower()
+                  for r in fields[m["stage2_race_id"]]:
+                      _,same=history_for(r,hist,kind);races.update(str(h["race_id"]) for h in same[-5:])
+              peers=load_fields(cx,races,True)
+              # Rivals may be observed on later pre-meeting dates, never on a target date.
+              names=set()
+              for x in base["selections"]:
+                  m=x["meta"];kind="bumper" if typ(m)=="Bumper" else m["race_type"].lower()
+                  for r in fields[m["stage2_race_id"]]:
+                      _,same=history_for(r,hist,kind)
+                      for h in same[-5:]:
+                          if top(h,3):names.update(p["horse_name_norm"] for p in get_rivals(h,peers))
+              rivals=load_hist(cx,names,cutoff,(date(cutoff)-dt.timedelta(days=900)).isoformat())
+              conns=recent_connections(cx,cutoff);cx.close()
+              print("SOURCE_AUDIT",year,len(base["selections"]),len(allr),len(races),len(names),flush=True)
+              locked=[];coverage=C.Counter();group_coverage=C.Counter()
+              for x in base["selections"]:
+                  m=x["meta"];t=typ(m);hc="Handicap" in t;kind="bumper" if t=="Bumper" else m["race_type"].lower()
+                  field=fields[m["stage2_race_id"]]
+                  h={key(r):r for r in field};orig=x["models"]["DEEP_TRENDS"]["rankings"]
+                  if len(h)!=len(field) or set(h)!=set(tuple(q["horse_key"]) for q in orig):raise ValueError("field mismatch "+m["race_name"])
+                  rr=[]
+                  for q in orig:
+                      r=h[tuple(q["horse_key"])];f,e=form_features(r,kind,hc,hist,peers,rivals,conns,len(field),cutoff)
+                      rr.append(dict(horse=q["horse"],horse_key=q["horse_key"],baseline=q["score"],baseline_form=q["form"],features=f,evidence=e))
+                      for k,v in f.items():coverage[k]+=int(v is not None)
+                      group_coverage["runners"]+=1
+                      if hc:group_coverage["handicap_runners"]+=1;group_coverage["handicap_previous_win_mark"]+=int(f["mark_last_win"] is not None)
+                      else:group_coverage["nonhandicap_runners"]+=1;group_coverage["nonhandicap_net_or"]+=int(f["net_or"] is not None)
+                  feature_names=list(rr[0]["features"]);norms={k:percentile([r["features"][k] for r in rr]) for k in feature_names}
+                  for i,r in enumerate(rr):
+                      ranks={k:v[i] for k,v in norms.items()}
+                      w=({"mark_last_win":.25,"mark_best_win":.10,"rpr_vs_mark":.35,"net_or":.10,"weight_success":.20} if hc else {"net_or":.50,"net_rpr":.40,"weight_success":.10})
+                      q={"strongest_beaten":.35,"field_quality":.40,"collateral":.25}
+                      p={"recent_rpr":.20,"topspeed":.10,"progress":.16,"recent_finish":.10,"completion":.10,"distance_fit":.10,"going_fit":.07,"course_fit":.05,"field_fit":.04,"trainer14":.04,"jockey14":.04}
+                      r["weight"]=blend(r["features"],ranks,w);r["opposition"]=blend(r["features"],ranks,q);r["progression"]=blend(r["features"],ranks,p)
+                  models={}
+                  # Fixed, predeclared blends, not tuned using the test years.
+                  for model,ww in zip(MODELS,[(1,0,0,0),(.65,.35,0,0),(.55,.25,.20,0),(.45,.25,.15,.15),weights_for(t)]):
+                      scored=[]
+                      for r in rr:
+                          sc=sum(a*b for a,b in zip(ww,[r["baseline"],r["weight"],r["opposition"],r["progression"]]))
+                          scored.append(dict(**r,score=sc))
+                      scored.sort(key=lambda r:(-r["score"],-r["baseline"],-r["baseline_form"],tuple(r["horse_key"])))
+                      # V1 exactly reuses the originally locked order including tie-breaks.
+                      if model==MODELS[0]:
+                          d={tuple(r["horse_key"]):r for r in scored};scored=[d[tuple(r["horse_key"])] for r in orig]
+                      models[model]=dict(rank1=scored[0],rank2=scored[1],rankings=scored,weights=ww)
+                  locked.append(dict(meta=m,type=t,handicap=hc,active=x["trend_active"],editions=x["editions"],models=models))
+              p=OUT/f"locked-{year}.json";save(p,dict(year=year,cutoff=cutoff,selections=locked,missing=base["missing"],coverage=dict(coverage),group_coverage=dict(group_coverage)))
+              print("LOCKED",year,len(locked),hashlib.sha256(p.read_bytes()).hexdigest(),json.dumps(dict(group_coverage)),json.dumps(dict(coverage)),flush=True)
+          def metrics(rows):
+              n=len(rows);priced=[r for r in rows if r["pnl"] is not None];p=sum(r["pnl"] for r in priced);w=sum(r["win"] for r in rows)
+              return dict(n=n,wins=w,sr=100*w/n if n else None,roi=100*p/len(priced) if priced else None,profit=p,rank2_wins=sum(r["rank2_win"] for r in rows),priced=len(priced))
+          def settle(year):
+              p=OUT/f"locked-{year}.json";data=read(p);cx=conn();fields=load_fields(cx,[x["meta"]["stage2_race_id"] for x in data["selections"]],True);cx.close();rows=[]
+              for x in data["selections"]:
+                  f=fields[x["meta"]["stage2_race_id"]];h={key(r):r for r in f};w=[r for r in f if win(r)]
+                  if not w or len(h)!=len(f):raise ValueError("invalid settlement")
+                  for model,a in x["models"].items():
+                      r=h[tuple(a["rank1"]["horse_key"])];r2=h[tuple(a["rank2"]["horse_key"])];sp=num(r["sp_decimal"]);won=win(r)
+                      pnl=sp/len(w)-1 if won and sp and sp>1 else (None if won else -1)
+                      rows.append(dict(year=year,course=x["meta"]["meeting"],race=x["meta"]["race_name"],series=x["meta"]["series"],type=x["type"],handicap=x["handicap"],model=model,horse=r["horse_name"],sp=sp,win=int(won),pnl=pnl,rank2=r2["horse_name"],rank2_win=int(win(r2))))
+              save(OUT/f"settled-{year}.json",dict(results=rows,sha256=hashlib.sha256(p.read_bytes()).hexdigest()))
+              print("YEAR_RESULT",year,json.dumps({m:metrics([r for r in rows if r["model"]==m]) for m in MODELS}),flush=True)
+          def final():
+              rows=[r for y in (2023,2024,2025) for r in read(OUT/f"settled-{y}.json")["results"]]
+              result={}
+              for m in MODELS:
+                  q=[r for r in rows if r["model"]==m]
+                  result[m]={}
+                  for c in ("Combined","Kempton","Leopardstown"):
+                      g=[r for r in q if c=="Combined" or r["course"]==c]
+                      result[m][c]=dict(all=metrics(g),handicap=metrics([r for r in g if r["handicap"]]),non_handicap=metrics([r for r in g if not r["handicap"]]),types={t:metrics([r for r in g if r["type"]==t]) for t in sorted(set(r["type"] for r in g))},years={y:metrics([r for r in g if r["year"]==y]) for y in (2023,2024,2025)})
+                      print("TOTAL_RESULT",m,c,json.dumps({k:v for k,v in result[m][c].items() if k not in ("types","years")}),flush=True)
+                      print("TYPE_RESULT",m,c,json.dumps(result[m][c]["types"]),flush=True)
+              save(OUT/"summary.json",result)
+              with open(OUT/"settled-all.csv","w",newline="",encoding="utf-8") as f:
+                  writer=csv.DictWriter(f,fieldnames=list(rows[0]));writer.writeheader();writer.writerows(rows)
+          if sys.argv[1]=="score":score(int(sys.argv[2]))
+          elif sys.argv[1]=="settle":settle(int(sys.argv[2]))
+          else:final()
+          PY
+          python -m py_compile experiment.py
+          sha256sum experiment.py > out/scoring-specification.sha256
+          cp experiment.py out/scoring-specification.py
+      - name: Score 2023 using exclusively pre-meeting data
+        run: python experiment.py score 2023
+      - name: Seal 2023 challenger predictions
+        uses: actions/upload-artifact@v4
+        with:
+          name: christmas-challengers-2023-locked
+          path: |
+            out/locked-2023.json
+            out/scoring-specification.sha256
+          retention-days: 90
+          if-no-files-found: error
+      - name: Reveal 2023 outcomes and settle
+        run: python experiment.py settle 2023
+      - name: Score 2024 using exclusively pre-meeting data
+        run: python experiment.py score 2024
+      - name: Seal 2024 challenger predictions
+        uses: actions/upload-artifact@v4
+        with:
+          name: christmas-challengers-2024-locked
+          path: |
+            out/locked-2024.json
+            out/scoring-specification.sha256
+          retention-days: 90
+          if-no-files-found: error
+      - name: Reveal 2024 outcomes and settle
+        run: python experiment.py settle 2024
+      - name: Score 2025 using exclusively pre-meeting data
+        run: python experiment.py score 2025
+      - name: Seal 2025 challenger predictions
+        uses: actions/upload-artifact@v4
+        with:
+          name: christmas-challengers-2025-locked
+          path: |
+            out/locked-2025.json
+            out/scoring-specification.sha256
+          retention-days: 90
+          if-no-files-found: error
+      - name: Reveal 2025 outcomes and settle
+        run: python experiment.py settle 2025
+      - name: Summarize performance
+        run: python experiment.py final
+      - name: Save complete comparison and pre-race evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: christmas-relative-ability-challenger-results
+          path: out/
+          if-no-files-found: error
+          retention-days: 90
