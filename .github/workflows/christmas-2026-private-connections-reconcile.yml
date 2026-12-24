@@ -1,0 +1,138 @@
+name: Christmas 2026 private connections refresh and feature reconciliation
+on:
+  push:
+    branches: [research/christmas-exact-trend-holdout-20261223]
+    paths: [.github/workflows/christmas-2026-private-connections-reconcile.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  historical-readback-and-connections:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Restore exact sealed private history read-only
+        run: |
+          set -euo pipefail
+          umask 077
+          root="$RUNNER_TEMP/christmas-next-stage"
+          mkdir -m 700 "$root" "$root/backup" "$root/extract" "$root/out" "$root/gnupg"
+          echo "PRIVATE=$root" >> "$GITHUB_ENV"
+          export GNUPGHOME="$root/gnupg"
+          run=51551664772
+          aid=17754921632
+          digest=9737ae2d38fc271d62ff4e61b3dfb94d76701f56cdf31d646fb699aa580298b2
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$digest" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$root/backup/archive.zip"
+          echo "$digest  $root/backup/archive.zip" | sha256sum --check
+          unzip -q "$root/backup/archive.zip" -d "$root/backup"
+          rm "$root/backup/archive.zip"
+          (cd "$root/backup" && sha256sum --check --strict SHA256SUMS)
+          cat "$root/backup"/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$root/extract"
+      - name: Compare all 12 amended performance records to independent published facts
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os,json,sqlite3,hashlib
+          from pathlib import Path
+          root=Path(os.environ["PRIVATE"]); base=root/"extract"; manifest=json.loads((base/"christmas-history-manifest.json").read_text())
+          db=base/"shared/candidate.sqlite"; ref=base/"shared/candidate-reference.csv"
+          def sha(p):
+              with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+          assert sha(db)==manifest["db_sha256"] and sha(ref)==manifest["reference_sha256"]
+          assert manifest["historical_through"]=="2026-12-22"
+          # TS, RPR, cumulative physical margin as displayed by Racing Post; physical
+          # order is distinct from official adjudicated place. Never recompute margins
+          # from the amended placing, or replace historical commentary with paraphrases.
+          facts={"DAVYCROCKETT":[87,87,"1.5"],"SOLNESS":[87,87,"1.75"],"KALEOAMETSA":[67,68,"10.25"],"GLITTERINGGEM":[57,59,"16.25"],"AITEALL":[43,49,"25.75"],"KEEPITTOGETHER":[10,16,"42.75"],"NOTHINGBUTADREAM":[6,14,"47.5"],"METALLIC":[None,None,"91.5"],"ONLYTHERIVERKNOWS":[None,None,"99.5"],"SHIRZAN":[85,85,None],"FRATAS":[98,119,"neck"],"SHODA":[94,116,None]}
+          sources={"tramore":["https://www.racingpost.com/results/200/tramore/2026-08-15/926484/","https://www.sportinglife.com/racing/results/2026-08-15/tramore/933411/griffin-auctioneers-maiden","https://www.irishracing.com/raceresults/Sat-15th-Aug-2026/Tramore/1725"],"thurles":["https://www.racingpost.com/results/198/thurles/2026-11-12/933087/","https://www.sportinglife.com/racing/results/2026-11-12/thurles/948004/book-your-christmas-party-here-on-december-19th-mares-handicap-hurdle","https://www.irishracing.com/news/stewards-working-overtime-as-second-result-amended-at-thurles/268584"]}
+          detail=[]
+          def eq(a,b):
+              if b is None:return a in (None,"","-","–")
+              try:return float(a)==float(b)
+              except (ValueError,TypeError):return False
+          with sqlite3.connect(f"file:{db}?mode=ro",uri=True) as c:
+              c.row_factory=sqlite3.Row
+              for f in manifest["feature_flags_pending"]:
+                  rows=c.execute("select horse_name,finish_pos,outcome,topspeed,rpr,beaten,race_comment from historical_runs where race_id=? and runner_key=?",(f["race_id"],f["runner_key"])).fetchall()
+                  assert len(rows)==1
+                  z=dict(rows[0]);ts,rpr,margin=facts[f["runner_key"].split(":",1)[1]]
+                  source=sources["tramore" if ":tramore_ire:" in f["race_id"] else "thurles"]
+                  detail.append({"flag":f,"recorded":{"horse_name":z["horse_name"],"finish_pos":z["finish_pos"],"outcome":z["outcome"],"topspeed":z["topspeed"],"rpr":z["rpr"],"beaten":z["beaten"],"comment_present":bool(z["race_comment"])},"external":{"topspeed":ts,"rpr":rpr,"physical_margin_to_first_past_post":margin,"source_urls":source,"comment_available":True},"ts_agrees":eq(z["topspeed"],ts),"rpr_agrees":eq(z["rpr"],rpr),"numeric_margin_agrees":eq(z["beaten"],margin) if margin is not None and margin!="neck" else None,"comment_status":"published account exists; original wording/feature semantics not automatically verified","score_ready":False})
+          assert len(detail)==len(facts)==12
+          (root/"feature-review.json").write_text(json.dumps(detail,indent=2))
+          summary={"stage":"INDEPENDENT_FEATURE_COMPARISON","records":len(detail),"ts_agrees":sum(x["ts_agrees"] for x in detail),"rpr_agrees":sum(x["rpr_agrees"] for x in detail),"numeric_margin_agrees":sum(x["numeric_margin_agrees"] is True for x in detail),"review_required":True,"changes":0,"score_ready":False}
+          (root/"out/feature-summary.json").write_text(json.dumps(summary,indent=2))
+          print(json.dumps(summary))
+          PY
+      - name: Precompute December 26 connections rates using verified Rules history
+        run: |
+          set -euo pipefail
+          PYTHONPATH=. python - <<'PY'
+          import os,sqlite3,json,csv,datetime,collections
+          from pathlib import Path
+          from scripts import rules_race_scope as scope
+          root=Path(os.environ["PRIVATE"]);base=root/"extract"; db=base/"shared/candidate.sqlite";ref=base/"shared/candidate-reference.csv"
+          start="2026-12-12";end="2026-12-25"
+          with sqlite3.connect(f"file:{db}?mode=ro",uri=True) as c:
+              c.row_factory=sqlite3.Row
+              races={r["id"]:dict(r) for r in c.execute("select id,race_date,race_type from historical_races where race_date between ? and ?",(start,end))}
+              allowed=set(); excluded=collections.Counter(); covered=set()
+              with ref.open(encoding="utf-8-sig",newline="") as f:
+                  for item in csv.DictReader(f):
+                      rid=item.get("stage2_race_id")
+                      if rid not in races:continue
+                      r=races[rid];covered.add(rid)
+                      flag=scope.classify(r["race_type"],item.get("race_name"),item.get("region_scope"))
+                      if flag==scope.RULES:allowed.add(rid)
+                      else:excluded[flag]+=1
+              assert not (set(races)-covered),"Missing region reference for recent race"
+              counts={"trainer":collections.defaultdict(lambda:[0,0]),"jockey":collections.defaultdict(lambda:[0,0])};missing=collections.Counter(); outcomes=collections.Counter(); days=collections.Counter()
+              for r in c.execute("select u.race_id,u.trainer,u.jockey,u.finish_pos,u.outcome,r.race_date from historical_runs u join historical_races r on r.id=u.race_id where r.race_date between ? and ?",(start,end)):
+                  if r["race_id"] not in allowed:continue
+                  outcome=str(r["outcome"] or "").strip().upper()
+                  outcomes[outcome]+=1
+                  if outcome in ("NR","NON RUNNER","NON-RUNNER","NONRUNNER"):continue
+                  days[r["race_date"]]+=1
+                  for key in counts:
+                      name=str(r[key] or "").strip()
+                      if not name:missing[key]+=1;continue
+                      counts[key][name][0]+=1
+                      counts[key][name][1]+=int(r["finish_pos"]==1)
+          # Exact database labels only, not merged by fuzzy names. The final refresh
+          # must reconcile aliases with declared connections and confirm the no-racing dates.
+          result={k:[{"name":n,"starts":v[0],"wins":v[1],"strike_rate_pct":100*v[1]/v[0]} for n,v in sorted(c.items())] for k,c in counts.items()}
+          info={"window_start":start,"window_end":end,"database_through":"2026-12-22","eligible_races":len(allowed),"excluded":dict(excluded),"missing_connections":dict(missing),"race_days":dict(days),"outcomes":dict(outcomes),"status":"CANDIDATE_EXACT_LABEL_COUNTS_PENDING_DECLARATION_ALIAS_AND_HOLIDAY_VALIDATION","score_ready":False}
+          (root/"connections.json").write_text(json.dumps({"coverage":info,"connections":result},indent=2))
+          (root/"out/connections-summary.json").write_text(json.dumps({**info,"trainer_labels":len(result["trainer"]),"jockey_labels":len(result["jockey"])},indent=2))
+          print(json.dumps(info))
+          PY
+      - name: Seal private review and connection candidates
+        if: always()
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$PRIVATE/gnupg"
+          for name in feature-review connections; do
+            if test -f "$PRIVATE/$name.json"; then
+              gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 3<<<"$HISTORY_BACKUP_PASSPHRASE" --output "$PRIVATE/out/$name.json.gpg" "$PRIVATE/$name.json"
+            fi
+          done
+          (cd "$PRIVATE/out" && if compgen -G '*.json' >/dev/null; then sha256sum *.json *.gpg > SHA256SUMS; fi)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: christmas-2026-connections-reconcile-private-evidence
+          path: ${{ env.PRIVATE }}/out/
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Cleanup private work
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/christmas-next-stage"
