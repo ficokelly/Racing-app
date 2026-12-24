@@ -1,0 +1,97 @@
+name: Christmas 2026 opening-day declaration identity reconciliation
+on:
+  push:
+    branches: [research/christmas-exact-trend-holdout-20261223]
+    paths: [.github/workflows/christmas-2026-opening-day-card-reconcile.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  reconcile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Restore exact sealed private history read-only
+        run: |
+          set -euo pipefail
+          umask 077
+          root="$RUNNER_TEMP/christmas-next-stage"
+          mkdir -m 700 "$root" "$root/backup" "$root/extract" "$root/out" "$root/gnupg"
+          echo "PRIVATE=$root" >> "$GITHUB_ENV"
+          export GNUPGHOME="$root/gnupg"
+          run=51551664772
+          aid=17754921632
+          digest=9737ae2d38fc271d62ff4e61b3dfb94d76701f56cdf31d646fb699aa580298b2
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$digest" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$root/backup/archive.zip"
+          echo "$digest  $root/backup/archive.zip" | sha256sum --check
+          unzip -q "$root/backup/archive.zip" -d "$root/backup"
+          rm "$root/backup/archive.zip"
+          (cd "$root/backup" && sha256sum --check --strict SHA256SUMS)
+          cat "$root/backup"/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$root/extract"
+      - name: Match every active candidate to historical pedigree and list genuine gaps
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os,json,sqlite3,hashlib,collections,re,unicodedata
+          from pathlib import Path
+          root=Path(os.environ["PRIVATE"]);base=root/"extract";db=base/"shared/candidate.sqlite"
+          manifest=json.loads((base/"christmas-history-manifest.json").read_text())
+          with db.open("rb") as f:assert hashlib.file_digest(f,"sha256").hexdigest()==manifest["db_sha256"]
+          p=Path("research/christmas-2026-prospective/opening-day-two-source-card-candidates-20261224.json")
+          d=json.loads(p.read_bytes()); assert len(d["races"])==20 and sum(len(r["runners"]) for r in d["races"])==238
+          assert all(r["active_candidate_field_match"] for r in d["races"])
+          def norm(s):
+              s=unicodedata.normalize("NFKD",str(s or "")).encode("ascii","ignore").decode().upper()
+              return re.sub(r"[^A-Z0-9]","",re.sub(r"\s+(?:\((?:IRE|GB|FR|USA|GER|AUS|NZ|CAN|ITY|SPA|JPN)\)|(?:IRE|GB|FR|USA|GER|AUS|NZ|CAN|ITY|SPA|JPN))\s*$","",s))
+          def country(s):
+              m=re.search(r"\s+\(?([A-Z]{2,3})\)?$",str(s or ""));return m.group(1) if m else None
+          detail=[]; cnt=collections.Counter()
+          with sqlite3.connect(f"file:{db}?mode=ro",uri=True) as c:
+              c.row_factory=sqlite3.Row
+              assert c.execute("select max(race_date) from historical_races").fetchone()[0]=="2026-12-22"
+              for r in d["races"]:
+                  for h in r["runners"]+r["reserves"]:
+                      x=h.get("secondary") or h
+                      key=norm(h["horse"]);sire=norm(x.get("sire"));dam=norm(x.get("dam"));co=country(x["horse"])
+                      rows=[dict(z) for z in c.execute("select u.horse_name,u.horse_country,u.horse_source_id,u.sire,u.dam,u.foaled,u.age,u.race_id,u.runner_key,r.race_date,r.course,r.race_type from historical_runs u join historical_races r on r.id=u.race_id where u.horse_name_norm=? order by r.race_date desc",(key,))]
+                      exact=[z for z in rows if sire and dam and norm(z["sire"])==sire and norm(z["dam"])==dam and (not co or not z["horse_country"] or str(z["horse_country"]).upper()==co)]
+                      age=h.get("age") or x.get("age")
+                      exact=[z for z in exact if not age or not z["age"] or int(z["age"])+2026-int(z["race_date"][:4])==int(age)]
+                      ids=sorted({str(z["horse_source_id"]) for z in exact if z["horse_source_id"]})
+                      divergent=[z for z in rows if z not in exact]
+                      # No name-only match and no assumption a missing match is a debutant.
+                      if not rows:status="NO_NAME_HISTORY_REQUIRES_EXTERNAL_DEBUT_OR_RECOVERY"
+                      elif not exact:status="PEDIGREE_OR_AGE_IDENTITY_REVIEW"
+                      elif divergent:status="EXACT_PEDIGREE_WITH_OTHER_ROWS_REVIEW"
+                      elif len(ids)>1:status="MULTIPLE_SOURCE_IDS_REVIEW"
+                      else:status="EXACT_PEDIGREE_CANDIDATE"
+                      cnt[(h["status"],status)]+=1
+                      detail.append({"meeting":r["meeting"],"time":r["time"],"horse":h["horse"],"runner_status":h["status"],"identity_status":status,"exact_rows":len(exact),"name_rows":len(rows),"candidate_source_ids":ids,"last_exact_history":exact[0] if exact else None,"date_range_verified":False,"form_complete":False})
+          (root/"identity.json").write_text(json.dumps(detail,indent=2))
+          report={"stage":"DECLARATION_IDENTITY_CANDIDATE_RECONCILIATION","active_runners":238,"unconfirmed_reserves":3,"races":20,"status_counts":[{"runner_status":k[0],"status":k[1],"count":v} for k,v in sorted(cnt.items())],"score_ready":False,"source_file_sha256":hashlib.sha256(p.read_bytes()).hexdigest(),"database_sha256":manifest["db_sha256"]}
+          (root/"out/summary.json").write_text(json.dumps(report,indent=2))
+          print(json.dumps(report))
+          PY
+      - name: Seal private review
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$PRIVATE/gnupg"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 3<<<"$HISTORY_BACKUP_PASSPHRASE" --output "$PRIVATE/out/identity.json.gpg" "$PRIVATE/identity.json"
+          (cd "$PRIVATE/out" && sha256sum *.json *.gpg > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: christmas-2026-opening-day-two-source-identity-review
+          path: ${{ env.PRIVATE }}/out/
+          retention-days: 30
+      - name: Cleanup private work
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/christmas-next-stage"
