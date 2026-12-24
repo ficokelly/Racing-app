@@ -1,0 +1,111 @@
+name: Christmas external career reconciliation
+on:
+  push:
+    branches: [research/christmas-exact-trend-holdout-20261223]
+    paths: ['.github/workflows/christmas-opening-external-career-reconciliation.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  reconcile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            research/christmas-2026-prospective
+      - name: Restore pinned private history
+        run: |
+          set -euo pipefail
+          umask 077
+          root="$RUNNER_TEMP/christmas-career-reconcile"
+          mkdir -m 700 "$root" "$root/backup" "$root/extract" "$root/out" "$root/gnupg"
+          echo "PRIVATE=$root" >> "$GITHUB_ENV"
+          export GNUPGHOME="$root/gnupg"
+          run=51551664772; aid=17754921632; digest=9737ae2d38fc271d62ff4e61b3dfb94d76701f56cdf31d646fb699aa580298b2
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$digest" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$root/backup/archive.zip"
+          echo "$digest  $root/backup/archive.zip" | sha256sum --check
+          unzip -q "$root/backup/archive.zip" -d "$root/backup"
+          rm "$root/backup/archive.zip"
+          (cd "$root/backup" && sha256sum --check --strict SHA256SUMS)
+          cat "$root/backup"/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$root/extract"
+      - name: Reconcile external career dates with exact pedigree and isolate recovery rows
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os,json,sqlite3,hashlib,collections,re,unicodedata
+          from pathlib import Path
+          root=Path(os.environ["PRIVATE"]);base=root/"extract";db=base/"shared/candidate.sqlite"
+          manifest=json.loads((base/"christmas-history-manifest.json").read_text())
+          with db.open("rb") as f:assert hashlib.file_digest(f,"sha256").hexdigest()==manifest["db_sha256"]
+          p=Path("research/christmas-2026-prospective")
+          missing=json.loads((p/"opening-day-no-name-history-external-review.json").read_text())
+          conflicts=json.loads((p/"opening-day-conflicting-identity-external-careers.json").read_text())
+          card=json.loads((p/"opening-day-two-source-card-candidates-20261224.json").read_text())
+          assert len(missing["rows"])==22 and len(conflicts["rows"])==44
+          def norm(s):
+              s=unicodedata.normalize("NFKD",str(s or "")).encode("ascii","ignore").decode().upper()
+              return re.sub(r"[^A-Z0-9]","",re.sub(r"\s+(?:\((?:IRE|GB|FR|USA|GER|AUS|NZ|CAN|ITY|SPA|JPN)\)|(?:IRE|GB|FR|USA|GER|AUS|NZ|CAN|ITY|SPA|JPN))\s*$","",s))
+          def country(s):
+              m=re.search(r"\s+\(?([A-Z]{2,3})\)?$",str(s or ""));return m.group(1) if m else None
+          lookup={(r["meeting"],r["time"],h["horse"]):h for r in card["races"] for h in r["runners"]}
+          report=[]; cnt=collections.Counter()
+          with sqlite3.connect(f"file:{db}?mode=ro",uri=True) as c:
+              c.row_factory=sqlite3.Row
+              assert c.execute("select max(race_date) from historical_races").fetchone()[0]=="2026-12-22"
+              for e in conflicts["rows"]:
+                  h=lookup[(e["meeting"],e["time"],e["horse"])]
+                  x=h["secondary"]; age=h.get("age") or x.get("age"); co=country(x["horse"])
+                  rows=[dict(z) for z in c.execute("select u.horse_name,u.horse_country,u.horse_source_id,u.sire,u.dam,u.foaled,u.age,u.race_id,u.runner_key,r.race_date,r.course,r.race_type from historical_runs u join historical_races r on r.id=u.race_id where u.horse_name_norm=? order by r.race_date desc",(norm(x["horse"]),))]
+                  exact=[z for z in rows if norm(z["sire"])==norm(x["sire"]) and norm(z["dam"])==norm(x["dam"]) and (not co or not z["horse_country"] or str(z["horse_country"]).upper()==co) and (not age or not z["age"] or int(z["age"])+2026-int(z["race_date"][:4])==int(age))]
+                  ext=collections.Counter(z["date"] for z in e["listed_prior_rules_starts"])
+                  hist=collections.Counter(z["race_date"] for z in exact)
+                  missing_dates=list((ext-hist).elements()); extra_dates=list((hist-ext).elements())
+                  ids=sorted({str(z["horse_source_id"]) for z in exact if z["horse_source_id"]})
+                  collisions=[z for z in rows if z not in exact and z["race_date"] in ext]
+                  if e["source_coverage"]=="COUNT_ALIGNS" and ext and not missing_dates and not extra_dates and not collisions and len(ids)==1:
+                      status="EXACT_PEDIGREE_AND_CAREER_DATES_ALIGNED_COURSE_CHECK_STILL_REQUIRED"
+                  elif not ext and e["reported_under_rules_total"]==0 and not exact:
+                      status="EXTERNAL_RULES_ZERO_DATABASE_COLLISION_CANDIDATE"
+                  elif not ext and e["reported_under_rules_total"] is None and not exact:
+                      status="LIKELY_DEBUT_DATABASE_COLLISION_CANDIDATE"
+                  else:status="NEEDS_TARGETED_REVIEW"
+                  cnt[status]+=1
+                  item={"meeting":e["meeting"],"time":e["time"],"horse":e["horse"],"status":status,"external_rules_count":e["reported_under_rules_total"],"exact_db_count":len(exact),"name_db_count":len(rows),"missing_dates":missing_dates,"extra_dates":extra_dates,"same_date_collision_count":len(collisions),"source":e["source"]}
+                  print("CAREER",json.dumps(item))
+                  report.append({**item,"exact_rows":exact,"other_name_rows":[z for z in rows if z not in exact],"external_dates":e["listed_prior_rules_starts"]})
+              # Locate the actual historical race and schema, never insert a row on name/date alone.
+              races=[dict(z) for z in c.execute("select * from historical_races where race_date=? and lower(course) like ?",("2026-11-08","%naas%"))]
+              candidate_races=[]
+              for z in races:
+                  rr=[dict(v) for v in c.execute("select * from historical_runs where race_id=?",(z["id"],))]
+                  if any(norm(v["horse_name"])=="BALLYDONAGHGIRL" for v in rr):
+                      candidate_races.append({"race":z,"rows":rr})
+              schema={t:[dict(z) for z in c.execute("pragma table_info("+t+")")] for t in ("historical_runs","historical_races")}
+              print("CASSIE_RECOVERY",json.dumps({"matching_races":len(candidate_races),"row_counts":[len(z["rows"]) for z in candidate_races],"cassie_rows":[sum(norm(v["horse_name"])=="CASSIEBABY" for v in z["rows"]) for z in candidate_races]}))
+          (root/"details.json").write_text(json.dumps({"careers":report,"cassie_recovery":{"external":missing["verified_recovery_candidate"],"matching_races":candidate_races,"schema":schema}},indent=2))
+          summary={"stage":"TARGETED_EXTERNAL_CAREER_RECONCILIATION","score_ready":False,"counts":dict(cnt),"cassie_matching_races":len(candidate_races),"no_name_evidence_counts":dict(collections.Counter(z["status"] for z in missing["rows"]))}
+          (root/"out/summary.json").write_text(json.dumps(summary,indent=2)); print(json.dumps(summary))
+          PY
+      - name: Seal private review
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$PRIVATE/gnupg"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 3<<<"$HISTORY_BACKUP_PASSPHRASE" --output "$PRIVATE/out/details.json.gpg" "$PRIVATE/details.json"
+          (cd "$PRIVATE/out" && sha256sum *.json *.gpg > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: christmas-2026-external-career-reconcile-private
+          path: ${{ env.PRIVATE }}/out/
+          retention-days: 30
+      - name: Clean private work
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/christmas-career-reconcile"
