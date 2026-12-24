@@ -1,0 +1,127 @@
+name: Christmas opening gaps and day 27 preflight
+on:
+  push:
+    branches: [research/christmas-exact-trend-holdout-20261223]
+    paths: ['.github/workflows/christmas-opening-gap-list-and-day27-preflight.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            research/christmas-2026-prospective
+      - name: Restore pinned private inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          root="$RUNNER_TEMP/christmas-gap-preflight"
+          mkdir -m 700 "$root" "$root/backup" "$root/extract" "$root/out" "$root/identity" "$root/gnupg"
+          echo "PRIVATE=$root" >> "$GITHUB_ENV"
+          export GNUPGHOME="$root/gnupg"
+          fetch() {
+            local run="$1" aid="$2" digest="$3" dest="$4"
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success"' >/dev/null
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$digest" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$dest/archive.zip"
+            echo "$digest  $dest/archive.zip" | sha256sum --check
+            unzip -q "$dest/archive.zip" -d "$dest"
+            rm "$dest/archive.zip"
+            (cd "$dest" && sha256sum --check --strict SHA256SUMS)
+          }
+          fetch 51551664772 17754921632 9737ae2d38fc271d62ff4e61b3dfb94d76701f56cdf31d646fb699aa580298b2 "$root/backup"
+          cat "$root/backup"/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$root/extract"
+          fetch 51562299608 17758192879 9a01b7d432b9e22c1d948d1831e50a0657f310d501ac6354d98dac3d053cbf9d "$root/identity"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" --output "$root/identity.json" "$root/identity/identity.json.gpg"
+      - name: Targeted identity review and provisional 27 December census
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os,json,sqlite3,hashlib,collections,re,unicodedata
+          from pathlib import Path
+          root=Path(os.environ["PRIVATE"]); base=root/"extract"; db=base/"shared/candidate.sqlite"
+          manifest=json.loads((base/"christmas-history-manifest.json").read_text())
+          with db.open("rb") as f: assert hashlib.file_digest(f,"sha256").hexdigest()==manifest["db_sha256"]
+          p=Path("research/christmas-2026-prospective")
+          card=json.loads((p/"opening-day-two-source-card-candidates-20261224.json").read_text())
+          prev=json.loads((root/"identity.json").read_text())
+          summary=json.loads((root/"identity/summary.json").read_text())
+          assert hashlib.sha256((p/"opening-day-two-source-card-candidates-20261224.json").read_bytes()).hexdigest()==summary["source_file_sha256"]
+          assert len(prev)==241
+          def norm(s):
+              s=unicodedata.normalize("NFKD",str(s or "")).encode("ascii","ignore").decode().upper()
+              return re.sub(r"[^A-Z0-9]","",re.sub(r"\s+(?:\((?:IRE|GB|FR|USA|GER|AUS|NZ|CAN|ITY|SPA|JPN)\)|(?:IRE|GB|FR|USA|GER|AUS|NZ|CAN|ITY|SPA|JPN))\s*$","",s))
+          def country(s):
+              m=re.search(r"\s+\(?([A-Z]{2,3})\)?$",str(s or ""));return m.group(1) if m else None
+          def review(h):
+              rows=[dict(z) for z in c.execute("select u.horse_name,u.horse_country,u.horse_source_id,u.sire,u.dam,u.foaled,u.age,u.race_id,u.runner_key,r.race_date,r.course,r.race_type from historical_runs u join historical_races r on r.id=u.race_id where u.horse_name_norm=? order by r.race_date desc",(norm(h["horse"]),))]
+              sire,dam,co,age=norm(h.get("sire")),norm(h.get("dam")),country(h["horse"]),h.get("age")
+              flags=collections.Counter(); exact=[]; variants=collections.Counter()
+              for z in rows:
+                  issues=[]
+                  for field,want in [("sire",sire),("dam",dam)]:
+                      got=norm(z[field])
+                      if not got or not want: issues.append(field+"_missing")
+                      elif got!=want: issues.append(field+"_different")
+                  if co and z["horse_country"] and str(z["horse_country"]).upper()!=co: issues.append("country_different")
+                  if age and z["age"] and int(z["age"])+2026-int(z["race_date"][:4])!=int(age): issues.append("age_different")
+                  if not issues: exact.append(z)
+                  else: flags.update(issues)
+                  variants[(z["horse_country"],z["sire"],z["dam"],str(z["horse_source_id"]))]+=1
+              return {"name_rows":len(rows),"exact_rows":len(exact),"issue_counts":dict(flags),"variants":[{"country":k[0],"sire":k[1],"dam":k[2],"id":k[3],"rows":v} for k,v in variants.items()],"exact_races":[{"date":z["race_date"],"course":z["course"],"race_type":z["race_type"]} for z in exact]}
+          details=[]; day27=[]; hist=collections.Counter()
+          with sqlite3.connect(f"file:{db}?mode=ro",uri=True) as c:
+              c.row_factory=sqlite3.Row
+              assert c.execute("select max(race_date) from historical_races").fetchone()[0]=="2026-12-22"
+              old={(x["meeting"],x["time"],x["horse"]):x for x in prev}
+              for race in card["races"]:
+                  for h in race["runners"]+race["reserves"]:
+                      item=old[(race["meeting"],race["time"],h["horse"])]
+                      x=h.get("secondary") or h
+                      z=review(x)
+                      assert z["exact_rows"]==item["exact_rows"]
+                      details.append({**item,**z})
+                      if item["identity_status"]!="EXACT_PEDIGREE_CANDIDATE":
+                          print("REVIEW",json.dumps({"meeting":race["meeting"],"time":race["time"],"horse":h["horse"],"runner_status":h["status"],"identity_status":item["identity_status"],"issue_counts":z["issue_counts"]}))
+              d=json.loads((p/"day-27-provisional-card-candidates-20261224.json").read_text())
+              sup=json.loads((p/"day-27-leopardstown-1510-candidate-supplement.json").read_text())
+              for race in d["irish_racing"]:
+                  horses=sup["runners"] if race["m"]=="Leopardstown" and race["time"]=="15:10" else race["runners"]
+                  for h in horses:
+                      x=dict(h)
+                      if not x.get("sire") and x.get("pedigree"):
+                          # Supplemental combined pedigree retained as evidence, not guessed split.
+                          x["sire"]=None;x["dam"]=None
+                      z=review(x)
+                      status="EXACT_CANDIDATE" if z["exact_rows"] and z["exact_rows"]==z["name_rows"] else "NEEDS_REVIEW"
+                      hist[(race["m"],status)]+=1
+                      day27.append({"meeting":race["m"],"time":race["time"],"horse":x["horse"],"provisional":True,"status":status,**z})
+          (root/"review.json").write_text(json.dumps({"day26":details,"day27":day27},indent=2))
+          report={"stage":"TARGETED_IDENTITY_REVIEW_AND_LATER_DAY_PREFLIGHT","score_ready":False,"day26_review_count":sum(x["identity_status"]!="EXACT_PEDIGREE_CANDIDATE" for x in details),"day27_provisional_count":len(day27),"day27_counts":[{"meeting":k[0],"status":k[1],"count":v} for k,v in sorted(hist.items())]}
+          (root/"out/summary.json").write_text(json.dumps(report,indent=2)); print(json.dumps(report))
+          PY
+      - name: Seal private review
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$PRIVATE/gnupg"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 3<<<"$HISTORY_BACKUP_PASSPHRASE" --output "$PRIVATE/out/review.json.gpg" "$PRIVATE/review.json"
+          (cd "$PRIVATE/out" && sha256sum *.json *.gpg > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: christmas-2026-private-targeted-gap-review
+          path: ${{ env.PRIVATE }}/out/
+          retention-days: 30
+      - name: Clean private work
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/christmas-gap-preflight"
