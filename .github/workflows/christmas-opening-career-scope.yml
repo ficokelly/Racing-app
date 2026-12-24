@@ -1,0 +1,96 @@
+name: Christmas opening career scope and exceptions
+on:
+  push:
+    branches: [research/christmas-exact-trend-holdout-20261223]
+    paths: ['.github/workflows/christmas-opening-career-scope.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  reconcile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            research/christmas-2026-prospective
+      - name: Verify and review pinned candidate data
+        run: |
+          set -euo pipefail
+          umask 077
+          root="$RUNNER_TEMP/christmas-full-career"
+          mkdir -m 700 "$root" "$root/backup" "$root/extract" "$root/out" "$root/gnupg"
+          echo "PRIVATE=$root" >> "$GITHUB_ENV"
+          export GNUPGHOME="$root/gnupg"
+          run=51626853590; aid=17783638575; digest=ec98ada33881953c87b70957bd05bf2ba4eb7d519c65864cc264905f4b98f4d0
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$digest" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$root/backup/archive.zip"
+          echo "$digest  $root/backup/archive.zip" | sha256sum --check
+          unzip -q "$root/backup/archive.zip" -d "$root/backup"
+          rm "$root/backup/archive.zip"
+          (cd "$root/backup" && sha256sum --check --strict SHA256SUMS)
+          gpg --batch --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" "$root/backup/details.json.gpg" > "$root/input.json"
+          python - <<'PY'
+          import json,os,collections
+          from pathlib import Path
+          root=Path(os.environ["PRIVATE"])
+          data=json.loads((root/"input.json").read_text())
+          p=Path("research/christmas-2026-prospective")
+          assert len(data)==238 and not json.loads((p/"model-policy.json").read_text())["recovery"]["score_before_final_validation"]
+          venues={(r["horse"],r["date"],r["code"]):r for r in json.loads((p/"opening-venue-review.json").read_text())["rows"]}
+          counts=collections.Counter()
+          for h in data:
+              name=h["horse"]
+              h["venue_exclusions"]=[venues[name,z["date"],z["code"]] for z in h["venue_exclusions"]]
+              extra=h["extra_detail"]
+              missing=h["missing_detail"]
+              matches=h["matches"]
+              if name=="Popova IRE" and h["source"].endswith("/628845") and len(matches)==21:
+                  h["reported_total"]=21
+                  h["total_source"]="Irishracing Under Rules Total, rechecked 2026-12-24"
+              if name=="Atomic City" and len(extra)==len(missing)==1 and extra[0]["audit_course"]=="Royal Ascot" and extra[0]["audit_date"]==missing[0]["external"]["date"]=="2026-06-18" and missing[0]["external"]["course_abbreviation"]=="Asc":
+                  matches.append(dict(row=extra.pop(),external=missing.pop()["external"],alias="Royal Ascot"))
+              h["outside_rows"]=[z for z in extra if z["audit_course"].endswith(" (FR)")]
+              extra[:]=[z for z in extra if z not in h["outside_rows"]]
+              h["prior_status"]=h["status"]
+              if h["status"]=="NEEDS_TARGETED_REVIEW" and not (extra or missing or h["ambiguous"]) and len(matches)+h["overseas"]==h["reported_total"]:
+                  h["status"]="LISTED_COVERAGE_CANDIDATE"
+              h["matched"]=len(matches)
+              h["extra"]=[dict(date=z["audit_date"],course=z["audit_course"]) for z in extra]
+              h["missing"]=[z["external"] for z in missing]
+              counts[h["status"]]+=1
+              for z in extra:
+                  print("EXTRA",name,z["audit_date"],{k:v for k,v in z.items() if k in ("position","pos","finish_position","finishing_position","status","non_runner","is_non_runner","source","result","audit_type")})
+              for m in missing:
+                  for z in m["same_date_candidate_rows"]:
+                      print("CHECK",name,[z.get(k) for k in ("audit_date","audit_course","horse_country","sire","dam","age")])
+              if name=="Blackisthenewblack GB":
+                  print("REFERENCE",[(a["row"].get("sire"),a["row"].get("dam")) for a in matches])
+              if extra:print("FIELDS",sorted(extra[0].keys())) if name=="East Wall" else None
+          summary={"counts":counts,"score_ready":False,"matched":sum(h["matched"] for h in data),"courses":sorted(set(str(a["row"]["audit_course"]) for h in data for a in h["matches"]))}
+          print(json.dumps(summary))
+          (root/"out/summary.json").write_text(json.dumps(summary))
+          (root/"details.json").write_text(json.dumps(data))
+          PY
+      - name: Seal private review
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$PRIVATE/gnupg"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 3<<<"$HISTORY_BACKUP_PASSPHRASE" --output "$PRIVATE/out/details.json.gpg" "$PRIVATE/details.json"
+          (cd "$PRIVATE/out" && sha256sum *.json *.gpg > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: christmas-2026-career-scope-private
+          path: ${{ env.PRIVATE }}/out/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Clean private work
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/christmas-full-career"
