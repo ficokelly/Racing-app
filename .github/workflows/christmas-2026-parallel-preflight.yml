@@ -1,0 +1,148 @@
+name: Christmas 2026 parallel read-only preflight
+on:
+  push:
+    branches: [research/christmas-exact-trend-holdout-20261223]
+    paths: [.github/workflows/christmas-2026-parallel-preflight.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  declaration-evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Review independent public schedule evidence, not final declarations
+        run: |
+          set -euo pipefail
+          mkdir -p preflight
+          python - <<'PY'
+          import urllib.request, urllib.error, json, datetime, re, html
+          sources=["https://www.racingpost.com/racecards/2026-12-26/","https://sharpbetting.co.uk/racecards?date=20261226","https://betting.betfair.com/horse-racing/racecards/26-december-2026/"]
+          expected={"Kempton":["12:45","13:20","13:55","14:30","15:07","15:40"],"Leopardstown":["12:05","12:35","13:10","13:45","14:20","14:55","15:32"],"Limerick":["12:25","12:58","13:33","14:08","14:43","15:20","15:52"]}
+          evidence=[]
+          for url in sources:
+              item={"source":url,"retrieved_utc":datetime.datetime.now(datetime.timezone.utc).isoformat()}
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url,headers={"User-Agent":"ChristmasResearch/1.0 (public racecard validation)"}),timeout=25) as r:
+                      raw=r.read(3_000_000).decode("utf-8","replace")
+                      plain=html.unescape(re.sub(r"<[^>]*>"," ",re.sub(r"<(script|style)\b[^>]*>.*?</\1>"," ",raw,flags=re.I|re.S)))
+                      item.update({"http":r.status,"final_url":r.url,"meeting_mentions":{m:bool(re.search(r"\b"+m+r"\b",plain,re.I)) for m in expected},"time_tokens":sorted(set(re.findall(r"\b\d{1,2}:\d{2}\b",plain)))})
+              except urllib.error.HTTPError as e:
+                  item.update({"http":e.code,"status":"unavailable; no retry or access bypass"})
+              except Exception as e:
+                  item.update({"status":"unavailable","error_type":type(e).__name__})
+              evidence.append(item)
+          ref={"observed_date":"2026-12-24","notes":"Independent public snapshot; not a final field or identity audit. Some entries may be reserves or later withdrawals.","race_times":expected,"published_count_observations":{"Kempton":[11,3,5,9,9,10],"Leopardstown":[21,16,12,21,5,17,8],"Limerick":[14,18,6,15,13,13,12]},"count_sources":{"Kempton":sources[0],"Leopardstown":sources[1],"Limerick":sources[1]},"fresh_fetches":evidence,"status":"PROVISIONAL_EVIDENCE_ONLY","score_ready":False}
+          open("preflight/declaration-evidence.json","w").write(json.dumps(ref,indent=2))
+          print("PROVISIONAL ONLY: expected races",sum(map(len,expected.values())),"sources",len(evidence))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: christmas-2026-preflight-declaration-evidence
+          path: preflight/declaration-evidence.json
+          retention-days: 30
+  frozen-model-evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate frozen routes and historical performance receipts
+        run: |
+          set -euo pipefail
+          mkdir -p preflight
+          python - <<'PY'
+          import json,hashlib,subprocess,math,os,gzip
+          from pathlib import Path
+          p=Path("research/christmas-2026-prospective/model-policy.json")
+          pol=json.loads(p.read_bytes())
+          expected={"Kempton":{"all":"V1_DEEP_TRENDS"},"Leopardstown":{"all":"V3_OPPOSITION"},"Limerick":{"handicap":"V2_WEIGHT_ABILITY","non_handicap":"V7_CONNECTIONS"}}
+          assert pol["model_routing"]==expected and pol["historical_trend_cutoff"]=="2025-12-31" and pol["recovery"]["score_before_final_validation"] is False and pol["mode"]=="private_research_only"
+          ms=pol["model_source"]; summary=Path(ms["summary"]); s=json.loads(summary.read_bytes())
+          assert s["research_run"]==ms["comparison_run"] and s["source_commit"]==ms["comparison_source_commit"]
+          repo=os.environ["GITHUB_REPOSITORY"]
+          def api(path): return json.loads(subprocess.check_output(["gh","api",f"repos/{repo}/{path}"]))
+          runs={}
+          for k in ("comparison_run","limerick_profile_run","kempton_leopardstown_profile_run"):
+              r=api(f"actions/runs/{ms[k]}")
+              assert r["status"]=="completed" and r["conclusion"]=="success"
+              runs[k]={"run_id":r["id"],"head_sha":r["head_sha"],"conclusion":r["conclusion"]}
+          a=s["complete_artifact"]; meta=api(f"actions/artifacts/{a['id']}")
+          assert meta["digest"]=="sha256:"+a["sha256"] and meta["workflow_run"]["id"]==s["research_run"]
+          metrics=[]
+          for m,r in expected.items():
+              for kind,model in r.items():
+                  v=s["overall"][m][model] if kind=="all" else s["race_type_and_confidence"][m][model][kind]
+                  assert math.isclose(v["sr"],100*v["wins"]/v["n"]) and math.isclose(v["roi"],100*v["profit"]/v["priced"])
+                  metrics.append({"meeting":m,"race_type":kind,"model":model,"period":"2023-2025","races":v["n"],"wins":v["wins"],"priced":v["priced"],"strike_rate_pct":v["sr"],"roi_pct":v["roi"]})
+          lp=Path(ms["limerick_profiles"])
+          profiles=json.loads(gzip.decompress(lp.read_bytes()))
+          report={"stage":"FROZEN_MODEL_EVIDENCE","policy_sha256":hashlib.sha256(p.read_bytes()).hexdigest(),"summary_sha256":hashlib.sha256(summary.read_bytes()).hexdigest(),"runs":runs,"metrics":metrics,"limerick_profile_sha256":hashlib.sha256(lp.read_bytes()).hexdigest(),"limerick_profile_container":type(profiles).__name__,"warning":ms["warning"],"method":s["method"],"win_probability":"not established by historical strike rate","score_ready":False}
+          Path("preflight/model-evidence.json").write_text(json.dumps(report,indent=2))
+          print("Verified",len(metrics),"frozen routes; no scoring performed")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: christmas-2026-preflight-model-evidence
+          path: preflight/model-evidence.json
+          retention-days: 30
+  performance-feature-review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Isolate outstanding feature evidence from reviewed correction audit
+        run: |
+          set -euo pipefail
+          umask 077
+          root="$RUNNER_TEMP/christmas-feature-preflight"
+          mkdir -m 700 "$root" "$root/out" "$root/gnupg"
+          export GNUPGHOME="$root/gnupg"
+          export ROOT="$root"
+          run=51454988614
+          aid=17714418760
+          digest=3167e7da4591c44ef8070fca2061cddfc17f22ae548e830a45fd92639ea6a54f
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$digest" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$root/archive.zip"
+          echo "$digest  $root/archive.zip" | sha256sum --check
+          unzip -q "$root/archive.zip" -d "$root"
+          (cd "$root" && sha256sum --check --strict SHA256SUMS)
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$root/replayed-repair-audit.json.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE" > "$root/audit.json"
+          python - <<'PY'
+          import json,os,re,unicodedata
+          from pathlib import Path
+          root=Path(os.environ["ROOT"])
+          a=json.loads((root/"audit.json").read_text())
+          e=json.loads(Path("research/christmas-2026-prospective/opening-day-whole-field-repair-evidence-20261223.json").read_text())
+          flags=a["feature_flags"]
+          assert len(a["overlay"]["changes"])==16
+          def norm(s):return re.sub(r"[^a-z0-9]","",unicodedata.normalize("NFKD",re.sub(r"\s*\([A-Z]{2,3}\)$","",str(s))).lower())
+          work=[]
+          for flag in flags:
+              name=flag.get("horse") or flag.get("horse_name")
+              choices=[r["url"] for r in e["races"] if name and any(norm(h["horse"])==norm(name) for h in r["runners"])]
+              work.append({"flag":flag,"candidate_public_result_urls":choices,"source_assignment":"needs race identity confirmation" if len(choices)!=1 else "single horse match; exact race identity still required","status":"unresolved; no feature value inferred"})
+          (root/"worklist.json").write_text(json.dumps({"flags":work,"status":"REVIEW_REQUIRED","score_ready":False},indent=2))
+          (root/"out/summary.json").write_text(json.dumps({"stage":"FEATURE_WORKLIST","flags":len(flags),"unique_candidate_source":sum(len(x["candidate_public_result_urls"])==1 for x in work),"ambiguous_or_no_candidate":sum(len(x["candidate_public_result_urls"])!=1 for x in work),"values_changed":0,"score_ready":False},indent=2))
+          print("Reviewed outstanding feature flags:",len(flags),"; no data mutated")
+          PY
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 3<<<"$HISTORY_BACKUP_PASSPHRASE" --output "$root/out/worklist.json.gpg" "$root/worklist.json"
+          (cd "$root/out" && sha256sum *.json *.gpg > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: christmas-2026-preflight-feature-worklist
+          path: ${{ runner.temp }}/christmas-feature-preflight/out/
+          retention-days: 30
+      - name: Cleanup private work
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/christmas-feature-preflight"
