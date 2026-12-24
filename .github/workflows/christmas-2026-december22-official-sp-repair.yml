@@ -1,0 +1,106 @@
+name: Christmas 2026 December 22 reviewed SP repair
+on:
+  push:
+    branches: [research/christmas-exact-trend-holdout-20261223]
+    paths: [.github/workflows/christmas-2026-december22-official-sp-repair.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONPATH: .
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          set -euo pipefail
+          pip install 'beautifulsoup4>=4.12,<5'
+          python scripts/stage248_incremental_results.py --self-test
+      - name: Restore exact verified source artifact
+        run: |
+          set -euo pipefail
+          umask 077
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/51535379460" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="research/christmas-exact-trend-holdout-20261223" and .path==".github/workflows/christmas-2026-december22-private-intake.yml"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17747477020" | jq -e '.workflow_run.id==51535379460 and .expired==false and .digest=="sha256:fa2c733d2ab270e3d052e72594444b62e641c2191c6602c96db7b8a1c0405062"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17747477020/zip" > "$RUNNER_TEMP/dec22.zip"
+          echo "fa2c733d2ab270e3d052e72594444b62e641c2191c6602c96db7b8a1c0405062  $RUNNER_TEMP/dec22.zip" | sha256sum --check
+          mkdir stage248-output
+          unzip -q "$RUNNER_TEMP/dec22.zip" -d stage248-output
+      - name: Adjudicate three exact SP conflicts against published full results
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, datetime as D, collections as C
+          from pathlib import Path
+          from scripts import stage248_incremental_results as J
+          o=Path("stage248-output"); day="2026-12-22"
+          c=J.read(o/"checkpoint.json",{}); s=J.read(o/"state.json",{}); d=J.read(o/"verified-results.json",{})
+          assert c["result_day"]==s["result_day"]==d["date"]==day and c["payload_sha256"]==J.digest(c["payload"])
+          p=c["payload"]; g=J.census(day,p["declarations"],[],[])
+          expected={"lingfield":7,"sedgefield":7,"wolverhampton":9}
+          assert dict(C.Counter(J.course(v[0]["course"]) for v in g.values()))==expected
+          assert s["verified"]==21 and len(d["results"])==21 and not s["missing_metadata"] and not s["source_errors"] and not s["future"] and not s["abandoned"]
+          a="rac_32308291652"; b="rac_32308318770"
+          assert {x["race_id"]:x["reason"] for x in s["pending"]}=={a:"CONFLICTING_FINAL_METADATA",b:"CONFLICTING_FINAL_METADATA"}
+          reviewed={
+              a: {"course":"lingfield","time":"13:00","finish":["In Limbo","Just Forty","Iskar D'airy","The Bellhop","Touquet"],"nr":"Cuzco Du Mathan","prices":{"In Limbo":("11/8","40/29","11/8"),"Touquet":("36/17","53/25","85/40")},"sources":["https://www.racingpost.com/results/31/lingfield/2026-12-22/933771/","https://www.sportinglife.com/racing/results/2026-12-22/lingfield/954530/stair-and-banister-ltd-conditional-jockeys-handicap-chase-gbb-race"]},
+              b: {"course":"wolverhampton","time":"16:30","finish":["Provencal","Why Not Win","Sergei Breeze","Mt Rushmore","Mohave Desert","Zaffiro","Last Man Standing","Fridaysman","Micro Flame"],"nr":"Wild Rock","prices":{"Sergei Breeze":("53/25","36/17","85/40")},"sources":["https://www.racingtv.com/results/2026-12-22/wolverhampton/1630","https://www.sportinglife.com/racing/meeting/2026-12-22/wolverhampton/123265"]}
+          }
+          conflicts={(x["race_id"],J.horse(x["horse"])):x for x in s["metadata_reviews"]}
+          assert len(conflicts)==len(s["metadata_reviews"])==3
+          assert set(conflicts)=={(rid,J.horse(n)) for rid,ev in reviewed.items() for n in ev["prices"]}
+          now=D.datetime.now(J.TZ); actions=[]
+          for rid,ev in reviewed.items():
+              q=p["verified"][rid]
+              assert J.course(q["course"])==ev["course"] and J.moment(q["off_dt"]).strftime("%H:%M")==ev["time"]
+              assert J.validate(q,g[rid],now) is None
+              assert J.signature(q)==sorted((J.horse(n),"FINISHED",i) for i,n in enumerate(ev["finish"],1))
+              assert {J.horse(h["horse"]) for h in g[rid]}=={J.horse(n) for n in ev["finish"]+[ev["nr"]]}
+              rows={J.horse(h["horse"]):h for h in q["runners"]}
+              nr=rows.get(J.horse(ev["nr"]))
+              if nr is not None:assert J.outcome(nr)[0]=="NR"
+              for n,(old,candidate,new) in ev["prices"].items():
+                  x=conflicts[(rid,J.horse(n))]; h=rows[J.horse(n)]
+                  assert x["field"]=="sp" and J.metadata_equal("sp",x["retained"],old) and J.metadata_equal("sp",x["candidate"],candidate) and J.metadata_equal("sp",h["sp"],old)
+                  h["sp"]=new
+                  actions.append({"race_id":rid,"horse":n,"field":"sp","previous":old,"candidate":candidate,"official":new,"sources":ev["sources"]})
+              q["external_verification"]["reviewed_sp_evidence"]=ev["sources"]
+          assert set(p["verified"])==set(g)
+          assert sorted(J.digest(r) for r in d["results"])==sorted(J.digest(q) for rid,q in p["verified"].items() if rid not in reviewed)
+          for rid,q in p["verified"].items():
+              assert J.validate(q,g[rid],now) is None
+              by={J.horse(h["horse"]):h for h in g[rid]}
+              for h in q["runners"]:
+                  if J.outcome(h)[0]=="NR":continue
+                  assert all(by[J.horse(h["horse"])].get(k) for k in ("horse_id","sire","dam"))
+                  assert all(h.get(k) for k in ("trainer","jockey","sp"))
+          assert len({str(q["external_verification"]["source_race_id"]) for q in p["verified"].values()})==23
+          counts={}
+          for dis in {J.discipline(v) for v in g.values()}:
+              n=sum(J.discipline(v)==dis for v in g.values())
+              counts[dis]={"declared":n,"verified":n,"pending":0,"future":0,"abandoned":0}
+          s.update(checked_at=now.isoformat(),status="VERIFIED_DAY_INTAKE",verified=23,newly_verified=2,pending=[],metadata_reviews=[],missing_metadata=[],disciplines=counts,score_ready=False)
+          s["conflict_recovery"]=[*s.get("conflict_recovery",[]),*actions]
+          for x in s.get("overlaps",[]):x["result_verified"]=x["race_id"] in p["verified"]
+          c["payload_sha256"]=J.digest(p)
+          d.update(results=[p["verified"][rid] for rid in sorted(g)],held=[])
+          eye=[h["horse"] for h in p["declarations"] if J.horse(h["horse"])==J.horse("Eye Opener")]
+          summary={"stage":"DECEMBER_22_PRIVATE_INTAKE","expected_races":expected,"census":expected,"verified":expected,"day_complete":True,"eye_opener_declarations":eye,"eye_opener_absence_verified":not eye,"intake_status":s["status"],"pending":[],"missing_metadata":[],"source_errors":[],"score_ready":False,"production_changed":False,"source_run":51535379460,"source_artifact":17747477020,"reviewed_sp_actions":actions}
+          for name,obj in [("checkpoint",c),("state",s),("verified-results",d),("christmas-intake-summary",summary)]:J.write(o/(name+".json"),obj)
+          print("CHRISTMAS_DEC22_INTAKE_SUMMARY",json.dumps(summary),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: christmas-2026-december22-reviewed-intake
+          path: stage248-output/
+          if-no-files-found: error
+          retention-days: 30
