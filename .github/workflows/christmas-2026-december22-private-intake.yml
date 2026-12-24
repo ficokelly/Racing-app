@@ -1,0 +1,86 @@
+name: Christmas 2026 private December 22 results intake
+on:
+  push:
+    branches: [research/christmas-exact-trend-holdout-20261223]
+    paths: [.github/workflows/christmas-2026-december22-private-intake.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  reconcile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PUNTERSEDGE_API_KEY: ${{ secrets.PUNTERSEDGE_API_KEY }}
+      RACING_API_USERNAME: ${{ secrets.RACING_API_USERNAME }}
+      RACING_API_PASSWORD: ${{ secrets.RACING_API_PASSWORD }}
+      PYTHONPATH: .
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install public-result parser and run validation tests
+        run: |
+          set -euo pipefail
+          pip install 'beautifulsoup4>=4.12,<5'
+          python -m py_compile scripts/stage248_incremental_results.py scripts/stage249_results_fallback.py
+          python scripts/stage248_incremental_results.py --self-test
+      - name: Restore newest exact December 22 checkpoint if available
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p stage248-prior
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/artifacts?name=stage248-intake-2026-12-22&per_page=100" --jq '.artifacts[] | select(.expired==false) | [.id,.workflow_run.id,.created_at,.digest] | @tsv' > "$RUNNER_TEMP/stage248-christmas-artifacts.tsv"
+          prior=$(sort -rk3 "$RUNNER_TEMP/stage248-christmas-artifacts.tsv" | head -1 || true)
+          if [ -n "$prior" ]; then
+            read -r aid run stamp digest <<< "$prior"
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .path==".github/workflows/stage248-incremental-results.yml"' >/dev/null
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$RUNNER_TEMP/dec22-intake.zip"
+            echo "${digest#sha256:}  $RUNNER_TEMP/dec22-intake.zip" | sha256sum --check
+            unzip -q "$RUNNER_TEMP/dec22-intake.zip" -d stage248-prior
+            rm "$RUNNER_TEMP/dec22-intake.zip"
+            python - <<'PY'
+          import json
+          from scripts.stage248_incremental_results import digest
+          p=json.load(open("stage248-prior/checkpoint.json"))
+          assert p["result_day"]=="2026-12-22" and p["payload_sha256"]==digest(p["payload"])
+          PY
+            echo "RESTORED_DECEMBER22_INTAKE $run $aid"
+          fi
+      - name: Reconcile December 22 only using archived declarations and existing validators
+        run: python scripts/stage248_incremental_results.py --date 2026-12-22
+      - name: Verify day scope and Eye Opener overlap
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json,collections
+          from scripts import stage248_incremental_results as J
+          from pathlib import Path
+          o=Path("stage248-output"); s=json.loads((o/"state.json").read_text()); d=json.loads((o/"verified-results.json").read_text()); c=json.loads((o/"checkpoint.json").read_text())
+          assert s["result_day"]==d["date"]==c["result_day"]=="2026-12-22" and c["payload_sha256"]==J.digest(c["payload"])
+          groups=J.census("2026-12-22",c["payload"]["declarations"],[],[])
+          courses=collections.Counter(J.course(g[0]["course"]) for g in groups.values())
+          results=collections.Counter(J.course(r["course"]) for r in d["results"])
+          expected={"lingfield":7,"sedgefield":7,"wolverhampton":9}
+          # Explicitly require full independent meeting census; a green job is not a validated day.
+          complete=s["status"]=="VERIFIED_DAY_INTAKE" and dict(courses)==expected==dict(results) and s["declared"]==s["verified"]==23 and not d.get("held") and not d.get("abandoned") and not s.get("missing_metadata") and not s.get("metadata_reviews")
+          eye=[{"course":h.get("course"),"horse":h.get("horse"),"eligibility":J.eligibility(h)} for h in c["payload"]["declarations"] if J.horse(h.get("horse"))==J.horse("Eye Opener")]
+          summary={"stage":"DECEMBER_22_PRIVATE_INTAKE","expected_races":expected,"census":dict(courses),"verified":dict(results),"day_complete":complete,"eye_opener_declarations":eye,"eye_opener_absence_verified":complete and not eye,"intake_status":s["status"],"pending":s.get("pending"),"missing_metadata":s.get("missing_metadata"),"source_errors":s.get("source_errors"),"score_ready":False,"production_changed":False,"note":"This artifact alone does not update history or model selection. A fully validated intake is required before isolated merge."}
+          (o/"christmas-intake-summary.json").write_text(json.dumps(summary,indent=2))
+          print("CHRISTMAS_DEC22_INTAKE_SUMMARY",json.dumps(summary),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: christmas-2026-december22-private-intake
+          path: stage248-output/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Cleanup private runner working files
+        if: always()
+        run: rm -rf stage248-prior stage248-output
