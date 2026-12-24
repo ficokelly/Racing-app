@@ -1,0 +1,144 @@
+name: Christmas 2026 private history merge through December 22
+on:
+  push:
+    branches: [research/christmas-exact-trend-holdout-20261223]
+    paths: [.github/workflows/christmas-2026-private-history-merge.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  merge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      TARGET_DAY: '2026-12-23'
+      PYTHONPATH: .
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore exact verified full history and reviewed corrections
+        run: |
+          set -euo pipefail
+          umask 077
+          pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7' 'beautifulsoup4>=4.12,<5'
+          root="$RUNNER_TEMP/christmas-merge"
+          mkdir -m 700 "$root" "$root/base" "$root/patch" "$root/intake" "$root/extract" "$root/report" "$root/gnupg"
+          echo "PRIVATE=$root" >> "$GITHUB_ENV"
+          export GNUPGHOME="$root/gnupg"
+          restore() {
+            local run="$1" aid="$2" digest="$3" branch="$4" dest="$5"
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e --arg b "$branch" '.status=="completed" and .conclusion=="success" and .head_branch==$b' >/dev/null
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$digest" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$dest/archive.zip"
+            echo "$digest  $dest/archive.zip" | sha256sum --check
+            unzip -q "$dest/archive.zip" -d "$dest"
+            rm "$dest/archive.zip"
+          }
+          restore 51046628955 17542608617 27c5812abc7ed0245649317ec446675a0be99e440568eba05921d8f5b9c0aa59 main "$root/base"
+          (cd "$root/base" && sha256sum --check --strict SHA256SUMS)
+          cat "$root/base"/state.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$root/extract"
+          restore 51454988614 17714418760 3167e7da4591c44ef8070fca2061cddfc17f22ae548e830a45fd92639ea6a54f research/christmas-exact-trend-holdout-20261223 "$root/patch"
+          (cd "$root/patch" && sha256sum --check --strict SHA256SUMS)
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt "$root/patch/replayed-repair-audit.json.gpg" 3<<<"$HISTORY_BACKUP_PASSPHRASE" > "$root/patch/audit.json"
+          restore 51541486246 17750790134 43b6884a5cf7749e787cc9dadb69e009da17364704e18afccb1ad817b4f22844 research/christmas-exact-trend-holdout-20261223 "$root/intake"
+      - name: Reapply exact historical corrections and merge all verified December 22 fields
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json,os,sqlite3,datetime as D,hashlib,collections as C,math
+          from pathlib import Path
+          from scripts import stage248_form_hpr as R
+          from scripts.canonical_history_source import read_pointer,sha
+          T=R.T; J=R.Intake
+          root=Path(os.environ["PRIVATE"]); base=root/"extract/stage239-work/restored"; db=base/"shared/candidate.sqlite"; ref=base/"shared/candidate-reference.csv"
+          report=root/"report"; p=read_pointer(); m=T.read(base/"manifest.json"); b=T.read(root/"base/summary.json")
+          assert p["version"]==m["source_version"]==143 and p["through"]=="2026-12-17" and b["historical_through"]=="2026-12-21" and b["full_day_census_ready"] and b["field_holds"]==0 and b["matched_fields"]==b["external_census_fields"]==461
+          assert sha(db)==m["views"]["shared"]["database_sha256"] and sha(ref)==m["views"]["shared"]["reference_sha256"]
+          pol=Path("research/christmas-2026-prospective/model-policy.json"); policy=T.read(pol)
+          assert policy["mode"]=="private_research_only" and policy["historical_trend_cutoff"]=="2025-12-31" and policy["recovery"]["score_before_final_validation"] is False
+          audit=T.read(root/"patch/audit.json"); prev=T.read(root/"patch/summary.json"); patch=audit["overlay"]["changes"]
+          assert len(patch)==16 and prev["patch_rows"]==16 and prev["rechecked_field_residuals"]==[] and sha(db)==prev["base_database_sha256"]
+          with sqlite3.connect(db) as c:
+              c.row_factory=sqlite3.Row
+              assert c.execute("pragma quick_check").fetchone()[0]=="ok"
+              oldest,last,n=c.execute("select min(race_date),max(race_date),count(*) from historical_races").fetchone()
+              before=c.execute("select count(*) from historical_runs").fetchone()[0]
+              assert last=="2026-12-21"
+              c.execute("begin immediate")
+              for x in patch:
+                  key=(x["race_id"],x["runner_key"]); rows=c.execute("select * from historical_runs where race_id=? and runner_key=?",key).fetchall()
+                  assert len(rows)==1 and all(rows[0][k]==v for k,v in x["prior_values"].items())
+                  vals=x["proposed_values"]
+                  assert set(vals)<= {"finish_pos","outcome","sire","dam","horse_country"}
+                  assert c.execute("update historical_runs set "+", ".join(k+"=?" for k in vals)+" where race_id=? and runner_key=?",(*vals.values(),*key)).rowcount==1
+                  new=c.execute("select * from historical_runs where race_id=? and runner_key=?",key).fetchone()
+                  assert all(new[k]==v for k,v in vals.items())
+              c.commit()
+          assert sha(db)==prev["repaired_database_sha256"],"Exact historical patch replay mismatch"
+          intake=root/"intake"; cp=T.read(intake/"checkpoint.json"); state=T.read(intake/"state.json"); doc=T.read(intake/"verified-results.json")
+          day="2026-12-22"
+          assert R.PREV==day==cp["result_day"]==doc["date"]==state["result_day"] and cp["payload_sha256"]==J.digest(cp["payload"])
+          assert state["status"]=="VERIFIED_DAY_INTAKE" and state["sp_complete"] and state["declared"]==state["verified"]==23 and not any(state.get(k) for k in ("pending","future","metadata_reviews","abandoned","source_errors","missing_metadata","missing_sp"))
+          g=J.census(day,cp["payload"]["declarations"],[],[])
+          assert len(g)==len(doc["results"])==23 and set(g)==set(cp["payload"]["verified"])
+          T.VIEWS=("shared",); R.DB=base; R.DATA=root/"scratch-data"; T.DATA=R.DATA
+          actions,profiles,held=R.ingest(intake)
+          print("CHRISTMAS_HISTORY_MERGE_ACTIONS",json.dumps({"actions":actions,"held":held}),flush=True)
+          assert not held and len(actions)==23
+          assert all(not a["status"]["shared"].startswith("HELD") for a in actions)
+          expected_starters=0
+          with sqlite3.connect(db) as c:
+              c.row_factory=sqlite3.Row
+              for rid,q in cp["payload"]["verified"].items():
+                  assert J.validate(q,g[rid],D.datetime.now(J.TZ)) is None
+                  dbid="stage248:"+day+":"+hashlib.sha256(rid.encode()).hexdigest()[:24]
+                  rows=c.execute("select * from historical_runs where race_id=?",(dbid,)).fetchall()
+                  by={J.horse(h["horse_name"]):h for h in rows}
+                  exp={J.horse(h["horse"]):h for h in q["runners"] if J.outcome(h)[0]!="NR"}
+                  assert len(by)==len(rows)==len(exp) and set(by)==set(exp)
+                  decl={J.horse(h["horse"]):h for h in g[rid]}
+                  for k,h in exp.items():
+                      z=by[k]; a=decl[k]
+                      assert J.outcome({"status":z["outcome"],"position":z["finish_pos"]})==J.outcome(h)
+                      assert z["horse_source_id"]==str(a["horse_id"]) and z["sire"]==a["sire"] and z["dam"]==a["dam"]
+                      assert z["trainer"]==h["trainer"] and z["jockey"]==h["jockey"]
+                      expect=T.S.M.sp_decimal(h["sp"])
+                      assert expect is not None and z["sp_decimal"] is not None and math.isclose(z["sp_decimal"],expect)
+                  expected_starters+=len(rows)
+              assert c.execute("pragma quick_check").fetchone()[0]=="ok" and not c.execute("pragma foreign_key_check").fetchone()
+              first,last,races=c.execute("select min(race_date),max(race_date),count(*) from historical_races").fetchone()
+              runners=c.execute("select count(*) from historical_runs").fetchone()[0]
+              assert first==oldest and last==day and races==n+23 and runners==before+expected_starters
+              assert c.execute("select count(*) from historical_races where race_date>=?",("2026-12-26",)).fetchone()[0]==0
+          refs=T.refmap(ref)
+          assert all("stage248:"+day+":"+hashlib.sha256(rid.encode()).hexdigest()[:24] in refs for rid in g)
+          summary={"stage":"PRIVATE_HISTORY_MERGED","canonical_version":143,"historical_from":first,"historical_through":last,"historical_races":races,"historical_runner_rows":runners,"added_races":23,"added_starters":expected_starters,"verified_sp_missing":0,"historical_patch_rows":16,"feature_flags_pending":audit["feature_flags"],"db_sha256":sha(db),"reference_sha256":sha(ref),"policy_sha256":sha(pol),"source_runs":[51046628955,51454988614,51541486246],"production_changed":False,"score_ready":False,"note":"Full historical DB preserved; final declaration identity, amended performance features, connections rates and scoring inputs are not yet approved."}
+          T.dump(report/"summary.json",summary)
+          T.dump(report/"merge-actions.json",actions)
+          # Only the shared research view is sealed. Original production manifest is not reused as a readiness receipt.
+          T.dump(base/"christmas-history-manifest.json",summary)
+          print("CHRISTMAS_HISTORY_MERGE_SUMMARY",json.dumps(summary),flush=True)
+          PY
+      - name: Seal private full historical database for the next validation stage
+        run: |
+          set -euo pipefail
+          umask 077
+          export GNUPGHOME="$PRIVATE/gnupg"
+          tar -C "$PRIVATE/extract/stage239-work/restored" -cf - shared/candidate.sqlite shared/candidate-reference.csv christmas-history-manifest.json | gzip -1 | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 3<<<"$HISTORY_BACKUP_PASSPHRASE" | split -b 256M -d -a 3 - "$PRIVATE/report/history.tar.gz.gpg.part-"
+          (cd "$PRIVATE/report" && sha256sum *.json history.tar.gz.gpg.part-* > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: christmas-2026-private-history-through-20261222
+          path: ${{ env.PRIVATE }}/report/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Cleanup private work
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/christmas-merge"
