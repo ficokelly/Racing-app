@@ -1,0 +1,111 @@
+name: Christmas 2026 existing API availability and dated intake
+on:
+  push:
+    branches: [research/christmas-exact-trend-holdout-20261223]
+    paths: [.github/workflows/christmas-2026-api-dated-intake.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  racing-api-dated:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      RACING_API_USERNAME: ${{ secrets.RACING_API_USERNAME }}
+      RACING_API_PASSWORD: ${{ secrets.RACING_API_PASSWORD }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - name: Check existing entitlement and capture scoped future cards if permitted
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p output
+          python - <<'PY'
+          import base64,urllib.request,urllib.parse,urllib.error,datetime,os,json,collections
+          from pathlib import Path
+          dates={"2026-12-26":{"kempton","leopardstown","limerick"},"2026-12-27":{"kempton","leopardstown","limerick"},"2026-12-28":{"leopardstown","limerick"},"2026-12-29":{"leopardstown","limerick"}}
+          user=os.environ["RACING_API_USERNAME"];pw=os.environ["RACING_API_PASSWORD"]
+          header={"Authorization":"Basic "+base64.b64encode((user+":"+pw).encode()).decode(),"Accept":"application/json"}
+          def norm(s):return str(s or "").lower().replace("(ire)","").replace("(gb)","").strip().replace(" park","")
+          summary=[]; cards=[]
+          import time
+          for day,meetings in dates.items():
+              if not user or not pw:summary.append({"status":"NO_EXISTING_CREDENTIAL"});break
+              params=urllib.parse.urlencode({"date":day,"region_codes":["GB","IRE"],"limit":500},doseq=True)
+              u="https://api.theracingapi.com/v1/racecards/pro?"+params
+              rec={"date":day,"source":"The Racing API /v1/racecards/pro","requested_utc":datetime.datetime.now(datetime.timezone.utc).isoformat()}
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(u,headers=header),timeout=30) as f:d=json.load(f)
+                  rr=d.get("racecards",[]) if isinstance(d,dict) else []
+                  rr=[r for r in rr if str(r.get("date"))[:10]==day and norm(r.get("course")) in meetings]
+                  rec.update(status="CANDIDATE_CARDS" if rr else "NO_SCOPED_CARDS",races=len(rr),runners=sum(len(r.get("runners",[])) for r in rr),meetings=dict(collections.Counter(norm(r.get("course")) for r in rr)))
+                  # Retain only explicit racecard facts; no target result or SP.
+                  for race in rr:
+                      row={k:race.get(k) for k in ("race_id","course","course_id","date","off_time","off_dt","race_name","type","race_class","distance","distance_f","going","age_band","sex_rest","pattern","field_size")}
+                      row["runners"]=[{k:h.get(k) for k in ("horse","horse_id","number","age","sex","lbs","ofr","trainer","trainer_id","jockey","jockey_id","sire","dam","sire_id","dam_id","status","non_runner","odds","draw","claim")} for h in race.get("runners",[])]
+                      cards.append(row)
+              except urllib.error.HTTPError as e:
+                  rec.update(status="HTTP_"+str(e.code));summary.append(rec)
+                  if e.code in (401,402,403,406,429):break
+                  continue
+              except Exception as e:rec.update(status=type(e).__name__)
+              summary.append(rec);time.sleep(1.1)
+          Path("output/availability.json").write_text(json.dumps({"dates":summary,"status":"PROVISIONAL_API_INTAKE","final_validated":False,"score_ready":False},indent=2))
+          Path("cards.json").write_text(json.dumps(cards))
+          print(json.dumps(summary))
+          PY
+          if test -n "$HISTORY_BACKUP_PASSPHRASE"; then
+            gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 3<<<"$HISTORY_BACKUP_PASSPHRASE" --output output/cards.json.gpg cards.json
+          fi
+          rm -f cards.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: christmas-2026-existing-racing-api-availability
+          path: output/
+          retention-days: 14
+  puntersedge-horizon:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      PUNTERSEDGE_API_KEY: ${{ secrets.PUNTERSEDGE_API_KEY }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - name: Check existing forward event entitlement once (no purchase)
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p output
+          python - <<'PY'
+          import os,json,urllib.request,urllib.parse,urllib.error,datetime,collections
+          from pathlib import Path
+          key=os.environ["PUNTERSEDGE_API_KEY"]
+          stamp=datetime.datetime.now(datetime.timezone.utc).isoformat()
+          report={"source":"PuntersEdge /v1/racing/events","requested_utc":stamp,"score_ready":False,"note":"Event list only, not full declared fields or scoring inputs."}
+          out=[]
+          if not key:report["status"]="NO_EXISTING_CREDENTIAL"
+          else:
+              u="https://api.puntersedge.online/v1/racing/events?"+urllib.parse.urlencode({"hours_ahead":168,"categories":"horse","country":"GB,IE","include_unresolved":"true"})
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(u,headers={"X-API-Key":key,"Accept":"application/json"}),timeout=30) as f:
+                      d=json.load(f);report["horizon_hours"]=f.headers.get("X-Horizon-Hours");report["horizon_used_hours"]=f.headers.get("X-Horizon-Used-Hours")
+                  for x in d if isinstance(d,list) else []:
+                      m=str(x.get("venue_canonical") or x.get("venue") or "").lower().replace(" park","")
+                      day=str(x.get("start_time"))[:10]
+                      if m in {"kempton","leopardstown","limerick"} and day in {"2026-12-26","2026-12-27","2026-12-28","2026-12-29"} and not (m=="kempton" and day>"2026-12-27"):
+                          out.append({k:x.get(k) for k in ("race_id","venue","venue_canonical","race_number","start_time","country","race_name","distance_m","track_condition","race_class","conditions","scratchings","status")})
+                  report.update(status="EVENTS_ONLY" if out else "NO_SCOPED_EVENTS",events=len(out),counts=dict(collections.Counter(str(x["start_time"])[:10] for x in out)))
+              except urllib.error.HTTPError as e:report.update(status="HTTP_"+str(e.code),horizon_hours=e.headers.get("X-Horizon-Hours"))
+              except Exception as e:report.update(status=type(e).__name__)
+          Path("output/availability.json").write_text(json.dumps(report,indent=2))
+          Path("events.json").write_text(json.dumps(out))
+          print(json.dumps(report))
+          PY
+          if test -n "$HISTORY_BACKUP_PASSPHRASE"; then
+            gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 3<<<"$HISTORY_BACKUP_PASSPHRASE" --output output/events.json.gpg events.json
+          fi
+          rm -f events.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: christmas-2026-puntersedge-horizon-availability
+          path: output/
+          retention-days: 14
