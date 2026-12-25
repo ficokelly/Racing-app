@@ -1,0 +1,141 @@
+name: Christmas opening model input audit
+on:
+  push:
+    branches: [research/christmas-exact-trend-holdout-20261223]
+    paths: ['.github/workflows/christmas-opening-model-input-audit.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  career-and-connection-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kind: career
+            run: 51627456310
+            artifact: 17784542425
+            digest: d10307a5ea0fb8b1ddc3888f671d518f03ff1c9d8f5e9c281fec54276a92361e
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      KIND: ${{ matrix.kind }}
+      RUN_ID: ${{ matrix.run }}
+      ARTIFACT_ID: ${{ matrix.artifact }}
+      DIGEST: ${{ matrix.digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            research/christmas-2026-prospective
+      - name: Restore and authenticate pinned private evidence
+        run: |
+          set -euo pipefail
+          umask 077
+          root="$RUNNER_TEMP/christmas-model-input-audit"
+          mkdir -m 700 "$root" "$root/backup" "$root/out" "$root/gnupg"
+          echo "PRIVATE=$root" >> "$GITHUB_ENV"
+          export GNUPGHOME="$root/gnupg"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" | jq -e '.status=="completed" and .conclusion=="success"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID" | jq -e --arg sha "sha256:$DIGEST" --argjson run "$RUN_ID" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > "$root/backup/archive.zip"
+          echo "$DIGEST  $root/backup/archive.zip" | sha256sum --check
+          unzip -q "$root/backup/archive.zip" -d "$root/backup"
+          rm "$root/backup/archive.zip"
+          (cd "$root/backup" && sha256sum --check --strict SHA256SUMS)
+          gpg --batch --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" "$root/backup/details.json.gpg" > "$root/input.json"
+      - name: Audit only the unresolved coverage and identity gates
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json,os,collections,re,unicodedata
+          from pathlib import Path
+          root=Path(os.environ["PRIVATE"]); p=Path("research/christmas-2026-prospective")
+          data=json.loads((root/"input.json").read_text())
+          policy=json.loads((p/"model-policy.json").read_text())
+          assert len(data)==238 and policy["mode"]=="private_research_only" and policy["recovery"]["score_before_final_validation"] is False
+          card=json.loads((p/"opening-day-two-source-card-candidates-20261224.json").read_text())
+          key=lambda h:(h["meeting"],h["time"],h["horse"])
+          wanted={(r["meeting"],r["time"],h["horse"]) for r in card["races"] for h in r["runners"]}
+          assert len(wanted)==238 and {key(h) for h in data}==wanted
+          kind=os.environ["KIND"]; out=[]
+          def norm(s):
+              s=unicodedata.normalize("NFKD",str(s or "")).encode("ascii","ignore").decode().lower()
+              s=re.sub(r"\s*\((?:ire|gb|fr|\d+)\)\s*$","",s)
+              s=re.sub(r"^(?:mr|mrs|miss|ms|dr)\s+","",s)
+              return re.sub(r"[^a-z0-9]+"," ",s).strip()
+          if kind=="career":
+              debut=json.loads((p/"opening-debutant-second-source-review.json").read_text())["rows"]
+              d={key(x):x for x in debut}
+              likely={key(h) for h in data if h["status"]=="LIKELY_DEBUT_NO_EXACT_HISTORY"}
+              assert len(likely)==20 and len(d)==20
+              seen=collections.Counter(); counts=collections.Counter(); fields=collections.Counter(); by_meeting=collections.defaultdict(collections.Counter); finish_outcomes=collections.Counter(); last_fields=collections.defaultdict(collections.Counter); candidate_dates=collections.defaultdict(set)
+              for h in data:
+                  k=key(h); candidates=h["uk_ie_candidates"]
+                  if k in likely:
+                      e=d.get(k); ok=bool(e and e["rules_debut_candidate"] and e["second_source"] and e["identity_line"] and not candidates)
+                      counts["debut_second_source_supported" if ok else "debut_evidence_gap"]+=1
+                      out.append({"key":k,"status":"RECHECK_AT_LOCK" if ok else "HOLD","evidence":e})
+                  if candidates:
+                      latest=max(candidates,key=lambda m:m["row"]["audit_date"])["row"]
+                      for f in ("weight_lbs","sp_decimal","official_rating","rpr","topspeed","beaten","finish_pos","outcome"):
+                          if latest.get(f) is None or latest.get(f)=="":last_fields[k[0]][f]+=1
+                  for m in candidates:
+                      z=m["row"]; rid=(z.get("race_id"),z.get("runner_key"))
+                      seen[rid]+=1
+                      candidate_dates[(k,z.get("audit_date"))].add(z.get("race_id"))
+                      if z.get("finish_pos") is None:finish_outcomes[str(z.get("outcome"))]+=1
+                      issues=[]
+                      if not all(rid):issues.append("missing_race_runner_key")
+                      if z.get("audit_date")!=m["external"].get("date"):issues.append("date_mismatch")
+                      if str(z.get("audit_date",""))>="2026-12-26":issues.append("target_or_future_date")
+                      if not z.get("audit_course") or not m["external"].get("course_abbreviation"):issues.append("course_missing")
+                      if not z.get("audit_type"):issues.append("race_type_missing")
+                      for f in ("finish_pos","outcome","sire","dam","age","trainer","jockey","beaten","rpr","topspeed","weight_lbs","sp_decimal","official_rating","audit_type","horse_name_norm"):
+                          if z.get(f) is None or z.get(f)=="":
+                              fields[f]+=1;by_meeting[k[0]][f]+=1
+                      if issues:out.append({"key":k,"race_runner":rid,"issues":issues})
+                      counts["domestic_candidates"]+=1
+                      counts["identity_basic_pass" if not issues else "identity_basic_hold"]+=1
+              summary={"kind":kind,"counts":dict(counts),"duplicate_race_runner_keys":sum(v-1 for v in seen.values() if v>1),"debut_crosswalk_difference":len(likely^set(d)),"raw_missing_fields":dict(fields),"by_meeting":{k:dict(v) for k,v in by_meeting.items()},"last_start_missing_fields":{k:dict(v) for k,v in last_fields.items()},"null_finish_outcomes":dict(finish_outcomes),"same_horse_same_day_multiple_races":sum(len(v)>1 for v in candidate_dates.values()),"note":"Uses actual frozen specification column names weight_lbs and sp_decimal; missing finish positions may correspond to valid non-finish outcomes. No scoring or imputation.","score_ready":False}
+          else:
+              counts=collections.Counter()
+              for kind2 in ("trainer","jockey"):
+                  known=collections.defaultdict(set)
+                  for h in data:
+                      v=h[kind2]
+                      for n in v.get("raw_names",[]):known[norm(n)].add(n)
+                      if v["match"]=="EXACT_NORMALIZED_NAME":known[norm(v["name"])].update(v.get("raw_names",[]))
+                  for h in data:
+                      v=h[kind2]
+                      if v["match"]=="EXACT_NORMALIZED_NAME":counts[kind2+"_exact"]+=1;continue
+                      n=norm(v["name"]); candidates=set(known.get(n,set()))
+                      candidates.update(x for x in v.get("aliases_to_review",[]) if norm(x)==n)
+                      candidates.discard("")
+                      status="UNIQUE_NORMALIZED_CANDIDATE" if len(candidates)==1 else "MULTIPLE_CANDIDATES" if candidates else "NEEDS_EXTERNAL_ID_OR_ZERO_START_CHECK"
+                      counts[kind2+"_"+status]+=1
+                      out.append({"key":key(h),"connection":kind2,"name":v["name"],"status":status,"candidates":sorted(candidates),"prior_alias_candidates":v.get("aliases_to_review",[])})
+              summary={"kind":"connections","counts":dict(counts),"note":"No alias automatically applied, no missing names treated as zero starts, and no model features changed. Candidate identity still requires validation.","score_ready":False}
+          (root/"review.json").write_text(json.dumps(out))
+          (root/"out/summary.json").write_text(json.dumps(summary,indent=2))
+          print(json.dumps(summary))
+          PY
+      - name: Seal private review and clean up
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$PRIVATE/gnupg"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 3<<<"$HISTORY_BACKUP_PASSPHRASE" --output "$PRIVATE/out/review.json.gpg" "$PRIVATE/review.json"
+          (cd "$PRIVATE/out" && sha256sum *.json *.gpg > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: christmas-opening-model-input-private-review
+          path: ${{ env.PRIVATE }}/out/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Clean private work
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/christmas-model-input-audit"
