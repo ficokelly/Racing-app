@@ -1,0 +1,96 @@
+name: Christmas opening private prospective lock
+on:
+  push:
+    branches: [research/christmas-exact-trend-holdout-20261223]
+    paths: ['.github/workflows/christmas-opening-private-prospective-lock.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  lock:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            research/christmas-2026-prospective
+      - name: Authenticate private scored candidate
+        run: |
+          set -euo pipefail
+          umask 077
+          root="$RUNNER_TEMP/christmas-opening-lock"
+          mkdir -m 700 "$root" "$root/backup" "$root/out" "$root/gnupg"
+          echo "PRIVATE=$root" >> "$GITHUB_ENV"
+          export GNUPGHOME="$root/gnupg"
+          run=51801704498; aid=17854721595; digest=e0d230aa13c64a66c08f2e02b802a2addd9a378a702455ad61a39544a5a05acc
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$digest" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$root/backup/archive.zip"
+          echo "$digest  $root/backup/archive.zip" | sha256sum --check
+          unzip -q "$root/backup/archive.zip" -d "$root/backup"
+          rm "$root/backup/archive.zip"
+          (cd "$root/backup" && sha256sum --check --strict SHA256SUMS)
+          gpg --batch --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" "$root/backup/rankings.json.gpg" > "$root/rankings.json"
+      - name: Validate declaration set, frozen route, complete ranking and pre-off timestamp
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json,os,datetime as dt,collections,hashlib,math
+          from pathlib import Path
+          p=Path(os.environ["PRIVATE"]);r=Path("research/christmas-2026-prospective")
+          data=json.loads((p/"rankings.json").read_text())
+          candidate_summary=json.loads((p/"backup/summary.json").read_text())
+          policy=json.loads((r/"model-policy.json").read_text())
+          card=json.loads((r/"opening-day-two-source-card-candidates-20261224.json").read_text())
+          c=json.loads((r/"opening-day-current-conditions-20261225.json").read_text())
+          declaration=json.loads((r/"opening-declaration-refresh-20261225.json").read_text())
+          assert policy["mode"]=="private_research_only" and not policy["recovery"]["publish_to_hot_pots"]
+          assert candidate_summary["private_scoring_complete"] and not candidate_summary["locked"]
+          assert data["date"]=="2026-12-26" and len(data["races"])==20 and data["lock_status"]=="PRE_LOCK_REVALIDATION_REQUIRED"
+          now=dt.datetime.now(dt.timezone.utc)
+          assert now<dt.datetime(2026,12,26,12,5,tzinfo=dt.timezone.utc)
+          nr={(x["meeting"],x["time"],x["horse"]) for x in declaration["nonrunner_reports"]}
+          assert nr=={("Kempton","12:45","In The Post")}
+          exp={(x["meeting"],x["time"]):{h["horse"] for h in x["runners"] if (x["meeting"],x["time"],h["horse"]) not in nr} for x in card["races"]}
+          con={(x["meeting"],x["time"]):x for x in c["races"]}
+          assert len(exp)==len(con)==20 and declaration["matched_candidate_names"]==238 and sum(map(len,exp.values()))==237
+          # Repeat independent meeting count evidence from the 25 December pre-lock check; reserve declarations are excluded.
+          latest={"Kempton":[10,3,5,9,9,10],"Leopardstown":[21,16,12,21,5,17,8],"Limerick":[14,18,6,15,13,13,12]}
+          for m,v in latest.items():assert [len(exp[k]) for k in sorted(exp) if k[0]==m]==v
+          for x in data["races"]:
+              k=(x["meeting"],x["time"]);q=x["rankings"]
+              assert len(q)==len(exp[k])==con[k]["active_count"] and {h["horse"] for h in q}==exp[k]
+              assert [h["rank"] for h in q]==list(range(1,len(q)+1)) and all(math.isfinite(h["model_score"]) for h in q)
+              assert all(q[i]["model_score"]>=q[i+1]["model_score"] for i in range(len(q)-1))
+              expected="V1_DEEP_TRENDS" if k[0]=="Kempton" else "V3_OPPOSITION" if k[0]=="Leopardstown" else "V2_WEIGHT_ABILITY" if "handicap" in x["race_name"].lower() else "V7_CONNECTIONS"
+              assert x["model"]==expected
+              x["rank1"]=q[0]["horse"];x["rank2"]=q[1]["horse"]
+          assert len({(x["meeting"],x["time"]) for x in data["races"]})==20
+          data.update(lock_status="PROSPECTIVE_LOCKED_PRE_OFF",locked_utc=now.isoformat(),scoring_artifact_id=17854721595,candidate_sha256=hashlib.sha256((p/"rankings.json").read_bytes()).hexdigest(),declaration_snapshot_date="2026-12-25",final_race_day_changes="Track separately; preserve original lock and apply only documented NR promotion/declared reserve changes as required, not hindsight reranking.",prelock_sources=["https://www.horseracinguk.co.uk/racecards/2026-12-26/kempton/","https://www.horseracinguk.co.uk/racecards/2026-12-26/leopardstown/","https://www.horseracinguk.co.uk/racecards/2026-12-26/limerick/"],limitations={"recent_same_discipline_rpr_known":42,"active_runners":237,"missing_values":"Frozen missing-value handling; no fabricated values. Some runners have no prior same-discipline form. Model scores are not calibrated win probabilities."})
+          locked=p/"locked.json"
+          locked.write_text(json.dumps(data,ensure_ascii=False,allow_nan=False))
+          summary={"races":20,"runners":237,"rank1_rank2_pairs":20,"lock_status":data["lock_status"],"locked_utc":data["locked_utc"],"lock_sha256":hashlib.sha256(locked.read_bytes()).hexdigest(),"model_routes":dict(collections.Counter(x["model"] for x in data["races"])),"recent_rpr_known":42,"emailed":False,"production_changed":False}
+          (p/"out/summary.json").write_text(json.dumps(summary,indent=2))
+          print("PROSPECTIVE_LOCK_SUMMARY",json.dumps(summary))
+          PY
+      - name: Seal immutable private lock
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$PRIVATE/gnupg"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 3<<<"$HISTORY_BACKUP_PASSPHRASE" --output "$PRIVATE/out/locked.json.gpg" "$PRIVATE/locked.json"
+          (cd "$PRIVATE/out" && sha256sum *.json *.gpg > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: christmas-opening-private-prospective-lock
+          path: ${{ env.PRIVATE }}/out/
+          if-no-files-found: error
+          retention-days: 90
+      - name: Clean private work
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/christmas-opening-lock"
