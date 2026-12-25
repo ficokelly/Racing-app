@@ -1,0 +1,156 @@
+name: Christmas opening connection zero start audit
+on:
+  push:
+    branches: [research/christmas-exact-trend-holdout-20261223]
+    paths: ['.github/workflows/christmas-opening-connection-zero-start-audit.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  reconcile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            research/christmas-2026-prospective
+      - name: Restore pinned private history
+        run: |
+          set -euo pipefail
+          umask 077
+          root="$RUNNER_TEMP/christmas-opening-connection-zero-start"
+          mkdir -m 700 "$root" "$root/backup" "$root/extract" "$root/out" "$root/gnupg"
+          echo "PRIVATE=$root" >> "$GITHUB_ENV"
+          export GNUPGHOME="$root/gnupg"
+          run=51551664772; aid=17754921632; digest=9737ae2d38fc271d62ff4e61b3dfb94d76701f56cdf31d646fb699aa580298b2
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$digest" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$root/backup/archive.zip"
+          echo "$digest  $root/backup/archive.zip" | sha256sum --check
+          unzip -q "$root/backup/archive.zip" -d "$root/backup"
+          rm "$root/backup/archive.zip"
+          (cd "$root/backup" && sha256sum --check --strict SHA256SUMS)
+          cat "$root/backup"/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$root/extract"
+      - name: Compute frozen 14-day connection features and check recent coverage
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json,os,sqlite3,collections,re,hashlib
+          from pathlib import Path
+          root=Path(os.environ["PRIVATE"]);base=root/"extract";db=base/"shared/candidate.sqlite"
+          manifest=json.loads((base/"christmas-history-manifest.json").read_text())
+          with db.open("rb") as f:assert hashlib.file_digest(f,"sha256").hexdigest()==manifest["db_sha256"]
+          p=Path("research/christmas-2026-prospective")
+          policy=json.loads((p/"model-policy.json").read_text())
+          assert not policy["recovery"]["score_before_final_validation"]
+          card=json.loads((p/"opening-day-two-source-card-candidates-20261224.json").read_text())
+          refresh=json.loads((p/"opening-declaration-refresh-20261224.json").read_text())
+          nr={(r["meeting"],r["time"],n) for r in refresh["races"] for n in r["declared_nonrunners"]}
+          cross=json.loads((p/"opening-connection-card-crosswalk-20261225.json").read_text())
+          assert cross["rows_compared"]==238 and cross["age_discrepancies"]==cross["weight_discrepancies"]==0
+          evidence={(x["meeting"],x["time"],x["horse"]):x for x in cross["rows"]}
+          def normal(s):return re.sub(r"[^a-z0-9]+"," ",str(s or "").lower()).strip()
+          def identity(s):
+              import unicodedata
+              s=unicodedata.normalize("NFKD",str(s or "")).encode("ascii","ignore").decode().lower()
+              s=re.sub(r"\s*\((?:ire|gb|fr|\d+)\)\s*$","",s)
+              s=re.sub(r"^(?:mr|mrs|miss|ms|dr)\s+","",s)
+              return normal(s)
+          def signature(s):
+              a=identity(s).split()
+              return (a[-1],"".join(w[0] for w in a[:-1])) if len(a)>1 else None
+          # Identical keys and NR filter to the approved comparison recent_connections function.
+          NR="lower(trim(coalesce(u.outcome,''))) not in ('nr','non runner','non-runner','nonrunner','withdrawn','n/r')"
+          stats={k:collections.defaultdict(lambda:[0,0,set()]) for k in ("trainer","jockey")}
+          quality={k:collections.defaultdict(lambda:[0,0]) for k in stats}
+          con=sqlite3.connect(f"file:{db}?mode=ro",uri=True);con.row_factory=sqlite3.Row
+          assert con.execute("select max(race_date) from historical_races").fetchone()[0]=="2026-12-22"
+          q="select r.race_date,r.course,u.trainer,u.jockey,u.finish_pos,u.outcome,u.race_id,u.runner_key from historical_races r join historical_runs u on u.race_id=r.id where r.race_date>=? and r.race_date<? and "+NR
+          ds=collections.Counter();outcomes=collections.Counter();keys=collections.Counter()
+          for z in con.execute(q,("2026-12-12","2026-12-26")):
+              ds[z["race_date"]]+=1
+              outcomes[str(z["outcome"])]+=1
+              keys[(z["race_id"],z["runner_key"])]+=1
+              for k in stats:
+                  if z[k]:
+                      a=stats[k][normal(z[k])];a[0]+=1;a[1]+=int(str(z["finish_pos"]) in ("1","1.0"));a[2].add(z[k])
+                      if z["finish_pos"] is not None or str(z["outcome"]).strip() not in ("","-","None"):
+                          a=quality[k][normal(z[k])];a[0]+=1;a[1]+=int(str(z["finish_pos"]) in ("1","1.0"))
+          career_names={k:collections.defaultdict(set) for k in stats}
+          for k in stats:
+              for (raw,) in con.execute("select distinct "+k+" from historical_runs where "+k+" is not null and trim("+k+")<>''"):
+                  if identity(raw):career_names[k][identity(raw)].add(raw)
+          con.close()
+          # Candidate identity index spans all 14-day names, not only declared runners.
+          allnames={k:collections.defaultdict(set) for k in stats}
+          sigs={k:collections.defaultdict(set) for k in stats}
+          for k in stats:
+              for model_key,values in stats[k].items():
+                  for raw in values[2]:
+                      allnames[k][identity(raw)].add(model_key)
+                      sig=signature(raw)
+                      if sig:sigs[k][sig].add(model_key)
+          result=[];count=collections.Counter()
+          for r in card["races"]:
+              for h in r["runners"]:
+                  key=(r["meeting"],r["time"],h["horse"])
+                  row=dict(meeting=key[0],time=key[1],horse=key[2],withdrawal_reported=key in nr)
+                  for k in stats:
+                      name=h[k];namekey=normal(re.sub(r"\s*\(\d+\)\s*$","",name or ""))
+                      a=stats[k].get(namekey);match="EXACT_NORMALIZED_NAME" if a else "NO_EXACT_NAME_MATCH"
+                      aliases=[]
+                      if not a:
+                          parts=namekey.split()
+                          for n,v in stats[k].items():
+                              pp=n.split()
+                              if parts and pp and parts[-1]==pp[-1] and parts[0][0]==pp[0][0]:aliases.append(n)
+                      count[k+"_"+match]+=1
+                      strict=sorted(allnames[k].get(identity(name),set()))
+                      initials=sorted(sigs[k].get(signature(name),set())) if signature(name) else []
+                      pair=evidence.get(key,{}).get(k)
+                      alt=[]
+                      if pair and pair[0]==name and "&" not in name and identity(pair[1])!="non runner":
+                          one=identity(pair[0]).split();two=identity(pair[1]).split()
+                          if one and two and one[-1]==two[-1] and one[0][0]==two[0][0]:
+                              alt=sorted(allnames[k].get(identity(pair[1]),set()))
+                      combined=sorted(set(strict+alt))
+                      status="EXACT_MODEL_KEY" if a else "UNIQUE_CARD_SUPPORTED_HISTORICAL_KEY" if len(alt)==1 and len(combined)==1 else "UNIQUE_FULL_NAME_CANDIDATE" if len(strict)==1 and len(combined)==1 else "MULTIPLE_FULL_NAME_CANDIDATES" if combined else "INITIALS_CANDIDATES" if initials else "NO_14_DAY_CANDIDATE"
+                      count[k+"_"+status]+=1
+                      historical=set(career_names[k].get(identity(name),set()))
+                      if pair and pair[0]==name and "&" not in name and identity(pair[1])!="non runner":
+                          one=identity(pair[0]).split();two=identity(pair[1]).split()
+                          if one and two and one[-1]==two[-1] and one[0][0]==two[0][0]:
+                              historical.update(career_names[k].get(identity(pair[1]),set()))
+                      zero_review="NOT_APPLICABLE"
+                      if status=="NO_14_DAY_CANDIDATE":
+                          zero_review="KNOWN_HISTORICAL_SPELLING_NO_RECENT_NAME_MATCH" if len(historical)==1 else "MULTIPLE_HISTORICAL_SPELLINGS" if historical else "NO_HISTORICAL_SPELLING_MATCH"
+                          count[k+"_"+zero_review]+=1
+                      row[k]=dict(identity_review=status,zero_start_review=zero_review,historical_spelling_candidates=sorted(historical),card_crosswalk=pair,card_supported_keys=alt,strict_candidate_keys=strict,initial_candidate_keys=initials,name=name,match=match,model_key=namekey,model_count=a[0] if a else None,model_wins=a[1] if a else None,raw_names=sorted(a[2]) if a else [],sr=round(100*a[1]/a[0],2) if a and a[0] else None,actual_start_candidate_count=quality[k][namekey][0] if a else None,aliases_to_review=aliases)
+                  result.append(row)
+          summary=dict(score_ready=False,period_start="2026-12-12",period_end="2026-12-25",history_last_date="2026-12-22",candidate_runners=len(result),withdrawal_reports=len(nr),counts=count,dates=ds,outcome_counts=outcomes,duplicate_race_runner_keys=sum(n-1 for n in keys.values() if n>1),note="Frozen model filter reproduced; Historical spelling and recent absence candidates only; never equate unmatched names with confirmed zero starts. No feature or model change.")
+          (root/"details.json").write_text(json.dumps(result,indent=2))
+          (root/"out/summary.json").write_text(json.dumps(summary,indent=2))
+          print(json.dumps(summary))
+          print("IDENTITY_REVIEW_COMPLETE")
+          PY
+      - name: Seal private review
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$PRIVATE/gnupg"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 3<<<"$HISTORY_BACKUP_PASSPHRASE" --output "$PRIVATE/out/details.json.gpg" "$PRIVATE/details.json"
+          (cd "$PRIVATE/out" && sha256sum *.json *.gpg > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: christmas-opening-connection-zero-start-private
+          path: ${{ env.PRIVATE }}/out/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Clean private work
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/christmas-opening-connections"
