@@ -1,0 +1,70 @@
+name: Christmas opening targeted evidence queue
+on:
+  push:
+    branches: [research/christmas-exact-trend-holdout-20261223]
+    paths: ['.github/workflows/christmas-opening-targeted-evidence-queue.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  targeted:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - name: Restore three small authenticated private review artifacts
+        run: |
+          set -euo pipefail
+          umask 077
+          root="$RUNNER_TEMP/christmas-evidence-queue"
+          mkdir -m 700 "$root" "$root/gnupg"
+          echo "PRIVATE=$root" >> "$GITHUB_ENV"
+          export GNUPGHOME="$root/gnupg"
+          restore() {
+            local label="$1" run="$2" aid="$3" digest="$4" file="$5"
+            mkdir -m 700 "$root/$label"
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success"' >/dev/null
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$digest" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$root/$label/archive.zip"
+            echo "$digest  $root/$label/archive.zip" | sha256sum --check
+            unzip -q "$root/$label/archive.zip" -d "$root/$label"
+            rm "$root/$label/archive.zip"
+            (cd "$root/$label" && sha256sum --check --strict SHA256SUMS)
+            gpg --batch --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" "$root/$label/$file" > "$root/$label.json"
+          }
+          restore career 51627456310 17784542425 d10307a5ea0fb8b1ddc3888f671d518f03ff1c9d8f5e9c281fec54276a92361e details.json.gpg
+          restore fields 51798382922 17853970387 53cee26c6c64dc55c75cd3730f98d04374239a6918c387a0f9cb89f06a027573 review.json.gpg
+          restore connections 51798433676 17852987930 99c93df08905eb3c95c72aac06a4597a4a2400243c0391d49175db84843058e4 details.json.gpg
+      - name: Identify public search terms only for unresolved evidence
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json,os,collections
+          from pathlib import Path
+          p=Path(os.environ["PRIVATE"])
+          career=json.loads((p/"career.json").read_text())
+          fields=json.loads((p/"fields.json").read_text())
+          conn=json.loads((p/"connections.json").read_text())
+          assert len(career)==len(conn)==238
+          race_keys={x["race_id"] for x in fields if "reasons" in x}
+          gaps=[];field_lookup=[]
+          for h in career:
+              for m in h["uk_ie_candidates"]:
+                  z=m["row"]
+                  public={"horse":h["horse"],"date":z["audit_date"],"course":z["audit_course"]}
+                  if z["race_id"] in race_keys:field_lookup.append(public)
+                  missing=[f for f in ("weight_lbs","sp_decimal") if z.get(f) is None or z.get(f)==""]
+                  if missing:gaps.append({**public,"lookup":missing})
+          pending={k:sorted({h[k]["name"] for h in conn if h[k]["match"]!="EXACT_NORMALIZED_NAME" and not h.get("withdrawal_reported")}) for k in ("trainer","jockey")}
+          # Only search terms based on public racecards/results, never raw history, prices, feature vectors or rates.
+          print("PUBLIC_RACE_LOOKUPS",json.dumps(field_lookup))
+          print("PUBLIC_FEATURE_LOOKUPS",json.dumps(gaps))
+          print("PUBLIC_CONNECTION_LOOKUPS",json.dumps(pending))
+          print("SUMMARY",json.dumps({"race_exceptions":len(race_keys),"feature_rows":len(gaps),"connection_names":{k:len(v) for k,v in pending.items()},"score_ready":False}))
+          PY
+      - name: Clean private material
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/christmas-evidence-queue"
