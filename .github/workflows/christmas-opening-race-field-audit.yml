@@ -1,0 +1,127 @@
+name: Christmas opening race field audit
+on:
+  push:
+    branches: [research/christmas-exact-trend-holdout-20261223]
+    paths: ['.github/workflows/christmas-opening-race-field-audit.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  career-and-connection-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kind: career
+            run: 51627456310
+            artifact: 17784542425
+            digest: d10307a5ea0fb8b1ddc3888f671d518f03ff1c9d8f5e9c281fec54276a92361e
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      KIND: ${{ matrix.kind }}
+      RUN_ID: ${{ matrix.run }}
+      ARTIFACT_ID: ${{ matrix.artifact }}
+      DIGEST: ${{ matrix.digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            research/christmas-2026-prospective
+      - name: Restore and authenticate pinned private evidence
+        run: |
+          set -euo pipefail
+          umask 077
+          root="$RUNNER_TEMP/christmas-race-field-audit"
+          mkdir -m 700 "$root" "$root/backup" "$root/out" "$root/gnupg"
+          echo "PRIVATE=$root" >> "$GITHUB_ENV"
+          export GNUPGHOME="$root/gnupg"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" | jq -e '.status=="completed" and .conclusion=="success"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID" | jq -e --arg sha "sha256:$DIGEST" --argjson run "$RUN_ID" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > "$root/backup/archive.zip"
+          echo "$DIGEST  $root/backup/archive.zip" | sha256sum --check
+          unzip -q "$root/backup/archive.zip" -d "$root/backup"
+          rm "$root/backup/archive.zip"
+          (cd "$root/backup" && sha256sum --check --strict SHA256SUMS)
+          gpg --batch --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" "$root/backup/details.json.gpg" > "$root/input.json"
+      - name: Restore full historical candidate for race-field joins
+        run: |
+          set -euo pipefail
+          umask 077
+          root="$PRIVATE/history"
+          mkdir -m 700 "$root" "$root/backup" "$root/extract" "$root/gnupg"
+          export GNUPGHOME="$root/gnupg"
+          run=51551664772; aid=17754921632; digest=9737ae2d38fc271d62ff4e61b3dfb94d76701f56cdf31d646fb699aa580298b2
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$digest" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$root/backup/archive.zip"
+          echo "$digest  $root/backup/archive.zip" | sha256sum --check
+          unzip -q "$root/backup/archive.zip" -d "$root/backup"
+          rm "$root/backup/archive.zip"
+          (cd "$root/backup" && sha256sum --check --strict SHA256SUMS)
+          cat "$root/backup"/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$root/extract"
+      - name: Reconcile career keys to complete canonical race fields
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json,os,sqlite3,hashlib,collections
+          from pathlib import Path
+          root=Path(os.environ["PRIVATE"])
+          history=root/"history/extract";db=history/"shared/candidate.sqlite"
+          man=json.loads((history/"christmas-history-manifest.json").read_text())
+          with db.open("rb") as f:assert hashlib.file_digest(f,"sha256").hexdigest()==man["db_sha256"]
+          data=json.loads((root/"input.json").read_text()); assert len(data)==238
+          races=collections.defaultdict(list);counts=collections.Counter();details=[]
+          for h in data:
+              for m in h["uk_ie_candidates"]:
+                  z=m["row"];races[z["race_id"]].append((h,z))
+          c=sqlite3.connect(f"file:{db}?mode=ro",uri=True);c.row_factory=sqlite3.Row
+          assert c.execute("select max(race_date) from historical_races").fetchone()[0]=="2026-12-22"
+          for rid,targets in races.items():
+              r=c.execute("select * from historical_races where id=?",(rid,)).fetchall()
+              field=[dict(x) for x in c.execute("select * from historical_runs where race_id=?",(rid,))]
+              reasons=[]
+              if len(r)!=1 or not field:reasons.append("race_or_field_missing")
+              active=[x for x in field if str(x.get("outcome") or "").strip().lower() not in ("nr","non runner","non-runner","nonrunner","withdrawn","n/r","-","")]
+              keys=collections.Counter(x["runner_key"] for x in field)
+              if any(v!=1 for v in keys.values()):reasons.append("duplicate_runner_keys")
+              if not active:reasons.append("no_actual_start_rows")
+              winners=sum(str(x.get("finish_pos")) in ("1","1.0") for x in active)
+              if winners!=1:reasons.append("winner_count_requires_review")
+              if active and not any(x.get("official_rating") is not None for x in active):counts["fields_without_official_marks"]+=1
+              counts["peer_runner_rows"]+=len(active)
+              for h,z in targets:
+                  matches=[x for x in field if x["runner_key"]==z["runner_key"]]
+                  if len(matches)!=1:counts["target_key_hold"]+=1;details.append({"horse":h["horse"],"race_id":rid,"reason":"target_key_hold"});continue
+                  x=matches[0]
+                  compare=("horse_name","sire","dam","age","weight_lbs","sp_decimal","finish_pos","outcome")
+                  diffs=[k for k in compare if x.get(k)!=z.get(k)]
+                  if len(r)!=1 or r[0]["race_date"]!=z["audit_date"] or r[0]["course"]!=z["audit_course"]:diffs.append("race_date_or_course")
+                  if diffs:
+                      counts["target_rows_with_differences"]+=1;details.append({"horse":h["horse"],"race_id":rid,"fields":diffs})
+                  else:counts["target_rows_exact"]+=1
+              if reasons:counts["fields_requiring_review"]+=1;details.append({"race_id":rid,"reasons":reasons})
+          summary={"distinct_historical_races":len(races),"counts":dict(counts),"score_ready":False,"note":"Read-only comparisons against pinned canonical history; winner count anomalies can be legitimate dead heats, not automatically changed. No target results, no external full-field identity claim, no scoring."}
+          (root/"review.json").write_text(json.dumps(details))
+          (root/"out/summary.json").write_text(json.dumps(summary,indent=2))
+          print(json.dumps(summary))
+          PY
+      - name: Seal private review and clean up
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$PRIVATE/gnupg"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 3<<<"$HISTORY_BACKUP_PASSPHRASE" --output "$PRIVATE/out/review.json.gpg" "$PRIVATE/review.json"
+          (cd "$PRIVATE/out" && sha256sum *.json *.gpg > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: christmas-opening-race-field-private-review
+          path: ${{ env.PRIVATE }}/out/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Clean private work
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/christmas-race-field-audit"
