@@ -69,7 +69,8 @@ def intake():
         # Only independently complete, trusted results pass validate().
         # An absent published final is allowed only with an exact external
         # complete field and the known pre-off declared starter count.
-        if not J.trusted(r):return False
+        v=r.get("external_verification") or {}
+        if r.get("status")!="final" or v.get("full_field_confirmed") is not True or not v.get("source_race_id"):return False
         actual={J.horse(h["horse"]):J.outcome(h) for h in r["runners"]}
         expected={str(h.get("field_size")) for h in g}
         if expected!={str(sum(o[0]!="NR" for o in actual.values()))}:return False
