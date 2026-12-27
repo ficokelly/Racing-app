@@ -1,0 +1,127 @@
+name: Stage474 - 28 December final rate field
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage474-monday-rate-exceptions.yml']
+permissions:
+  # GitHub requires contents:write for access to private draft release assets;
+  # identical to the validated Stage449 grant. No checkout credentials or publication.
+  contents: write
+  actions: read
+concurrency:
+  group: stage474-monday-consolidated
+  cancel-in-progress: false
+jobs:
+  recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      RACING_API_USERNAME: ${{ secrets.RACING_API_USERNAME }}
+      RACING_API_PASSWORD: ${{ secrets.RACING_API_PASSWORD }}
+      PUNTERSEDGE_API_KEY: ${{ secrets.PUNTERSEDGE_API_KEY }}
+      TARGET_DAY: '2026-12-28'
+      CANONICAL_HISTORY_REQUIRED: '1'
+      RECOVERY_DECLARATION_PHASE: initial
+      ASKED_DATE: '2026-12-28'
+      RESULT_DAY: '2026-12-27'
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Guard date, install and compile proven recovery engines
+        run: |
+          set -euo pipefail
+          today=$(TZ=Europe/Dublin date +%F)
+          [[ "$today" == 2026-12-27 ]]
+          python -m pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7' 'beautifulsoup4>=4.12,<5'
+          python -m py_compile scripts/canonical_history_source.py scripts/stage248_form_hpr.py scripts/stage250_career_import.py scripts/stage250_individual_import.py
+          python -c 'from scripts import stage248_form_hpr, stage250_career_import, stage250_individual_import'
+          mkdir -p stage239-work/restored stage239-output stage474-output
+      - name: Restore exact verified Stage473 checkpoint
+        run: |
+          set -euo pipefail
+          mkdir -p stage474-input
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/52175831619" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/18002233350" | jq -e '.expired==false and .workflow_run.id==52175831619 and .digest=="sha256:25d0377ab1acc8e1d9966d24eaeb4d1051db9b4306274e7b9a7f18eae0dcf677"' >/dev/null
+          curl --fail --location --show-error --retry 2 --max-time 240 -H "Authorization: Bearer $GH_TOKEN" -o stage474-input/state.zip "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/18002233350/zip"
+          echo "25d0377ab1acc8e1d9966d24eaeb4d1051db9b4306274e7b9a7f18eae0dcf677  stage474-input/state.zip" | sha256sum --check
+          unzip -q stage474-input/state.zip -d stage474-input
+          rm stage474-input/state.zip
+          (cd stage474-input && sha256sum -c SHA256SUMS)
+          cat stage474-input/state.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz
+          rm stage474-input/state.tar.gz.gpg.part-*
+      - name: Resolve final Sowersby identity and rebuild rates only
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import pathlib as P,json
+          from scripts import stage473_monday_rate_exceptions as Prev
+          from scripts import stage472_monday_strike_rates as Rates
+          from scripts import stage248_form_hpr as R,stage248_incremental_results as J,stage32_form_rebuild as F
+          T=R.T
+          IN=P.Path("stage474-input");OUT=P.Path("stage474-output")
+          prior=T.read(IN/"summary.json")
+          assert prior["coverage"]==100 and prior["remaining_gaps"]==0
+          # Reapply exact externally confirmed amended archive anchor, because
+          # the source tree is not included in the private checkpoint.
+          p=P.Path("data/racing-results/2026-12-26.json");doc=T.read(p)
+          races=[r for r in doc["results"] if T.venue(r["course"])==T.venue("Market Rasen") and "14:57" in r["off_dt"]]
+          assert len(races)==1
+          expected={J.horse(n):v for n,v in Prev.MARKET.items()}
+          r=races[0]
+          for h in r["runners"]:
+              if J.outcome(h)[0]=="NR":continue
+              pos,tr,jk=expected[J.horse(h["horse"])]
+              h.update(position=pos if isinstance(pos,int) else None,status="ran" if isinstance(pos,int) else pos,trainer=tr,jockey=jk)
+          r["amendment_sources"]=Prev.MARKET_SOURCES;T.dump(p,doc)
+          base=F.person_key
+          pairs=Prev.ALIASES+[("M E Sowersby","Mike Sowersby"),("M Sowersby","Mike Sowersby")]
+          aliases={base(a):base(b) for a,b in pairs}
+          F.person_key=lambda n:aliases.get(base(n),base(n))
+          T.dump(R.OUT/"reviewed-person-aliases.json",pairs)
+          T.dump(OUT/"person-alias-evidence.json",{"pairs":pairs,"source":"https://www.racingpost.com/results/35/market-rasen/2026-12-26/933796/","profile":"https://www.racingpost.com/profile/horse/4682889/kilbarry-hill/"})
+          Rates.IN=IN;Rates.OUT=OUT
+          Rates.main()
+          rr=T.read(OUT/"summary.json")
+          for n in ("strike-rates.json","target-person-rates.json","rates-census.json","rates-holds.json","people-gaps.json","inactive-people.json"):
+              T.dump(R.OUT/n,T.read(OUT/n))
+          result={**prior,"rate_rebuild_complete":rr["rate_rebuild_complete"],"rate_summary":rr,"rate_validation":"PENDING_EXTERNAL_PROFILE_CHECKS","score_ready":False}
+          T.dump(OUT/"summary.json",result)
+          print("STAGE474_SUMMARY",json.dumps(result),flush=True)
+          PY
+          cp stage474-input/published-source-commit.txt stage474-output/published-source-commit.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage474-monday-diagnostics-${{ github.run_id }}
+          path: |
+            stage474-output/*.json
+            stage474-output/*.txt
+            stage248-output/state.json
+          retention-days: 7
+      - name: Preserve private reconciled state, never publish or change models
+        if: success()
+        run: |
+          set -euo pipefail
+          tar -cf - stage239-work/restored stage239-output stage248-output | gzip -1 | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 3<<<"$HISTORY_BACKUP_PASSPHRASE" | split -b 256M -d -a 3 - stage474-output/state.tar.gz.gpg.part-
+          (cd stage474-output && sha256sum *.json *.txt state.tar.gz.gpg.part-* > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: stage474-monday-shadow-${{ github.run_id }}
+          path: stage474-output/
+          retention-days: 7
+      - name: Clean private state
+        if: always()
+        run: rm -rf stage474-input stage248-prior stage248-output stage239-work stage239-output
