@@ -69,18 +69,21 @@ def main():
     # Full Uttoxeter field from independent result and each actual public pedigree.
     e=next(x for x in manual["fields"] if x["horse"]=="Lady Blackmore")
     result=T.external_field(e);lady=next(h for h in sub if h["horse"]=="Lady Blackmore")
-    assert T.E.parent(lady["sire"])==T.E.parent("Bathyrhon") and T.E.parent(lady["dam"])==T.E.parent("Pennsylvanie")
+    assert T.E.parent(lady["sire"])==T.E.parent("Bathyrhon") and T.E.parent(lady["dam"])==T.E.parent("Pennsylvanie I")
+    # Exact horse-specific alias: Racing Post profile 8210003 and the trainer\'s own horse page name Pennsylvanie I; Irishracing profile 843545 names Pennsylvanie. Same horse, breeder, sire, age, trainer and independently confirmed start.
+    alias_sources=["https://www.racingpost.com/profile/horse/8210003/lady-blackmore/","https://www.alastairralphracing.co.uk/our-horses","https://www.irishracing.com/horse/Lady-Blackmore-FR/843545"]
     rid="irishracing:2026-11-14:uttoxeter:1350";runs=[]
     for h in result["runners"]:
         name=h["horse"];hid,sire,dam,age,lbs,ofr=LADY_PED[name]
         # All full identities are independently recorded. Only the target's
         # exact declaration ID is reused; other IDs are source namespaced.
         hid=str(lady["horse_id"]) if name=="Lady Blackmore" else "irishracing:"+hid
+        if name=="Lady Blackmore":sire,dam=lady["sire"],lady["dam"]
         st,pos=T.S.state(h)
         # Age and weights are taken only where independently verified; omitted where uncertain.
         runs.append([rid,"id:"+hid,hid,name,T.I.normname(name),None,None,pos,st,h["trainer"],h["jockey"],ofr,lbs,T.S.M.sp_decimal(h.get("sp")),None,age if name=="Lady Blackmore" else None,None,sire,dam,None,None,None,None])
     data=([rid,"2026-11-14","Uttoxeter","Hurdle","Turf",15+168/220,"Good","Class 5","STAGE470_REVIEWED_IRISHRACING_FULL_FIELD"],runs,"Karina's 60th Birthday Celebration Novices' Limited Handicap Hurdle","1350")
-    actions.append({"horse":"Lady Blackmore","source":"https://www.irishracing.com/hong-kong-raceresults/Sat-14th-Nov-2026/Uttoxeter/1350","status":T.merge_field(db,ref,data)})
+    actions.append({"horse":"Lady Blackmore","source":"https://www.irishracing.com/hong-kong-raceresults/Sat-14th-Nov-2026/Uttoxeter/1350","identity_alias_sources":alias_sources,"status":T.merge_field(db,ref,data)})
     # Resolve monthly-source exact starts without treating a price-only source
     # discrepancy as an identity discrepancy. Never overwrite conflicting
     # pedigree/outcome or create a duplicate start.
@@ -97,7 +100,8 @@ def main():
             if len(matches)==1:
                 race_id,x=matches[0]
                 facts=[next(iter(v.values())) for v in index["events"][hid].values() if len(v)==1 and next(iter(v.values()))["date"]==date and T.venue(next(iter(v.values()))["course"])==T.venue(r["course"])]
-                assert len(facts)==1
+                if len(facts)!=1:
+                    actions.append({"horse":name,"status":"HELD_MONTHLY_SLOT_AMBIGUITY","count":len(facts)});continue
                 if T.V.conflict(T.V.aid(x),card):actions.append({"horse":name,"status":"HELD_IDENTITY_CONFLICT","race":race_id});continue
                 if facts[0]["outcome"]!=list(T.V.st(x)):actions.append({"horse":name,"status":"HELD_MONTHLY_OUTCOME_CONFLICT"});continue
                 # Target identity is independently fixed by pinned monthly
