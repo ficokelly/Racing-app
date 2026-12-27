@@ -42,6 +42,7 @@ jobs:
             unzip -q "$p/$name/archive.zip" -d "$p/$name"
             rm "$p/$name/archive.zip"
           }
+          fetch prior 51046628955 17543566171 e49ff878b509d23d4890b079b55259942c681f6f1d0dacd9d76acf4a40684278
           fetch history 51551664772 17754921632 9737ae2d38fc271d62ff4e61b3dfb94d76701f56cdf31d646fb699aa580298b2
           fetch overlay 52085545589 17965887831 318360cf27735e8a55a6e5cdf21a251ee871f745bfa3b836af56a12cf16ec4f3
           fetch 2026-12-20 50714511872 17402076890 7cd3bc96f40743bb66bbab164dbf392b223fa6f4b8eff495bdb49a38495e1cdc
@@ -112,11 +113,13 @@ jobs:
                   r['sp_decimal']=e['sp_decimal']
           assert len(applied_outcomes)==27
           # Historical candidates remain segregated from the actual canonical DB.
-          scope=C.Counter();excluded=[];eligible=[]
+          scope=C.Counter();excluded=[];eligible=[];scope_reasons=C.Counter()
+          verified_rules_starts={x['prior']['race_id'] for x in applied_outcomes if x['evidence']['outcome']=='FINISHED'}
           for a in active:
               for r in a['exact_candidates']:
-                  if not rule(r['race_id']):
-                      scope['outside_or_unclassified']+=1;excluded.append({'horse':a['runner']['horse'],'race_id':r['race_id'],'reason':'OUTSIDE_OR_UNCLASSIFIED_RULES'});continue
+                  if not rule(r['race_id']) and r['race_id'] not in verified_rules_starts:
+                      ref=refs.get(r['race_id']);reason='MISSING_REFERENCE' if not ref else classify(ref.get('race_type'),ref.get('race_name'),ref.get('region_scope'));scope_reasons[reason]+=1
+                      scope['outside_or_unclassified']+=1;excluded.append({'horse':a['runner']['horse'],'race_id':r['race_id'],'reason':reason,'reference':ref,'candidate':r});continue
                   outcome=state(r['finish_pos'],r['outcome'])
                   if outcome[0]=='NR':
                       scope['nonstart']+=1;continue
@@ -174,9 +177,28 @@ jobs:
                       if name not in unknown:unknown.append(name)
                       continue
                   n,w=pool[k];rates[role][k]={'name':name,'runs' if role=='trainer' else 'rides':n,'wins':w,'strike_rate':round(100*w/n,4),'source_names':sorted(names[k])}
-          report={'target':'2026-12-27','window':['2026-12-13','2026-12-26'],'boxing_day_verified_races':77,'boxing_day_target_name_overlaps':len(new_candidates),'boxing_day_identity_confirmed':sum(z['status']=='IDENTITY_AND_RESULT_CORROBORATED' for z in new_candidates),'historical_scope':dict(scope),'outcome_evidence_applied':len(applied_outcomes),'outcome_verified_starts':sum(x['evidence']['outcome']=='FINISHED' for x in applied_outcomes),'daily':daily,'rows':len(rows),'trainer_keys':len(rates['trainer']),'jockey_keys':len(rates['jockey']),'unmatched_people':len(unknown),'rate_field_holds':len(holds),'census_counts_match':all(x['matched']==x['expected'] for x in daily),'rates_validated':False,'score_ready':False,'master_changed':False}
+          # Independent dated receipt: 13–21 already validated, add official 22 and 26.
+          prior=read(p/'prior/strike-rates.json')['periods']['9']
+          assert prior['coverage_complete'] and prior['races']==285 and prior['runners']==2717 and prior['dates_available']==[f'2026-12-{i:02}' for i in range(13,22)]
+          rate_disagreements=[];inactive=[]
+          for role in ('trainer','jockey'):
+              rk='runs' if role=='trainer' else 'rides'
+              check=C.defaultdict(lambda:[0,0]);actual=C.defaultdict(lambda:[0,0])
+              for obj in prior[role+'s'].values():
+                  v=check[pkey(obj['name'])];v[0]+=obj[rk];v[1]+=obj['wins']
+              for row in rows:
+                  v=actual[pkey(row[role])];v[0]+=1;v[1]+=row['win']
+                  if row['date'] in ('2026-12-22','2026-12-26'):
+                      w=check[pkey(row[role])];w[0]+=1;w[1]+=row['win']
+              for k in set(check)|set(actual):
+                  if check[k]!=actual[k]:rate_disagreements.append({'role':role,'key':k,'prior_plus_new':check[k],'canonical_plus_new':actual[k]})
+              for a in active:
+                  name=a['runner'].get(role);k=pkey(name)
+                  if k and k not in actual and not any(x['role']==role and x['key']==k for x in inactive):
+                      inactive.append({'role':role,'key':k,'name':name,'observed_runs':0,'status':'NO_EXACT_IDENTITY_MATCH_NOT_IMPUTED'})
+          report={'target':'2026-12-27','window':['2026-12-13','2026-12-26'],'boxing_day_verified_races':77,'boxing_day_target_name_overlaps':len(new_candidates),'boxing_day_identity_confirmed':sum(z['status']=='IDENTITY_AND_RESULT_CORROBORATED' for z in new_candidates),'historical_scope':dict(scope),'scope_reasons':dict(scope_reasons),'independent_rate_disagreements':len(rate_disagreements),'independent_race_census':prior['races']+len(docs['2026-12-22'])+len(docs['2026-12-26']),'independent_runner_census':prior['runners']+sum(x['date'] in ('2026-12-22','2026-12-26') for x in rows),'outcome_evidence_applied':len(applied_outcomes),'outcome_verified_starts':sum(x['evidence']['outcome']=='FINISHED' for x in applied_outcomes),'daily':daily,'rows':len(rows),'trainer_keys':len(rates['trainer']),'jockey_keys':len(rates['jockey']),'unmatched_people':len(unknown),'rate_field_holds':len(holds),'census_counts_match':all(x['matched']==x['expected'] for x in daily),'rates_validated':False,'score_ready':False,'master_changed':False}
           (p/'out/summary.json').write_text(json.dumps(report,indent=2))
-          (p/'private.json').write_text(json.dumps({'report':report,'corrected_overlay':overlay,'applied_outcome_evidence':applied_outcomes,'boxing_day_candidates':new_candidates,'scope_exclusions':excluded,'candidate_rates':rates,'unmatched_people':unknown,'rate_holds':holds},separators=(',',':')))
+          (p/'private.json').write_text(json.dumps({'report':report,'corrected_overlay':overlay,'applied_outcome_evidence':applied_outcomes,'boxing_day_candidates':new_candidates,'scope_exclusions':excluded,'candidate_rates':rates,'unmatched_people':unknown,'rate_holds':holds,'rate_disagreements':rate_disagreements,'inactive_candidates':inactive},separators=(',',':')))
           print(json.dumps(report))
           
           PY
