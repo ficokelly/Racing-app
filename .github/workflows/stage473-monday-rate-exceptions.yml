@@ -1,0 +1,93 @@
+name: Stage473 - 28 December targeted rate and feature repairs
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage473-monday-rate-exceptions.yml']
+permissions:
+  # GitHub requires contents:write for access to private draft release assets;
+  # identical to the validated Stage449 grant. No checkout credentials or publication.
+  contents: write
+  actions: read
+concurrency:
+  group: stage473-monday-consolidated
+  cancel-in-progress: false
+jobs:
+  recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      RACING_API_USERNAME: ${{ secrets.RACING_API_USERNAME }}
+      RACING_API_PASSWORD: ${{ secrets.RACING_API_PASSWORD }}
+      PUNTERSEDGE_API_KEY: ${{ secrets.PUNTERSEDGE_API_KEY }}
+      TARGET_DAY: '2026-12-28'
+      CANONICAL_HISTORY_REQUIRED: '1'
+      RECOVERY_DECLARATION_PHASE: initial
+      ASKED_DATE: '2026-12-28'
+      RESULT_DAY: '2026-12-27'
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Guard date, install and compile proven recovery engines
+        run: |
+          set -euo pipefail
+          today=$(TZ=Europe/Dublin date +%F)
+          [[ "$today" == 2026-12-27 ]]
+          python -m pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7' 'beautifulsoup4>=4.12,<5'
+          python -m py_compile scripts/canonical_history_source.py scripts/stage248_form_hpr.py scripts/stage250_career_import.py scripts/stage250_individual_import.py
+          python -c 'from scripts import stage248_form_hpr, stage250_career_import, stage250_individual_import'
+          mkdir -p stage239-work/restored stage239-output stage473-output
+      - name: Restore exact verified Stage471 checkpoint
+        run: |
+          set -euo pipefail
+          mkdir -p stage473-input
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/52169435166" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17999797972" | jq -e '.expired==false and .workflow_run.id==52169435166 and .digest=="sha256:2779c55d8937b28c561b82a75db0cab673664bd96ed962bcc6292defd19cd33c"' >/dev/null
+          curl --fail --location --show-error --retry 2 --max-time 240 -H "Authorization: Bearer $GH_TOKEN" -o stage473-input/state.zip "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/17999797972/zip"
+          echo "2779c55d8937b28c561b82a75db0cab673664bd96ed962bcc6292defd19cd33c  stage473-input/state.zip" | sha256sum --check
+          unzip -q stage473-input/state.zip -d stage473-input
+          rm stage473-input/state.zip
+          (cd stage473-input && sha256sum -c SHA256SUMS)
+          cat stage473-input/state.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz
+          rm stage473-input/state.tar.gz.gpg.part-*
+      - name: Repair two exact missing features and five held rate fields
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          python -m py_compile scripts/stage473_monday_rate_exceptions.py
+          python scripts/stage473_monday_rate_exceptions.py
+          cp stage473-input/published-source-commit.txt stage473-output/published-source-commit.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage473-monday-diagnostics-${{ github.run_id }}
+          path: |
+            stage473-output/*.json
+            stage473-output/*.txt
+            stage248-output/state.json
+          retention-days: 7
+      - name: Preserve private reconciled state, never publish or change models
+        if: success()
+        run: |
+          set -euo pipefail
+          tar -cf - stage239-work/restored stage239-output stage248-output | gzip -1 | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 3<<<"$HISTORY_BACKUP_PASSPHRASE" | split -b 256M -d -a 3 - stage473-output/state.tar.gz.gpg.part-
+          (cd stage473-output && sha256sum *.json *.txt state.tar.gz.gpg.part-* > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: stage473-monday-shadow-${{ github.run_id }}
+          path: stage473-output/
+          retention-days: 7
+      - name: Clean private state
+        if: always()
+        run: rm -rf stage473-input stage248-prior stage248-output stage239-work stage239-output
