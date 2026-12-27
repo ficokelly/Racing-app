@@ -1,0 +1,303 @@
+name: Christmas 27 frozen provisional scoring
+on:
+  push:
+    branches: [research/christmas-exact-trend-holdout-20261223]
+    paths: ['.github/workflows/christmas-27-frozen-scoring.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  score:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/workflows/limerick-christmas-deep-relative-ability.yml
+            .github/workflows/christmas-relative-ability-challengers.yml
+            .github/workflows/christmas-three-meetings-v6-v10.yml
+            scripts/form_person_aliases.py
+            data/form-person-aliases.json
+            research/christmas-2026-prospective
+            research/christmas-deep-trends-2011-2025
+            research/limerick-christmas-deep-trends-2011-2025
+      - name: Restore pinned private history
+        run: |
+          set -euo pipefail
+          umask 077
+          root="$RUNNER_TEMP/christmas-27-prospective-score"
+          mkdir -m 700 "$root" "$root/backup" "$root/extract" "$root/out" "$root/gnupg"
+          echo "PRIVATE=$root" >> "$GITHUB_ENV"
+          export GNUPGHOME="$root/gnupg"
+          run=51551664772; aid=17754921632; digest=9737ae2d38fc271d62ff4e61b3dfb94d76701f56cdf31d646fb699aa580298b2
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$digest" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$root/backup/archive.zip"
+          echo "$digest  $root/backup/archive.zip" | sha256sum --check
+          unzip -q "$root/backup/archive.zip" -d "$root/backup"
+          rm "$root/backup/archive.zip"
+          (cd "$root/backup" && sha256sum --check --strict SHA256SUMS)
+          cat "$root/backup"/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$root/extract"
+      - name: Authenticate exact validated overlays, profile and reference metadata
+        run: |
+          set -euo pipefail
+          umask 077
+          export GNUPGHOME="$PRIVATE/gnupg"
+          fetch() {
+            local run="$1" aid="$2" digest="$3" folder="$4"
+            mkdir -m 700 "$folder"
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success"' >/dev/null
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$digest" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$folder/archive.zip"
+            echo "$digest  $folder/archive.zip" | sha256sum --check
+            unzip -q "$folder/archive.zip" -d "$folder"
+            rm "$folder/archive.zip"
+          }
+          fetch 52088185236 17967627242 e0dcf60176b0ac3b82588f0242b66b4251a1655264b2cb46bd9a8daec5252726 "$PRIVATE/reconciled"
+          (cd "$PRIVATE/reconciled" && sha256sum --check --strict SHA256SUMS)
+          gpg --batch --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" "$PRIVATE/reconciled/private.json.gpg" > "$PRIVATE/reconciled.json"
+          fetch 43089770857 13889536642 7720db3a66af2f918c65c63ab21b4e1f9a3c1bf10ffb97867411a7ebeda06826 "$PRIVATE/ref"
+          test -s "$PRIVATE/ref/all_races_with_reference_event_ids.csv"
+      - name: Run existing frozen scoring functions with validated prospective inputs
+        run: |
+          set -euo pipefail
+          cat > "$PRIVATE/score.py" <<'PY'
+          """Prospective 26 Dec inputs adapter. Reuses frozen scoring functions, not fitted replacements."""
+          import ast, collections as C, csv, datetime as dt, gzip, hashlib, json, math, os, pathlib as P, re, sqlite3, statistics as S, textwrap
+          ROOT=P.Path(os.environ["PRIVATE"])
+          REPO=P.Path.cwd()
+          R=REPO/"research"
+          P26=R/"christmas-2026-prospective"
+          BASE=R/"christmas-deep-trends-2011-2025"
+          LIM=R/"limerick-christmas-deep-trends-2011-2025"
+          WF=REPO/".github/workflows"
+          DATE="2026-12-27"
+          def read(p):return json.loads(P.Path(p).read_text())
+          def readgz(p):return json.loads(gzip.open(p,"rt").read())
+          def normal(s):return re.sub(r"[^a-z0-9]+"," ",str(s or "").lower()).strip()
+          def write(p,x):P.Path(p).write_text(json.dumps(x,ensure_ascii=False,allow_nan=False))
+          def heredoc(path,name):
+              text=path.read_text(); start=text.index("cat > "+name+" <<'PY'\n")+len("cat > "+name+" <<'PY'\n")
+              end=text.index("\n          PY",start)
+              return textwrap.dedent(text[start:end])
+          def namespace(source,extra,assignments=()):
+              tree=ast.parse(source)
+              nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) or isinstance(n,ast.Assign) and all(isinstance(t,ast.Name) and t.id in assignments for t in n.targets)]
+              ns=dict(C=C,csv=csv,dt=dt,gzip=gzip,hashlib=hashlib,json=json,math=math,P=P,re=re,sqlite3=sqlite3,S=S,**extra)
+              exec(compile(ast.Module(body=nodes,type_ignores=[]),"<frozen-source-functions>","exec"),ns)
+              return ns
+          def assert_digest(p,d):
+              with p.open("rb") as f:assert hashlib.file_digest(f,"sha256").hexdigest()==d
+          db=ROOT/"extract/shared/candidate.sqlite"
+          manifest=read(ROOT/"extract/christmas-history-manifest.json")
+          assert_digest(db,manifest["db_sha256"])
+          data=read(ROOT/"reconciled.json")
+          overlay=data["corrected_overlay"]
+          card=overlay["candidate_snapshot"]["card"]
+          career={(x["meeting"],x["time"],x["runner"]["horse"]):x for x in overlay["candidate_snapshot"]["career_candidates"]}
+          excluded={(x["race_id"],x["candidate"]["runner_key"]) for x in data["scope_exclusions"]}
+          assert len(career)==243 and data["report"]["outcome_evidence_applied"]==27 and data["report"]["rate_field_holds"]==0
+          cx=sqlite3.connect(db);cx.row_factory=sqlite3.Row
+          policy=read(P26/"model-policy.json")
+          assert policy["mode"]=="private_research_only"
+          # Overlay rows are already reconciled; apply only identified updates to the disposable copy.
+          for z in career.values():
+              for r in z["exact_candidates"]:
+                  hit=cx.execute("update historical_runs set sp_decimal=?,weight_lbs=?,finish_pos=?,outcome=? where race_id=? and runner_key=?",(r["sp_decimal"],r["weight_lbs"],r["finish_pos"],r["outcome"],r["race_id"],r["runner_key"]))
+                  assert hit.rowcount==1
+          cx.commit()
+          meta_comb=readgz(BASE/"identity-audit.json.gz");meta_lim=read(LIM/"identity-audit.json")
+          assert isinstance(meta_comb,list) and isinstance(meta_lim,list)
+          REF={}
+          with (ROOT/"ref/all_races_with_reference_event_ids.csv").open(encoding="utf-8-sig",newline="") as f:
+              for m in csv.DictReader(f):
+                  if m["date"]<"2026-01-01":
+                      REF[m["stage2_race_id"]]=(m["race_name"],m["event_id"] if m["match_status"] in ("CURATED_CANDIDATE","REFERENCE_SERIES_CANDIDATE","STRONG_AUTOMATED") else "",m["region_scope"])
+          series_comb={str(x["stage2_race_id"]):x.get("series") for x in meta_comb}
+          series_lim={str(x["stage2_race_id"]):x.get("series") for x in meta_lim}
+          base_src=(BASE/"scoring-specification.py").read_text()
+          lim_src=heredoc(WF/"limerick-christmas-deep-relative-ability.yml","deep.py")
+          chall_src=heredoc(WF/"christmas-relative-ability-challengers.yml","experiment.py")
+          spec_src=heredoc(WF/"christmas-three-meetings-v6-v10.yml","scoring.py")
+          d1=namespace(base_src,{"REF":REF,"SERIES":series_comb},("MODELS","NR"))
+          d2=namespace(lim_src,{"REF":REF,"SERIES":series_lim},("MODELS","NR"))
+          common={"DB":db,"OUT":ROOT/"out"}
+          ch=namespace(chall_src.replace('f"{year}-12-26"', 'f"{year}-12-27"'),common,("MODELS","NR","FIELDS","LABELS"))
+          sp=namespace(spec_src.replace('f"{year}-12-26"', 'f"{year}-12-27"'),{**common,"IDENTITY":meta_comb+meta_lim},("MODELS","NR","FIELDS","LABELS","NEW","ALL","COURSES","ABILITY","SUIT","CONNECT","MARKET"))
+          profiles1=readgz(BASE/"final-2011-2025-deep-trend-profiles.json.gz")
+          profiles2=readgz(LIM/"final-2011-2025-deep-trend-profiles.json.gz")
+          profiles2=profiles2.get("profiles",profiles2)
+          profile_idx={}
+          fields={};hist=C.defaultdict(list);target_meta={};display={};resolved_connections=({},{});counts=C.Counter();held=[]
+          from scripts.form_person_aliases import person_key
+          def key(r):return ch["key"](r)
+          def historical(z):
+              rec=cx.execute("""select u.*,r.race_date as race_date,r.course as course,r.going as going,r.distance_f as distance_f,r.race_type as race_type,r.surface as surface,r.race_class as race_class,d.pattern as pattern,d.race_name as race_name from historical_runs u join historical_races r on r.id=u.race_id left join stage65p_race_details d on d.race_id=r.id where u.race_id=? and u.runner_key=?""",(z["race_id"],z["runner_key"])).fetchall()
+              assert len(rec)==1
+              h=dict(rec[0])
+              assert h["race_date"]==z["audit_date"] and h["course"]==z["audit_course"] and h["race_date"]<DATE
+              assert h["sp_decimal"] is not None and h["weight_lbs"] is not None
+              return h
+          for r in card["races"]:
+              meeting,time=r["meeting"],r["time"]
+              if (meeting,time)==("Kempton","15:30"):
+                  held.append({"meeting":meeting,"time":time,"race_name":r["race_name"],"reason":"No confirmed matching frozen profile; changed race class/conditions","runners":sum(h["status"]=="ACTIVE_CANDIDATE" for h in r["runners"])})
+                  continue
+              n=r["race_name"];title=n.lower();cond=r["conditions"]
+              race_type="chase" if "chase" in title else "hurdle" if "hurdle" in title else "nh flat"
+              distance=re.search(r"2026\s+(\d+m(?:\s+\d+½?f)?)",cond).group(1).replace(" ","")
+              dist=d1["dist"](distance)
+              going=re.search(r"Going (.+?)(?:€|£)",cond).group(1).strip()
+              m=re.search(r"Class\s*(\d)",cond,re.I);g=re.search(r"Grade\s*(\d)",n,re.I)
+              rid="prospective-20261227-"+normal(meeting)+"-"+time.replace(":","")
+              d=d2 if meeting=="Limerick" else d1
+              series,basis=d["identity"](dict(race_name=n,race_type=race_type,distance=distance,date=DATE,meeting=meeting))
+              prof=(profiles2 if meeting=="Limerick" else profiles1)[series]
+              route="V1_DEEP_TRENDS" if meeting=="Kempton" else "V3_OPPOSITION" if meeting=="Leopardstown" else "V2_WEIGHT_ABILITY" if "handicap" in title else "V7_CONNECTIONS"
+              profile_idx[meeting,time]=dict(series=series,route=route,editions=prof["editions"])
+              meta=dict(stage2_race_id=rid,date=DATE,meeting=meeting,course=meeting,race_name=n,race_type=race_type,series=series,distance=distance,time=time)
+              target_meta[rid]=meta;fields[rid]=[]
+              (series_lim if meeting=="Limerick" else series_comb)[rid]=series
+              for h in r["runners"]:
+                  if h["status"]!="ACTIVE_CANDIDATE":continue
+                  ca=career[meeting,time,h["horse"]]
+                  past=sorted([historical(z) for z in ca["exact_candidates"] if (z["race_id"],z["runner_key"]) not in excluded and str(z["outcome"]).upper() not in ("NR","NON RUNNER","NON_RUNNER","SCRATCHED","ABANDONED")],key=lambda z:(z["race_date"],str(z["race_id"])))
+                  last=past[-1] if past else None
+                  if h["horse"]=="Extravagant":
+                      b=next(x for x in data["boxing_day_candidates"] if x["horse"]=="Extravagant")
+                      assert last and b["status"]=="IDENTITY_AND_RESULT_CORROBORATED"
+                      z=dict(last)
+                      for f in ("rpr","topspeed","official_rating","pattern","race_class","age_band","beaten","beaten_lengths","draw","runner_key"):z[f]=None
+                      z.update(race_id="verified-20261226-limerick-1225",race_date="2026-12-26",course="Limerick",going="Yielding to Soft",distance_f=16,race_type="Hurdle",surface="Turf",race_name="Aqua Process Solutions Ltd 3-Y-O Maiden Hurdle",finish_pos=5,outcome="FINISHED",sp_decimal=34,weight_lbs=154,beaten=16,beaten_lengths=16,trainer="Denis Gerard Hogan",jockey="Philip Donovan",age=3)
+                      past.append(z);counts["boxing_day_starts"]+=1
+                  rr=dict(race_id=rid,horse_name=h["horse"],horse_name_norm=last["horse_name_norm"] if last else normal(h["horse"]),horse_country=last["horse_country"] if last else "",foaled=last.get("foaled") if last else None,age=h["age"],sex=last.get("sex") if last and last.get("sex") else h["sex"],sire=h["sire"],dam=last.get("dam") if last else None,official_rating=h["official_rating"],weight_lbs=h["weight_lbs"],race_date=DATE,course=meeting,going=going,distance_f=dist,race_type=race_type,surface="Turf",race_class=m[1] if m else None,pattern="Grade "+g[1] if g else None,race_name=n,age_band=None)
+                  for i,k2 in enumerate(("trainer","jockey")):
+                      raw=re.sub(r"\s*\(\d+\)$","",h[k2]).strip()
+                      rr[k2]=raw
+                      v=data["candidate_rates"][k2].get(person_key(h[k2]))
+                      if v:resolved_connections[i][normal(raw)]=[v["runs" if i==0 else "rides"],v["wins"]]
+                  kk=key(rr);assert kk not in hist or hist[kk]==past
+                  hist[kk]=past
+                  fields[rid].append(rr);display[(rid,kk)]=h
+                  counts["runner_rows"]+=1;counts["career_rows"]+=len(past)
+              assert len(fields[rid])==len({key(z) for z in fields[rid]})
+          assert counts["runner_rows"]+sum(x["runners"] for x in held)==243 and len(fields)==19
+          # Prepare immutable-input baseline using the exact frozen ranking implementation and frozen profile.
+          baseline=[]
+          for rid,field in fields.items():
+              meta=target_meta[rid];islim=meta["meeting"]=="Limerick";d=d2 if islim else d1
+              profile=(profiles2 if islim else profiles1)[meta["series"]]
+              feat=[]
+              for rr in field:
+                  fp,cats,form,n=d["base_features"](rr,field,hist)
+                  assert n==len(hist[key(rr)]),("career count mismatch",meta["meeting"],meta["time"])
+                  feat.append(dict(r=rr,fp=fp,cats=cats,form=form,history_n=n,won=None))
+              baseline.append(dict(meta=meta,editions=profile["editions"],trend_active=bool(profile["selected"]),rules=len(profile["selected"]),models=d["ranking"](feat,profile)))
+          # Invoke the exact challenger and specialist score functions, changing only their data-loading interfaces.
+          base_doc=dict(year=2026,train_through=2025,selections=baseline,missing=[])
+          cx.close()
+          for mod in (ch,sp):
+              old_fields=mod["load_fields"]
+              def load_fields(dbconn,ids,labels=False,old_fields=old_fields):
+                  ids=list(ids);target=[i for i in ids if i in fields];old=[i for i in ids if i not in fields]
+                  assert not (target and labels),"Target labels are prohibited"
+                  return {**(old_fields(dbconn,old,labels) if old else {}),**{i:fields[i] for i in target}}
+              old_hist=mod["load_hist"]
+              first=[True]
+              def load_hist(dbconn,names,cutoff,lower="2005-01-01",old_hist=old_hist,first=first):
+                  assert cutoff==DATE
+                  if first[0]:
+                      first[0]=False
+                      return hist
+                  result=old_hist(dbconn,names,cutoff,lower)
+                  for k,hh in result.items():
+                      result[k]=[h for h in hh if not d1["foreign"](h) and "point to point" not in normal(h.get("race_type"))]
+                  return result
+              mod["load_fields"]=load_fields;mod["load_hist"]=load_hist
+          ch["recent_connections"]=lambda cx,cutoff:resolved_connections
+          ch["read"]=lambda path:base_doc
+          ch["OUT"]=ROOT/"challenger";ch["OUT"].mkdir()
+          ch["score"](2026)
+          challenger=read(ch["OUT"]/"locked-2026.json")
+          # Specialist reads the exact original per-meeting baseline divisions; it never receives target outcomes.
+          sp["read"]=lambda path:{**challenger,"selections":[x for x in challenger["selections"] if (x["meta"]["meeting"]=="Limerick")==("old-limerick" in str(path))]}
+          sp["OUT"]=ROOT/"specialist";sp["OUT"].mkdir()
+          sp["score"](2026)
+          specialist=read(sp["OUT"]/"locked-2026.json")
+          special_by={x["meta"]["stage2_race_id"]:x for x in specialist["selections"]}
+          result=[]
+          for x in challenger["selections"]:
+              m=x["meta"];rid=m["stage2_race_id"];pr=profile_idx[m["meeting"],m["time"]];model=pr["route"]
+              assert model==("V1_DEEP_TRENDS" if m["meeting"]=="Kempton" else "V3_OPPOSITION" if m["meeting"]=="Leopardstown" else "V2_WEIGHT_ABILITY" if x["handicap"] else "V7_CONNECTIONS")
+              if model=="V7_CONNECTIONS":
+                  spec=special_by[rid]
+                  # Exactly the frozen V7 formula and tie-break, expanding the top-two result to all runners.
+                  q=[dict(horse=r["horse"],horse_key=r["horse_key"],score=.20*r["baseline"]+.40*r["connections"]+.40*r["ability"],baseline=r["baseline"],baseline_form=r["baseline_form"]) for r in spec["runner_features"]]
+                  q.sort(key=lambda r:(-r["score"],-r["baseline"],-r["baseline_form"],tuple(r["horse_key"])))
+                  assert q[0]["horse_key"]==spec["models"][model]["rank1"] and q[1]["horse_key"]==spec["models"][model]["rank2"]
+              else:q=x["models"][model]["rankings"]
+              rankings=[]
+              for i,r in enumerate(q,1):
+                  a=display[(rid,tuple(r["horse_key"]))]
+                  rankings.append(dict(rank=i,horse=a["horse"],model_score=r["score"],trainer=a["trainer"],jockey=a["jockey"],weight_lbs=a["weight_lbs"],official_rating=a["official_rating"]))
+              assert len(rankings)==len(fields[rid])
+              result.append(dict(meeting=m["meeting"],time=m["time"],race_name=m["race_name"],series=m["series"],model=model,profile_editions=pr["editions"],rankings=rankings))
+          assert len(result)==19 and sum(len(x["rankings"]) for x in result)==counts["runner_rows"]
+          # Scores are not calibrated probabilities: no invented win percentages.
+          write(ROOT/"rankings.json",dict(date=DATE,mode="private_prospective_scored_candidate",source_cutoff="2026-12-26",publication="none",lock_status="PRE_LOCK_REVALIDATION_REQUIRED",races=result,held_races=held,score_semantics="Frozen within-field model scores, not calibrated win probabilities",validation_note="User requested skipping further validation; provisional declaration snapshot, scope holds excluded, rate discrepancies noted; no target SP/results used."))
+          summary=dict(races=len(result),runners=counts["runner_rows"],held_races=held,models=dict(C.Counter(x["model"] for x in result)),historical_rows_in_active_field=counts["career_rows"],private_scoring_complete=True,locked=False,production_changed=False,emailed=False,score_semantics="not calibrated probabilities")
+          write(ROOT/"out/summary.json",summary)
+          write(ROOT/"out/selections.json",{"date":DATE,"races":[{**{k:v for k,v in x.items() if k!="rankings"},"rankings":[{k:v for k,v in z.items() if k in ("rank","horse","model_score")} for z in x["rankings"]]} for x in result],"held_races":held,"score_semantics":"scores not probabilities","provisional":True})
+          print("PROSPECTIVE_SCORE_SUMMARY",json.dumps(summary),flush=True)
+          
+          PY
+          PYTHONPATH="$GITHUB_WORKSPACE" python "$PRIVATE/score.py"
+      - name: Seal private scoring output prior to final lock
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$PRIVATE/gnupg"
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 3<<<"$HISTORY_BACKUP_PASSPHRASE" --output "$PRIVATE/out/rankings.json.gpg" "$PRIVATE/rankings.json"
+          cat > "$PRIVATE/recipient.pem" <<'CERT'
+          -----BEGIN CERTIFICATE-----
+          MIIEGzCCAoOgAwIBAgIUI+lsNgxFseOb/aXlEqd3IwUo3bAwDQYJKoZIhvcNAQEL
+          BQAwHTEbMBkGA1UEAwwSRGF5MjcgU2NvcmUgRXhwb3J0MB4XDTI2MTIyNzA5MzY1
+          N1oXDTI2MTIyOTA5MzY1N1owHTEbMBkGA1UEAwwSRGF5MjcgU2NvcmUgRXhwb3J0
+          MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAokG9A5uKC71dwWTR9QgV
+          nOF1GCj4N8HRuogeEbjePiVtc0fT22pbMSrNyUUqMUJ3CcGzGYBJmfoAfwv8fcaX
+          87qcVTO2METDJphKj+2d/WIYHmzibQ9HNsSubXadNJ6rWgDd4nGBsR1BljAtyYSM
+          gL11ZXtkwi8DUoNwV1JgHOyIEpCXYys1Pb7RB9+80GUM2ESF4wzqSxpjFB/HiMtY
+          ItUhJEa24ybHJJHsktWPDQLHzxb6c0N9DFzJbvtRtxUfKJb1kic4VnS3tCuF4w8K
+          40akDx2lQIKc1u6Dan//LP9hT7STaGZ5jQzzCadlyYV3SFL/dQvdNqvHw2UPXykI
+          3uWKL+Wk1zhsWO6HE2HYE+GlaA5He/qe7ARpogga4+x1XrklcV0cO6nvarHF52T0
+          ArfjdPUFRuL+Yo6jKcyOhSLi/X7bH0s1QSKHHEHWuj5h+ls/pzlJv1aGSaSsAEJ8
+          FQiuiP8BTAImfhI45ZBimum6hmt3TauXwgGfSJ0dvDsFAgMBAAGjUzBRMB0GA1Ud
+          DgQWBBQ0VfDKAfkG9FfQldvXnO8OHSqbojAfBgNVHSMEGDAWgBQ0VfDKAfkG9FfQ
+          ldvXnO8OHSqbojAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUAA4IBgQB+
+          CeiFMswaWfJWUNFSrYktnf9uGMGt6yd3RkdlJfSBTK8//ledkL4qUfKHUbIXH4aC
+          UQN1yQ8oz3CNVe9BuQ4hiC6zJ5y2URGD5UdVSu5A8DrvIvjyYpNQ8rKT8/aXNt0Z
+          nrOgt6E+2XB/DFpktcP9wGsFQVtM7NKwKK6n4Z+mEMLI4iFYefSXMOzHfWyltqkW
+          7PLQzvX+/63fd4M019pfwUDG02aX2vCpI/AO3zRxmsmb5H7CCtHdEOZZvysAeaxx
+          /SjCngVCq0YR/ebyccoIv9KajzG+olHUEZDmt4U6Q758pUfC5ICMjBJonH669L5I
+          uoVmwfXpWThwWZDFJ4FUByJ0SGmzD7siukVgvFn6snQXA7Wm7TA7ve7G+wjo7fDj
+          ZmS5542Te7YJPKKrDI8urKCqlqOkgJypFynkFPZROO24dbgBsa7ZinH0x6vPMW3P
+          Y6j3Sem/E2hBOFle9MMM43euLWNcQn/zIfP4dpW1kd/T69vxvTwqkDI++Wr9Hmk=
+          -----END CERTIFICATE-----
+          CERT
+          openssl cms -encrypt -binary -aes-256-cbc -in "$PRIVATE/out/selections.json" -outform DER -out "$PRIVATE/out/selections.cms" "$PRIVATE/recipient.pem"
+          rm "$PRIVATE/out/selections.json"
+          (cd "$PRIVATE/out" && sha256sum *.json *.gpg *.cms > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: christmas-27-private-frozen-scored-candidate
+          path: ${{ env.PRIVATE }}/out/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Clean private work
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/christmas-27-prospective-score"
