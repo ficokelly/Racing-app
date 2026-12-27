@@ -1,0 +1,187 @@
+name: Stage467 - 28 December targeted continuation
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage467-monday-targeted-continuation.yml']
+permissions:
+  # GitHub requires contents:write for access to private draft release assets;
+  # identical to the validated Stage449 grant. No checkout credentials or publication.
+  contents: write
+  actions: read
+concurrency:
+  group: stage467-monday-targeted
+  cancel-in-progress: false
+jobs:
+  recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      RACING_API_USERNAME: ${{ secrets.RACING_API_USERNAME }}
+      RACING_API_PASSWORD: ${{ secrets.RACING_API_PASSWORD }}
+      PUNTERSEDGE_API_KEY: ${{ secrets.PUNTERSEDGE_API_KEY }}
+      TARGET_DAY: '2026-12-28'
+      CANONICAL_HISTORY_REQUIRED: '1'
+      RECOVERY_DECLARATION_PHASE: initial
+      ASKED_DATE: '2026-12-28'
+      RESULT_DAY: '2026-12-27'
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Guard date, install and compile proven recovery engines
+        run: |
+          set -euo pipefail
+          today=$(TZ=Europe/Dublin date +%F)
+          [[ "$today" == 2026-12-27 ]]
+          python -m pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7' 'beautifulsoup4>=4.12,<5'
+          python -m py_compile scripts/canonical_history_source.py scripts/stage248_form_hpr.py scripts/stage250_career_import.py scripts/stage250_individual_import.py
+          python -c 'from scripts import stage248_form_hpr, stage250_career_import, stage250_individual_import'
+          mkdir -p stage239-work/restored stage239-output stage467-output
+      - name: Restore exact verified Stage466 checkpoint
+        run: |
+          set -euo pipefail
+          mkdir -p stage467-input
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/52142059063" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17989631105" | jq -e '.expired==false and .workflow_run.id==52142059063 and .digest=="sha256:c48d08561cacbc2277c7985e3f585578582d788cd1eebcde07f05faea09b3e25"' >/dev/null
+          curl --fail --location --show-error --retry 2 --max-time 240 -H "Authorization: Bearer $GH_TOKEN" -o stage467-input/state.zip "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/17989631105/zip"
+          echo "c48d08561cacbc2277c7985e3f585578582d788cd1eebcde07f05faea09b3e25  stage467-input/state.zip" | sha256sum --check
+          unzip -q stage467-input/state.zip -d stage467-input
+          rm stage467-input/state.zip
+          (cd stage467-input && sha256sum -c SHA256SUMS)
+          cat stage467-input/state.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz
+          rm stage467-input/state.tar.gz.gpg.part-*
+      - name: Reuse newest successful hourly results evidence for today's racing (if available)
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          mkdir -p stage467-intake
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=stage248-intake-$RESULT_DAY&per_page=100" --jq '.artifacts[] | select(.expired==false) | [.id,.workflow_run.id,.created_at] | @tsv' > "$RUNNER_TEMP/stage467-intakes.tsv"
+          while read -r aid run stamp; do
+            [ -n "$run" ] || continue
+            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main" and .path==".github/workflows/stage248-incremental-results.yml"' >/dev/null; then
+              a=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid")
+              sha=$(jq -er '.digest|select(test("^sha256:[a-f0-9]{64}$"))|split(":")[1]' <<<"$a")
+              curl --fail --location --show-error --retry 2 --max-time 120 --header "Authorization: Bearer $GH_TOKEN" --output stage467-intake/archive.zip "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip"
+              echo "$sha  stage467-intake/archive.zip" | sha256sum --check
+              unzip -q stage467-intake/archive.zip -d stage467-intake; rm stage467-intake/archive.zip
+              python -c 'from scripts.stage248_incremental_results import digest;import json;c=json.load(open("stage467-intake/checkpoint.json"));assert c["payload_sha256"]==digest(c["payload"])'
+              echo "$run" > stage467-intake/source-run.txt
+              break
+            fi
+          done < <(sort -rk3 "$RUNNER_TEMP/stage467-intakes.tsv")
+          if [ ! -s stage467-intake/checkpoint.json ]; then echo "::notice::No same-day intake yet; racing results will remain pending"; fi
+      - name: Apply only the reviewed scope exceptions and verified new overlap results
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import collections as C,datetime as D,json,pathlib as P,sqlite3
+          from scripts import stage248_form_hpr as R
+          T=R.T; T.VIEWS=("shared",); J=R.Intake
+          assert R.TARGET=="2026-12-28" and R.PREV=="2026-12-27"
+          db=R.DB/"shared/candidate.sqlite"; ref=R.DB/"shared/candidate-reference.csv"
+          m=T.read(R.DB/"manifest.json"); assert m["target"]==R.TARGET and m["source_version"]==143
+          assert T.sha(db)==m["views"]["shared"]["database_sha256"] and T.sha(ref)==m["views"]["shared"]["reference_sha256"]
+          prior=T.read("stage467-input/summary.json"); work=T.read("stage467-input/gap-worklist.json")
+          active=T.read(R.OUT/"historical-declaration-snapshot.json")["runners"]; cards={str(x["horse_id"]):x for x in active}
+          reviews=T.read(R.OUT/"shared-form-review.json"); byid={str(x["horse_id"]):x for x in reviews}
+          assert len(active)==len(cards)==len(byid)==prior["active_horses"]==502
+          assert set(cards)==set(byid)
+          outstanding={str(x["horse_id"]):x for x in work["form"]}
+          assert len(outstanding)==51
+          evidence=json.loads("[[\"Gold Steel\",\"Beaumec De Houelle\",\"La Limagne\",\"2026-03-08\",\"P\",null,[\"https://www.irishracing.com/horse/Gold-Steel-FR/861051\"],\"Lifetime record one P2P, zero Rules starts.\"],[\"Fultonville\",\"Walk In The Park\",\"Ard Abhainn\",\"2026-05-08\",\"P\",null,[\"https://www.irishracing.com/horse/Fultonville-IRE/863065\"],\"Two P2P runs, zero Rules starts.\"],[\"Santa Wave\",\"Gentlewave\",\"Santa Adelia\",\"2026-04-25\",\"P\",null,[\"https://www.irishracing.com/horse/Santa-Wave-GB/811201\"],\"One P2P, zero Rules starts.\"],[\"Iryna Del Flore\",\"Nirvana Du Berlais\",\"Shahina Du Berlais\",\"2026-05-16\",\"F\",null,[\"https://www.irishracing.com/horse/Iryna-Del-Flore-FR/862012\"],\"Two lifetime French hurdle runs only.\"],[\"Chasing Good Times\",\"Affinisea\",\"Good Times Had\",\"2026-05-04\",\"P\",null,[\"https://www.racingpost.com/results/171/eyton-on-severn/2026-05-04/920304/\",\"https://www.irishracing.com/horse/Chasing-Good-Times-IRE/897426\"],\"British P2P victory May 4; same-pedigree Rules profile has no completed starts.\"],[\"Money Heist\",\"Imperial Monarch\",\"Lindas Present\",\"2026-11-22\",\"P\",\"2026-04-18\",[\"https://outbound.p2p.ie/results.php?fixture_id=5404&race_id=29592\",\"https://www.irishracing.com/glorious-goodwood/racecards/Mon-28th-Dec-2026/Limerick/1445\"],\"Latest two starts are P2P; last eligible Bellewstown April 18 confirmed.\"],[\"Quinta Do Lago\",\"Galiway\",\"Extreme Green\",\"2026-11-15\",\"F\",\"2026-11-03\",[\"https://www.irishracing.com/cheltenham/racecards/Mon-28th-Dec-2026/Leopardstown/1400\",\"https://www.irishracing.com/galway-races/horse/Quinta-Do-Lago-FR/774865\"],\"Auteuil France Nov 15; last domestic start Fairyhouse Nov 3.\"],[\"Samui\",\"Siyouni\",\"Appearance\",\"2026-11-13\",\"O\",\"2026-10-13\",[\"https://www.irishracing.com/glorious-goodwood/racecards/Mon-28th-Dec-2026/Leopardstown/1400\"],\"Bahrain November 13; last eligible Punchestown October 13.\"],[\"La Cible\",\"Galiway\",\"Mozzarella\",\"2026-12-28\",\"D\",null,[\"https://www.sportinglife.com/racing/profiles/horse/1199409\"],\"Same-pedigree profile shows current entry only and no historical runs.\"],[\"Imperial Wings\",\"Wings Of Eagles\",\"Walkthefirth\",\"2026-12-28\",\"D\",null,[\"https://www.sportinglife.com/racing/profiles/horse/1229664\"],\"Same-pedigree profile shows current entry only and no historical runs.\"],[\"Fortuna Saxa\",\"Saxon Warrior\",\"Benefit\",\"2026-12-28\",\"D\",null,[\"https://www.irishracing.com/horse/Fortuna-Saxa-GB/894294\",\"https://www.irishracing.com/raceresults/Wed-25th-Nov-2026/Kempton/1620\"],\"Lifetime no starts; November 25 entry explicitly listed non-runner.\"],[\"Two Tall\",\"Yeats\",\"Way Up In The Air\",\"2026-12-28\",\"D\",null,[\"https://www.irishracing.com/cheltenham/horse/Two-Tall-IRE/895797\"],\"Lifetime no starts; December 6 entry explicitly listed non-runner automatically withdrawn.\"]]")
+          proofs=[]; actions=[]; rejected=[]
+          for name,sire,dam,date,kind,prior_date,sources,detail in evidence:
+              hits=[h for h in active if h["horse"]==name and T.E.parent(h["sire"])==T.E.parent(sire) and T.E.parent(h["dam"])==T.E.parent(dam)]
+              if len(hits)!=1 or str(hits[0]["horse_id"]) not in outstanding:
+                  rejected.append({"horse":name,"reason":"DECLARATION_IDENTITY_NOT_UNIQUE"});continue
+              h=hits[0]; hid=str(h["horse_id"])
+              proof={"horse":name,"horse_id":h["horse_id"],"sire":sire,"dam":dam,"date":date,"classification":{"P":"POINT_TO_POINT_EXCLUDED","F":"FRENCH_FORM_EXCLUDED","D":"VERIFIED_DEBUTANT","O":"OVERSEAS_FORM_EXCLUDED"}[kind],"verified_by":"external_review","sources":sources,"prior_date":prior_date,"detail":detail,"earlier_rules_reviewed":True}
+              assert T.source_urls(proof)
+              proofs.append(proof)
+          intake=P.Path("stage467-intake"); state=T.read(intake/"state.json",{}); merged=[];held=[];groups={}; verified={}
+          if (intake/"checkpoint.json").is_file():
+              cp=T.read(intake/"checkpoint.json"); assert cp["result_day"]==R.PREV
+              merged,profiles,held=R.ingest(intake)
+              groups=J.census(R.PREV,cp["payload"]["declarations"],[],[])
+              for result in T.read(intake/"verified-results.json")["results"]:
+                  ids=[rid for rid,g in groups.items() if J.validate(result,g,D.datetime.now(J.TZ)) is None]
+                  if len(ids)==1:verified[ids[0]]=result
+          # Re-read only the 51 outstanding identities; the other 451 reviews are preserved.
+          subset=[cards[hid] for hid in outstanding]; fresh,eligible,others=T.audit(db,ref,subset,[],True,{"scope":proofs})
+          fresh={str(x["horse_id"]):x for x in fresh}; assert set(fresh)==set(outstanding)
+          for e in proofs:
+              hid=str(e["horse_id"]); x=fresh[hid]; old=byid[hid]
+              if (e.get("prior_date") and x.get("eligible_latest")!=e["prior_date"]) or (not e.get("prior_date") and (eligible.get(hid) or x.get("eligible_starts"))) or old["status"] not in ("POSSIBLE_DEBUT","MISSING_FORM"):
+                  rejected.append({"horse":e["horse"],"reason":"PRIOR_RULES_OR_STATUS_CONFLICT"});continue
+              if e["classification"]=="VERIFIED_DEBUTANT":
+                  ok=x["status"]=="POSSIBLE_DEBUT" and not x.get("expected") and x.get("possible_debut")
+              elif e["classification"]=="OVERSEAS_FORM_EXCLUDED":
+                  ok=x["status"]=="MISSING_FORM" and x.get("expected")==e["date"] and x.get("eligible_latest")==e["prior_date"]
+              else:
+                  ok=x["status"]==e["classification"] and x.get("expected")==e["date"]
+              if not ok:
+                  rejected.append({"horse":e["horse"],"reason":"CANONICAL_READBACK_CONFLICT","observed":x["status"]});continue
+              old.update(x,status=e["classification"],scope_sources=e["sources"])
+              actions.append({"horse":e["horse"],"horse_id":hid,"status":old["status"],"source":e["sources"]})
+          refs=T.refmap(ref)
+          with sqlite3.connect(db) as c:
+              for hid,w in outstanding.items():
+                  old=byid[hid]; h=cards[hid]; x=fresh[hid]
+                  if old["status"] not in ("PENDING_SAME_DAY_RESULT","OVERLAP_PRIOR_HISTORY_UNVERIFIED","OVERLAP_IDENTITY_CONFLICT"):continue
+                  matches=[(rid,a) for rid,g in groups.items() for a in g if T.E.exact(h,a) and not T.V.conflict(h,a)]
+                  if len(matches)!=1 or matches[0][0] not in verified:continue
+                  rid,a=matches[0]; rr=[z for z in verified[rid]["runners"] if J.horse(z["horse"])==J.horse(a["horse"])]
+                  if len(rr)==1: outcome=J.outcome(rr[0])
+                  elif not rr and J.eligibility(a) in ("NON_RUNNER","RESERVE"):outcome=("NR",None)
+                  else:continue
+                  actual=[]
+                  for oldid,co in c.execute("select id,course from historical_races where race_date=?",(R.PREV,)):
+                      if T.venue(co)!=T.venue(a["course"]) or not T.eligible_ref(refs.get(oldid)):continue
+                      _,hh=T.get_full(c,oldid)
+                      actual.extend(u for u in hh if T.E.exact(h,T.V.aid(u)) and not T.V.conflict(h,T.V.aid(u)) and T.V.st(u)[0]!="NR")
+                  if outcome[0]=="NR" and not actual and x["status"]=="VERIFIED_RULES_HISTORY" and x.get("eligible_latest")==x.get("expected") and x.get("expected"):
+                      old.update(x)
+                  elif outcome[0] not in ("NR","UNKNOWN") and len(actual)==1 and T.V.st(actual[0])==outcome and x["status"]=="VERIFIED_RULES_HISTORY":
+                      old.update(x,status="VERIFIED_RULES_HISTORY",latest=R.PREV,eligible_latest=R.PREV,last_run_matched=True)
+                  else:continue
+                  actions.append({"horse":h["horse"],"horse_id":hid,"status":old["status"],"result_race":rid,"outcome":list(outcome)})
+              assert c.execute("pragma quick_check").fetchone()==("ok",) and not c.execute("pragma foreign_key_check").fetchone()
+              last,n=c.execute("select max(race_date),count(*) from historical_races").fetchone()
+          pending=[{**w,"status":byid[hid]["status"]} for hid,w in outstanding.items() if R.gap(byid[hid]) or byid[hid]["status"]=="PENDING_SAME_DAY_RESULT"]
+          gaps={str(x["horse_id"]) for x in pending+work["monthly"]}
+          day_complete=bool(state.get("status")=="VERIFIED_DAY_INTAKE" and state.get("declared",0)>0 and state.get("verified",0)+len(state.get("abandoned",[]))==state["declared"] and not held and not state.get("metadata_reviews"))
+          report={**prior,"status":"TARGETED_CONTINUATION","source_run":52142059063,"unique_gap_horses":len(gaps),"final_form_coverage":round(100*(len(active)-len(gaps))/len(active),2),"historical_through":last,"historical_races":n,"status_counts":dict(C.Counter(x["status"] for x in reviews)),"current_results":state.get("status","PENDING"),"intake_declared":state.get("declared",0),"intake_verified":state.get("verified",0),"full_day_census_ready":day_complete,"new_scope_proofs":len(proofs),"applied_actions":len(actions),"rejected_proofs":len(rejected),"rate_validation":"PENDING","production_changed":False,"score_ready":False}
+          for filename,data in (("summary.json",report),("gap-worklist.json",{"form":pending,"monthly":work["monthly"]}),("scope-evidence.json",proofs),("actions.json",actions),("rejected.json",rejected),("intake-merge.json",{"actions":merged,"holds":held})):
+              T.dump("stage467-output/"+filename,data)
+          T.dump(R.OUT/"shared-form-review.json",reviews); T.dump(R.OUT/"stage467-scope-evidence.json",proofs)
+          m["views"]["shared"].update(through=last,races=n,database_sha256=T.sha(db),reference_sha256=T.sha(ref));T.dump(R.DB/"manifest.json",m)
+          print("STAGE467_SUMMARY",json.dumps(report),flush=True);print("STAGE467_REMAINING",json.dumps(pending),flush=True);print("STAGE467_REJECTED",json.dumps(rejected),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage467-monday-diagnostics-${{ github.run_id }}
+          path: stage467-output/*.json
+          retention-days: 7
+      - name: Preserve private updated checkpoint
+        run: |
+          set -euo pipefail
+          tar -cf - stage239-work/restored stage239-output | gzip -1 | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 3<<<"$HISTORY_BACKUP_PASSPHRASE" | split -b 256M -d -a 3 - stage467-output/state.tar.gz.gpg.part-
+          (cd stage467-output && sha256sum *.json state.tar.gz.gpg.part-* > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage467-monday-shadow-${{ github.run_id }}
+          path: stage467-output/
+          retention-days: 7
+      - name: Clean private state
+        if: always()
+        run: rm -rf stage467-input stage467-intake stage239-work stage239-output
