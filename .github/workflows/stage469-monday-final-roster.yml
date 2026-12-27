@@ -1,0 +1,101 @@
+name: Stage469 - 28 December consolidated recovery
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage469-monday-final-roster.yml']
+permissions:
+  # GitHub requires contents:write for access to private draft release assets;
+  # identical to the validated Stage449 grant. No checkout credentials or publication.
+  contents: write
+  actions: read
+concurrency:
+  group: stage469-monday-consolidated
+  cancel-in-progress: false
+jobs:
+  recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      RACING_API_USERNAME: ${{ secrets.RACING_API_USERNAME }}
+      RACING_API_PASSWORD: ${{ secrets.RACING_API_PASSWORD }}
+      PUNTERSEDGE_API_KEY: ${{ secrets.PUNTERSEDGE_API_KEY }}
+      TARGET_DAY: '2026-12-28'
+      CANONICAL_HISTORY_REQUIRED: '1'
+      RECOVERY_DECLARATION_PHASE: initial
+      ASKED_DATE: '2026-12-28'
+      RESULT_DAY: '2026-12-27'
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Guard date, install and compile proven recovery engines
+        run: |
+          set -euo pipefail
+          today=$(TZ=Europe/Dublin date +%F)
+          [[ "$today" == 2026-12-27 ]]
+          python -m pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7' 'beautifulsoup4>=4.12,<5'
+          python -m py_compile scripts/canonical_history_source.py scripts/stage248_form_hpr.py scripts/stage250_career_import.py scripts/stage250_individual_import.py
+          python -c 'from scripts import stage248_form_hpr, stage250_career_import, stage250_individual_import'
+          mkdir -p stage239-work/restored stage239-output stage469-output
+      - name: Restore exact verified Stage468 checkpoint
+        run: |
+          set -euo pipefail
+          mkdir -p stage469-input
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/52158762734" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17996327126" | jq -e '.expired==false and .workflow_run.id==52158762734 and .digest=="sha256:2f3cfe5cbea2252efbec335a40f86f41608ca3b615f6a530a30a91dcaed7f0ad"' >/dev/null
+          curl --fail --location --show-error --retry 2 --max-time 240 -H "Authorization: Bearer $GH_TOKEN" -o stage469-input/state.zip "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/17996327126/zip"
+          echo "2f3cfe5cbea2252efbec335a40f86f41608ca3b615f6a530a30a91dcaed7f0ad  stage469-input/state.zip" | sha256sum --check
+          unzip -q stage469-input/state.zip -d stage469-input
+          rm stage469-input/state.zip
+          (cd stage469-input && sha256sum -c SHA256SUMS)
+          cat stage469-input/state.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz
+          rm stage469-input/state.tar.gz.gpg.part-*
+      - name: Pin final declarations and load latest published outcome anchors
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          python -m py_compile scripts/stage469_monday_final_roster.py
+          card_sha=25c361ec7020832fc384d56ccb949e016a64d77c
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          gh api -H "Accept: application/vnd.github.raw+json" "repos/$GITHUB_REPOSITORY/contents/data/racecards.json?ref=$card_sha" > data/racecards.json
+          gh api -H "Accept: application/vnd.github.raw+json" "repos/$GITHUB_REPOSITORY/contents/data/race-results.json?ref=$sha" > data/race-results.json
+          jq -e '.runners|type=="array"' data/racecards.json >/dev/null
+          jq -e '.races|type=="array"' data/race-results.json >/dev/null
+          printf '%s\n%s\n' "$card_sha" "$sha" > stage469-output/published-source-commit.txt
+      - name: Reconcile only the remaining exact exceptions and final roster
+        timeout-minutes: 30
+        run: python scripts/stage469_monday_final_roster.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage469-monday-diagnostics-${{ github.run_id }}
+          path: |
+            stage469-output/*.json
+            stage469-output/*.txt
+            stage248-output/state.json
+          retention-days: 7
+      - name: Preserve private reconciled state, never publish or change models
+        if: success()
+        run: |
+          set -euo pipefail
+          tar -cf - stage239-work/restored stage239-output stage248-output | gzip -1 | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 3<<<"$HISTORY_BACKUP_PASSPHRASE" | split -b 256M -d -a 3 - stage469-output/state.tar.gz.gpg.part-
+          (cd stage469-output && sha256sum *.json *.txt state.tar.gz.gpg.part-* > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: stage469-monday-shadow-${{ github.run_id }}
+          path: stage469-output/
+          retention-days: 7
+      - name: Clean private state
+        if: always()
+        run: rm -rf stage469-input stage248-prior stage248-output stage239-work stage239-output
