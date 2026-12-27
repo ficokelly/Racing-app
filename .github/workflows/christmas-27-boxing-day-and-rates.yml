@@ -1,0 +1,175 @@
+name: Christmas 27 Boxing Day form and rolling rates preflight
+on:
+  push:
+    branches: ['research/christmas-exact-trend-holdout-20261223']
+    paths: ['.github/workflows/christmas-27-boxing-day-and-rates.yml']
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  reconcile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Reconcile verified Boxing Day and rolling rate candidates
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          p="$RUNNER_TEMP/day27-boxing"
+          mkdir -m 700 "$p" "$p/extract" "$p/out" "$p/gnupg"
+          export GNUPGHOME="$p/gnupg"
+          fetch() {
+            local name="$1" run="$2" aid="$3" sha="$4"
+            mkdir -m 700 "$p/$name"
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e '.status=="completed" and .conclusion=="success"' >/dev/null
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" | jq -e --arg sha "sha256:$sha" --argjson run "$run" '.expired==false and .digest==$sha and .workflow_run.id==$run' >/dev/null
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid/zip" > "$p/$name/archive.zip"
+            echo "$sha  $p/$name/archive.zip" | sha256sum --check
+            unzip -q "$p/$name/archive.zip" -d "$p/$name"
+            rm "$p/$name/archive.zip"
+          }
+          fetch history 51551664772 17754921632 9737ae2d38fc271d62ff4e61b3dfb94d76701f56cdf31d646fb699aa580298b2
+          fetch overlay 52085545589 17965887831 318360cf27735e8a55a6e5cdf21a251ee871f745bfa3b836af56a12cf16ec4f3
+          fetch 2026-12-20 50714511872 17402076890 7cd3bc96f40743bb66bbab164dbf392b223fa6f4b8eff495bdb49a38495e1cdc
+          fetch 2026-12-21 51004443092 17523997160 26ba190fa8752171e67a3cace968541f7d2a2441e6f1b55b8129499da3a6cdf4
+          fetch 2026-12-22 51259692802 17632545943 2fcab15a40ec6f17a31fae1c221bfdc5deb3d15c98b387866b2561cd4fa367bf
+          fetch 2026-12-26 52046232799 17950299593 e02558adac637ccccded4ca09e19051aad913159727cddeb274024a455085cf4
+          (cd "$p/history" && sha256sum --check --strict SHA256SUMS)
+          (cd "$p/overlay" && sha256sum --check --strict SHA256SUMS)
+          cat "$p/history"/history.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz -C "$p/extract"
+          gpg --batch --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" "$p/overlay/overlay.json.gpg" > "$p/overlay.json"
+          cat > "$p/reconcile.py" <<'PY'
+          import json,sqlite3,csv,hashlib,collections as C,re,sys,datetime as D
+          from pathlib import Path
+          from scripts.rules_race_scope import classify,RULES
+          from scripts.form_person_aliases import person_key
+          p=Path(sys.argv[1])
+          def read(x):return json.loads(Path(x).read_text())
+          def norm(s):return re.sub(r'[^a-z0-9]','',re.sub(r'\s*\([A-Z]{2,3}\)\s*$','',str(s or ''),flags=re.I).lower())
+          def venue(s):return norm(re.sub(r'\s*\((?:AW|ALL WEATHER|IRE|GB|IRL)\)','',str(s),flags=re.I))
+          def state(pos,outcome):
+              o=norm(outcome)
+              if o in ('nr','nonrunner','withdrawn','reserve','abandoned','void','cancelled'):return 'NR',None
+              if pos is not None and str(pos).isdigit() and int(pos)>0:return 'FINISHED',int(pos)
+              m={'pu':'PU','pulled up':'PU','pulledup':'PU','f':'F','fell':'F','ur':'UR','unseatedrider':'UR','unseated':'UR','ro':'RO','ranout':'RO','bd':'BD','broughtdown':'BD','ref':'REF','refused':'REF','disqualified':'DSQ','dsq':'DSQ','dq':'DSQ','su':'SU','slippedup':'SU','co':'CO','carriedout':'CO','rr':'RR','refusedtorace':'REF'}
+              return m.get(o,'UNKNOWN'),None
+          db=p/'extract/shared/candidate.sqlite'
+          manifest=read(p/'extract/christmas-history-manifest.json')
+          with db.open('rb') as f:assert hashlib.file_digest(f,'sha256').hexdigest()==manifest['db_sha256']
+          with (p/'extract/shared/candidate-reference.csv').open(encoding='utf-8-sig',newline='') as f:refs={r['stage2_race_id']:r for r in csv.DictReader(f)}
+          def rule(rid):
+              r=refs.get(rid)
+              return bool(r and classify(r.get('race_type'),r.get('race_name'),r.get('region_scope'))==RULES)
+          overlay=read(p/'overlay.json')
+          active=overlay['candidate_snapshot']['career_candidates']
+          assert len(active)==243 and len(overlay['applied'])==49
+          docs={}
+          for date in ('2026-12-20','2026-12-21','2026-12-22','2026-12-26'):
+              s=read(p/date/'state.json');o=read(p/date/'verified-results.json')
+              assert s['result_day']==date and o['date']==date
+              assert s['status']=='VERIFIED_DAY_INTAKE' and s['declared']==s['verified']==len(o['results']) and not o['held']
+              docs[date]=o['results']
+          assert len(docs['2026-12-26'])==77
+          def official(r):
+              return [h for h in r['runners'] if state(h.get('position'),h.get('status'))[0]!='NR']
+          byhorse=C.defaultdict(list)
+          for r in docs['2026-12-26']:
+              for h in official(r):byhorse[norm(h['horse'])].append((r,h))
+          new_candidates=[]
+          for a in active:
+              h=a['runner'];name=h['horse']
+              for r,z in byhorse.get(norm(name),[]):
+                  exact=norm(name)==norm('Extravagant') and venue(r['course'])=='limerick' and r['off_dt'][11:16]=='12:25' and z.get('position')==5 and z.get('sp')=='33/1'
+                  e={'horse':name,'course':r['course'],'off':r['off_dt'],'result':z,'source':r['source'],'status':'IDENTITY_AND_RESULT_CORROBORATED' if exact else 'HOLD_IDENTITY_OR_FORM_FIELDS'}
+                  if exact:e.update({'weight_lbs':154,'sp_decimal':34,'beaten_lengths':16,'source_secondary':'https://www.racingpost.com/results/188/limerick/2026-12-26/936042/'})
+                  new_candidates.append(e)
+          assert any(z['status']=='IDENTITY_AND_RESULT_CORROBORATED' for z in new_candidates)
+          # Historical candidates remain segregated from the actual canonical DB.
+          scope=C.Counter();excluded=[];eligible=[]
+          for a in active:
+              for r in a['exact_candidates']:
+                  if not rule(r['race_id']):
+                      scope['outside_or_unclassified']+=1;excluded.append({'horse':a['runner']['horse'],'race_id':r['race_id'],'reason':'OUTSIDE_OR_UNCLASSIFIED_RULES'});continue
+                  outcome=state(r['finish_pos'],r['outcome'])
+                  if outcome[0]=='NR' or (r['audit_date']=='2026-09-30' and venue(r['audit_course'])=='bellewstown' and outcome[0]=='UNKNOWN'):
+                      scope['nonstart']+=1;continue
+                  if outcome[0]=='UNKNOWN':
+                      scope['unresolved_outcome']+=1;continue
+                  scope['eligible_starts']+=1
+                  if r['sp_decimal'] in (None,'') or r['weight_lbs'] in (None,''):scope['remaining_sp_weight']+=1
+                  eligible.append(r)
+          # Rolling window 13–26 December. Prior verified census counts for 13–19,
+          # exact refreshed final evidence 20–22 and 26, no racing 23–25.
+          expected={'2026-12-13':27,'2026-12-14':33,'2026-12-15':9,'2026-12-16':40,'2026-12-17':45,'2026-12-18':40,'2026-12-19':46,'2026-12-23':0,'2026-12-24':0,'2026-12-25':0}
+          expected.update({d:len(v) for d,v in docs.items()})
+          cx=sqlite3.connect(f'file:{db}?mode=ro',uri=True);cx.row_factory=sqlite3.Row
+          hist=C.defaultdict(dict)
+          for row in cx.execute("select r.race_date as date,r.course,r.id as race_id,u.horse_name,u.finish_pos,u.outcome,u.trainer,u.jockey from historical_races r join historical_runs u on u.race_id=r.id where r.race_date between '2026-12-13' and '2026-12-25'"):
+              a=dict(row)
+              if rule(a['race_id']) and state(a['finish_pos'],a['outcome'])[0]!='NR':hist[a['date'],venue(a['course'])].setdefault(a['race_id'],[]).append(a)
+          daily=[];rows=[];holds=[]
+          def pkey(s):return person_key(s)
+          for d,n in sorted(expected.items()):
+              groups=[(co,rid,hh) for (date,co),rs in hist.items() if date==d for rid,hh in rs.items()]
+              if d in docs:
+                  used=set();count=0
+                  for r in docs[d]:
+                      rr=official(r)
+                      if not rr or len({norm(z['horse']) for z in rr})!=len(rr):holds.append({'date':d,'course':r['course'],'off':r['off_dt'],'reason':'NONUNIQUE_OFFICIAL_FIELD'});continue
+                      if any(state(z.get('position'),z.get('status'))[0]=='UNKNOWN' or not pkey(z.get('jockey')) or not pkey(z.get('trainer')) for z in rr):holds.append({'date':d,'course':r['course'],'off':r['off_dt'],'reason':'MISSING_OFFICIAL_PERSON_OR_OUTCOME'});continue
+                      if d!='2026-12-26':
+                          candidates=[(rid,hh) for co,rid,hh in groups if co==venue(r['course']) and len(hh)==len(rr) and {norm(z['horse_name']) for z in hh}=={norm(z['horse']) for z in rr}]
+                          if len(candidates)!=1 or candidates[0][0] in used:holds.append({'date':d,'course':r['course'],'off':r['off_dt'],'reason':'FIELD_MATCH','matches':len(candidates)});continue
+                          rid,hh=candidates[0];used.add(rid)
+                          hm={norm(z['horse_name']):z for z in hh}
+                          mismatch=[z['horse'] for z in rr if state(z.get('position'),z.get('status'))!=state(hm[norm(z['horse'])]['finish_pos'],hm[norm(z['horse'])]['outcome']) or any(pkey(z.get(k))!=pkey(hm[norm(z['horse'])].get(k)) for k in ('trainer','jockey'))]
+                          if mismatch:holds.append({'date':d,'course':r['course'],'off':r['off_dt'],'reason':'DB_PERSON_OR_OUTCOME_MISMATCH','horses':mismatch});continue
+                      count+=1
+                      rows.extend({'date':d,'trainer':z['trainer'],'jockey':z['jockey'],'win':state(z.get('position'),z.get('status'))==('FINISHED',1)} for z in rr)
+                  daily.append({'date':d,'expected':n,'matched':count,'evidence':'verified_result_field_and_db' if d!='2026-12-26' else 'verified_boxing_day_intake'})
+              else:
+                  count=0
+                  for co,rid,hh in groups:
+                      if len({norm(z['horse_name']) for z in hh})!=len(hh) or any(state(z['finish_pos'],z['outcome'])[0]=='UNKNOWN' or not pkey(z['trainer']) or not pkey(z['jockey']) for z in hh):
+                          holds.append({'date':d,'reason':'DB_FIELD_PERSON_OR_OUTCOME','race_id':rid});continue
+                      count+=1
+                      rows.extend({'date':d,'trainer':z['trainer'],'jockey':z['jockey'],'win':state(z['finish_pos'],z['outcome'])==('FINISHED',1)} for z in hh)
+                  daily.append({'date':d,'expected':n,'matched':count,'evidence':'canonical_count_vs_prior_verified_census'})
+          rates={};unknown=[]
+          for role in ('trainer','jockey'):
+              pool=C.defaultdict(lambda:[0,0]);names=C.defaultdict(set)
+              for z in rows:
+                  k=pkey(z[role]);pool[k][0]+=1;pool[k][1]+=z['win'];names[k].add(z[role])
+              rates[role]={}
+              for a in active:
+                  name=a['runner'].get(role);k=pkey(name)
+                  if not k or k not in pool:
+                      if name not in unknown:unknown.append(name)
+                      continue
+                  n,w=pool[k];rates[role][k]={'name':name,'runs' if role=='trainer' else 'rides':n,'wins':w,'strike_rate':round(100*w/n,4),'source_names':sorted(names[k])}
+          report={'target':'2026-12-27','window':['2026-12-13','2026-12-26'],'boxing_day_verified_races':77,'boxing_day_target_name_overlaps':len(new_candidates),'boxing_day_identity_confirmed':sum(z['status']=='IDENTITY_AND_RESULT_CORROBORATED' for z in new_candidates),'historical_scope':dict(scope),'daily':daily,'rows':len(rows),'trainer_keys':len(rates['trainer']),'jockey_keys':len(rates['jockey']),'unmatched_people':len(unknown),'rate_field_holds':len(holds),'census_counts_match':all(x['matched']==x['expected'] for x in daily),'rates_validated':False,'score_ready':False,'master_changed':False}
+          (p/'out/summary.json').write_text(json.dumps(report,indent=2))
+          (p/'private.json').write_text(json.dumps({'report':report,'prior_overlay':overlay,'boxing_day_candidates':new_candidates,'scope_exclusions':excluded,'candidate_rates':rates,'unmatched_people':unknown,'rate_holds':holds},separators=(',',':')))
+          print(json.dumps(report))
+          
+          PY
+          PYTHONPATH="$GITHUB_WORKSPACE" python "$p/reconcile.py" "$p"
+          gpg --batch --yes --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 --output "$p/out/private.json.gpg" "$p/private.json" 3<<<"$HISTORY_BACKUP_PASSPHRASE"
+          (cd "$p/out" && sha256sum summary.json private.json.gpg > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: christmas-27-boxing-and-rates-private
+          path: ${{ runner.temp }}/day27-boxing/out/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Remove private scratch files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/day27-boxing"
