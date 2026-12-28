@@ -1,0 +1,298 @@
+name: Stage477 - 29 December all-horse external reconciliation
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage477-tuesday-all-horse-recovery.yml']
+permissions:
+  # GitHub requires contents:write for access to private draft release assets;
+  # identical to the validated Stage449 grant. No checkout credentials or publication.
+  contents: write
+  actions: read
+concurrency:
+  group: stage477-tuesday-consolidated
+  cancel-in-progress: false
+jobs:
+  recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HISTORY_BACKUP_PASSPHRASE: ${{ secrets.HISTORY_BACKUP_PASSPHRASE }}
+      RACING_API_USERNAME: ${{ secrets.RACING_API_USERNAME }}
+      RACING_API_PASSWORD: ${{ secrets.RACING_API_PASSWORD }}
+      PUNTERSEDGE_API_KEY: ${{ secrets.PUNTERSEDGE_API_KEY }}
+      TARGET_DAY: '2026-12-29'
+      CANONICAL_HISTORY_REQUIRED: '1'
+      RECOVERY_DECLARATION_PHASE: initial
+      ASKED_DATE: '2026-12-29'
+      RESULT_DAY: '2026-12-28'
+      PYTHONPATH: .:scripts
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Guard date, install and compile proven recovery engines
+        run: |
+          set -euo pipefail
+          today=$(TZ=Europe/Dublin date +%F)
+          [[ "$today" == 2026-12-28 ]]
+          python -m pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3 scikit-learn==1.6.1 joblib==1.4.2 freezegun==1.5.5 requests 'kagglehub>=0.3,<1' 'PyYAML>=6,<7' 'beautifulsoup4>=4.12,<5'
+          python -m py_compile scripts/canonical_history_source.py scripts/stage248_form_hpr.py scripts/stage250_career_import.py scripts/stage250_individual_import.py
+          python -c 'from scripts import stage248_form_hpr, stage250_career_import, stage250_individual_import'
+          mkdir -p stage239-work/restored stage239-output stage477-output
+      - name: Restore exact verified Stage474 checkpoint
+        run: |
+          set -euo pipefail
+          mkdir -p stage477-input
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/52178640282" | jq -e '.status=="completed" and .conclusion=="success" and .head_branch=="main"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/18003258131" | jq -e '.expired==false and .workflow_run.id==52178640282 and .digest=="sha256:b766b841d88d4be634177a850e90b4321d65578d545fb1c026685acca9b541e8"' >/dev/null
+          curl --fail --location --show-error --retry 2 --max-time 240 -H "Authorization: Bearer $GH_TOKEN" -o stage477-input/state.zip "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/18003258131/zip"
+          echo "b766b841d88d4be634177a850e90b4321d65578d545fb1c026685acca9b541e8  stage477-input/state.zip" | sha256sum --check
+          unzip -q stage477-input/state.zip -d stage477-input
+          rm stage477-input/state.zip
+          (cd stage477-input && sha256sum -c SHA256SUMS)
+          cat stage477-input/state.tar.gz.gpg.part-* | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --decrypt 3<<<"$HISTORY_BACKUP_PASSPHRASE" | tar -xz
+          rm stage477-input/state.tar.gz.gpg.part-*
+      - name: Refresh declarations once, only if missing or stale
+        run: |
+          set -euo pipefail
+          if ! python - <<'PY'
+          import datetime as D,json,os
+          z=json.load(open("data/racecards.json"))
+          t=D.datetime.fromisoformat(z["collected_at"].replace("Z","+00:00"))
+          assert 0<=(D.datetime.now(D.timezone.utc)-t).total_seconds()<1800
+          assert any(x.get("date")==os.environ["TARGET_DAY"] for x in z["runners"])
+          PY
+          then timeout 150s python collect-racecards.py; fi
+      - name: Reconcile every declared horse against the retained external career source and independent results
+        timeout-minutes: 330
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import collections as C,datetime as D,json,pathlib as P,sqlite3,shutil,time,subprocess,os
+          from scripts import stage248_form_hpr as R,stage250_career_import as CI,stage250_individual_import as IR,rules_race_scope as Scope
+          from scripts import stage248_incremental_results as J
+          from scripts.canonical_history_source import read_pointer
+          T=R.T;T.VIEWS=("shared",)
+          OUT=P.Path("stage477-output");IN=P.Path("stage477-input")
+          assert R.TARGET=="2026-12-29"
+          db=R.DB/"shared/candidate.sqlite";ref=R.DB/"shared/candidate-reference.csv";m=T.read(R.DB/"manifest.json");pointer=read_pointer()
+          prior=T.read(IN/"summary.json")
+          assert prior["coverage"]==100 and prior["remaining_gaps"]==0 and prior["rate_summary"]["matched_fields"]==399
+          assert m["source_version"]==pointer["version"]==143 and m["canonical_baseline_release"]==pointer["baseline_release_id"]
+          assert T.sha(db)==m["views"]["shared"]["database_sha256"] and T.sha(ref)==m["views"]["shared"]["reference_sha256"]
+          with sqlite3.connect(db) as c:
+              assert c.execute("select max(race_date) from historical_races").fetchone()[0]=="2026-12-27"
+          # Restore only the tiny original canonical manifest, not the database.
+          baseline=R.DB/"canonical-baseline-manifest.json"
+          if not baseline.exists():
+              release=json.loads(subprocess.check_output(["gh","api",f"repos/{os.environ['GITHUB_REPOSITORY']}/releases/{pointer['baseline_release_id']}"],text=True))
+              assert release["draft"] and release["tag_name"]==pointer["baseline_release_tag"]
+              assets=[a for a in release["assets"] if a["name"]=="canonical-manifest.json"];assert len(assets)==1
+              subprocess.run(["curl","--fail","--location","--show-error","--retry","2","-H","Authorization: Bearer "+os.environ["GH_TOKEN"],"-H","Accept: application/octet-stream","-o",str(baseline),f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/releases/assets/{assets[0]['id']}"],check=True,timeout=90)
+              assert T.sha(baseline)==pointer["baseline_manifest_sha256"]
+          # Preserve yesterday's independently checked complete results for the rolling census.
+          old=J.OUT/"verified-results.json"
+          if old.exists():
+              doc=T.read(old)
+              if doc.get("date")=="2026-12-27":T.dump(P.Path("data/racing-results/2026-12-27.json"),doc)
+          shutil.rmtree(J.OUT,ignore_errors=True)
+          z,active,fields,previous,errors=T.card_snapshot();assert not errors,errors
+          active=[h for h in active if R.rules_scope(h["date"],h["course"],h.get("race_type") or h.get("type"),h.get("race_name"),h["race_id"])==Scope.RULES]
+          assert active and len({str(h["horse_id"]) for h in active})==len(active)
+          ov=T.overlap(active,previous); ev=R.evidence()
+          T.dump(R.OUT/"historical-declaration-snapshot.json",{**z,"runners":active})
+          census={"target":R.TARGET,"races":len({h["race_id"] for h in active}),"active_horses":len(active),"meetings":dict(C.Counter(h["course"] for h in active))}
+          T.dump(OUT/"early-census.json",census);print("STAGE477_CENSUS",json.dumps(census),flush=True)
+          src=R.retained_kaggle_source();version=R.retained_source_version()
+          assert (R.W/"retained-kaggle"/"verified").read_text()==pointer["source_handle"]
+          index=R.Monthly.source_index(T,src,active,R.PREV,version,R.DB/"stage248-monthly-source-index.json")
+          index["canonical_declaration_identities"]={str(h["horse_id"]):[str(h.get(k)) for k in ("horse","sire","dam")] for h in active}
+          T.dump(R.DB/"stage248-monthly-source-index.json",index)
+          monthly,imported=CI.run(R,active,src,index);assert imported["declared_horses"]==len(active)
+          IR.canonicalize_verified_runs(R,active);monthly,individual=IR.run(R,active,index)
+          if any(x["missing_starts"] for x in monthly["shared"]):
+              R.jumps_monthly_merge(active,monthly,src,version,bulk_index=index);monthly=R.monthly_compare(active,index)
+          rr=R.monthly_gate(R.reviews(active,ov,ev),monthly)
+          actions=R.recent_archive_recovery(active,rr)
+          rr=R.monthly_gate(R.reviews(active,ov,ev),R.monthly_compare(active,index))
+          # Batch every declared horse's expected last run, not merely the gaps.
+          # The date provider is queried once per date (including its Sydney rollover);
+          # stop on entitlement/throttle denial rather than retrying a blocked source.
+          dates=sorted({x["expected"] for x in rr["shared"] if x.get("expected") and x["expected"]<R.PREV},reverse=True)
+          cache={};ext=C.defaultdict(list);provider_errors=[];checked=[]
+          for i in range(0,len(dates),7):
+              batch=dates[i:i+7];external,errs=T.fetch_external(set(batch),cache)
+              for d,rows in external.items():ext[d].extend(rows)
+              checked.extend(batch);provider_errors+=errs
+              if any(e.get("error") in ("HTTP_401","HTTP_402","HTTP_403","HTTP_406","HTTP_429","NO_CREDENTIAL") for e in errs):break
+          # Repair only actual residual fields with the already retained source.
+          import kagglehub
+          orig=kagglehub.dataset_download
+          try:
+              kagglehub.dataset_download=lambda *a,**k:src
+              work=R.monthly_tasks(rr,R.monthly_compare(active,index))
+              gapdates=sorted({x["expected"] for x in work["shared"] if R.gap(x) and x.get("expected") and x["expected"]<R.PREV})
+              for i in range(0,len(gapdates),max(1,len(gapdates))):
+                  batch=set(gapdates);scope={"shared":[{**x,"status":"MISSING_FORM"} for x in work["shared"] if R.gap(x) and x.get("expected") in batch]}
+                  wanted={str(x["horse_id"]) for x in scope["shared"]};subset=[h for h in active if str(h["horse_id"]) in wanted]
+                  a,b=T.recover_fields(subset,scope,ext,{**ev,"fields":[x for x in ev.get("fields",[]) if x.get("date") in batch]},R.PREV)
+                  actions.extend(a)
+          finally:kagglehub.dataset_download=orig
+          # Reuse the newest hourly result intake; if racing is unfinished, allow
+          # the same job to wait for final results rather than starting another run.
+          intake=P.Path("stage248-prior");intake.mkdir(exist_ok=True)
+          def hourly():
+              repo=os.environ["GITHUB_REPOSITORY"];name="stage248-intake-"+R.PREV
+              d=json.loads(subprocess.check_output(["gh","api",f"repos/{repo}/actions/artifacts?name={name}&per_page=100"],text=True,timeout=60))
+              for a in sorted(d["artifacts"],key=lambda x:x["created_at"],reverse=True):
+                  if a.get("expired"):continue
+                  run=a["workflow_run"]["id"]
+                  meta=json.loads(subprocess.check_output(["gh","api",f"repos/{repo}/actions/runs/{run}"],text=True,timeout=45))
+                  if meta.get("status")=="completed" and meta.get("conclusion")=="success" and meta.get("head_branch")=="main" and meta.get("path")==".github/workflows/stage248-incremental-results.yml":
+                      if T.read(intake/"state.json",{}).get("status")=="VERIFIED_DAY_INTAKE":break
+                      temp=P.Path("stage477-hourly");shutil.rmtree(temp,ignore_errors=True)
+                      subprocess.run(["gh","run","download",str(run),"--repo",repo,"--name",name,"--dir",str(temp)],check=True,timeout=120)
+                      s=T.read(temp/"checkpoint.json");assert s["result_day"]==R.PREV and s["payload_sha256"]==J.digest(s["payload"])
+                      for p in temp.iterdir():shutil.copy2(p,intake/p.name)
+                      break
+          try:hourly()
+          except (subprocess.SubprocessError,OSError,ValueError,KeyError) as e:provider_errors.append({"intake":type(e).__name__})
+          state=T.read(intake/"state.json",{})
+          if state.get("status")!="VERIFIED_DAY_INTAKE":
+              # Wait only for today's final scheduled race, bounded by the job limit.
+              off=[J.moment(h["race_time"]) for g in previous.values() for h in g if h.get("race_time")]
+              if off:
+                  wait=max(0,(max(off)+D.timedelta(minutes=12)-D.datetime.now(J.TZ)).total_seconds())
+                  if 0<wait<=7200:
+                      print("STAGE477_AWAITING_FINAL_RESULTS",round(wait),flush=True);time.sleep(wait)
+              J.run(R.PREV)
+              state=T.read(J.OUT/"state.json",{})
+              if state.get("future") or state.get("pending"):
+                  # One bounded refresh; provider circuit breakers are preserved.
+                  for p in J.OUT.iterdir():shutil.copy2(p,intake/p.name)
+                  if not state.get("future"):time.sleep(120);J.run(R.PREV)
+              intake=J.OUT
+          else:
+              J.OUT.mkdir(exist_ok=True)
+              for p in intake.iterdir():shutil.copy2(p,J.OUT/p.name)
+              intake=J.OUT
+          state=T.read(intake/"state.json",{});merged,profiles,held=R.ingest(intake)
+          day_complete=bool(state.get("status")=="VERIFIED_DAY_INTAKE" and state.get("declared",0)>0 and state.get("verified",0)+len(state.get("abandoned",[]))==state["declared"] and not held and not state.get("metadata_reviews"))
+          monthly=R.monthly_compare(active,index);reviews=R.monthly_gate(R.reviews(active,ov,ev),monthly)["shared"]
+          cards={str(x["horse_id"]):x for x in active}
+          # Explicitly reconcile overlap outcomes with exact current-day declaration and database.
+          cp=T.read(intake/"checkpoint.json");groups=J.census(R.PREV,cp["payload"]["declarations"],[],[])
+          current=T.read(intake/"verified-results.json")["results"];verified={}
+          for r in current:
+              ids=[rid for rid,g in groups.items() if J.validate(r,g,D.datetime.now(J.TZ)) is None]
+              if len(ids)==1:verified[ids[0]]=r
+          refs=T.refmap(ref)
+          with sqlite3.connect(db) as c:
+              for x in reviews:
+                  if x["status"] not in ("PENDING_SAME_DAY_RESULT","OVERLAP_PRIOR_HISTORY_UNVERIFIED"):continue
+                  h=cards[str(x["horse_id"])]
+                  matches=[(rid,a) for rid,g in groups.items() for a in g if T.E.exact(h,a) and not T.V.conflict(h,a)]
+                  if len(matches)!=1 or matches[0][0] not in verified:continue
+                  rid,a=matches[0];res=verified[rid];hits=[p for p in res["runners"] if J.horse(p["horse"])==J.horse(a["horse"])]
+                  outcome=J.outcome(hits[0]) if len(hits)==1 else ("NR",None) if not hits and J.eligibility(a) in ("NON_RUNNER","RESERVE") else None
+                  if outcome is None:continue
+                  actual=[]
+                  for oldid,co in c.execute("select id,course from historical_races where race_date=?",(R.PREV,)):
+                      if T.venue(co)!=T.venue(a["course"]) or not T.eligible_ref(refs.get(oldid)):continue
+                      _,hh=T.get_full(c,oldid)
+                      actual.extend(u for u in hh if T.E.exact(h,T.V.aid(u)) and not T.V.conflict(h,T.V.aid(u)) and T.V.st(u)[0]!="NR")
+                  if outcome[0]=="NR" and not actual and x.get("last_run_matched") and x.get("eligible_latest")==x.get("expected"):x["status"]="VERIFIED_RULES_HISTORY"
+                  elif outcome[0]!="NR" and len(actual)==1 and T.V.st(actual[0])==outcome:x.update(status="VERIFIED_RULES_HISTORY",latest=R.PREV,eligible_latest=R.PREV,last_run_matched=True)
+          # Full independent last-start verification for EVERY horse, including
+          # previously verified careers. Match complete race signature and exact
+          # current declaration identity, not merely name or form string.
+          ext[R.PREV].extend(current)
+          for e in ev.get("fields",[]):
+              if e.get("date","")<R.TARGET:
+                  try:ext[e["date"]].append(T.external_field(e))
+                  except (AssertionError,ValueError,KeyError,TypeError):pass
+          for d in dates:
+              for r in T.read(P.Path("data/racing-results")/(d+".json"),{}).get("results",[]):
+                  if J.trusted(r):ext[d].append(r)
+          for d,rows in ext.items():
+              unique={}
+              for r in rows:
+                  try:
+                      k=(T.venue(r["course"]),tuple(sorted(T.states(r["runners"]).items())))
+                      if T.rank_complete(dict(k[1])):unique[k]=r
+                  except (ValueError,KeyError,TypeError):continue
+              ext[d]=list(unique.values())
+          proofs=[];mp={str(x["horse_id"]):x for x in monthly["shared"]}
+          field_cache={}
+          with sqlite3.connect(db) as c:
+              for x in reviews:
+                  hid=str(x["horse_id"]);h=cards[hid];a=mp[hid];day=x.get("eligible_latest") or x.get("expected");status=x["status"]
+                  item={"horse":h["horse"],"horse_id":hid,"status":status,"last_run_checked":day,"external_master_starts":a["source_starts"],"master_starts_matched":a["matched_starts"],"independent_verified":False}
+                  if status in ("VERIFIED_DEBUTANT","POINT_TO_POINT_EXCLUDED","FRENCH_FORM_EXCLUDED","OVERSEAS_FORM_EXCLUDED","VERIFIED_VOID_EXCLUDED"):
+                      hits=[e for e in ev.get("scope",[])+ev.get("abandoned",[]) if str(e.get("horse_id"))==hid and T.E.exact(h,e) and not T.V.conflict(h,e) and T.source_urls(e)]
+                      if len(hits)==1:item.update(independent_verified=True,evidence=hits[0]["sources"],method="EXACT_EXTERNAL_SCOPE_REVIEW")
+                  elif status=="VERIFIED_RULES_HISTORY" and day:
+                      candidates=[]
+                      for rid,n,horseid,sire,dam in c.execute("select r.id,u.horse_name,u.horse_source_id,u.sire,u.dam from historical_runs u join historical_races r on r.id=u.race_id where r.race_date=? and (u.horse_source_id=? or u.horse_name_norm=?)",(day,h["horse_id"],T.I.normname(h["horse"]))):
+                          if not T.eligible_ref(refs.get(rid)) or not T.E.exact(h,{"horse":n,"horse_id":horseid,"sire":sire,"dam":dam}):continue
+                          if rid not in field_cache:
+                              race,rows=T.get_full(c,rid);states={T.V.n(p[3]):T.V.st(p) for p in rows if T.V.st(p)[0]!="NR"}
+                              field_cache[rid]=(T.venue(race[2]),states)
+                          venue,states=field_cache[rid]
+                          if T.V.n(h["horse"]) not in states:continue
+                          for r in ext.get(day,[]):
+                              if T.venue(r["course"])==venue and T.states(r["runners"])==states:
+                                  candidates.append((rid,r))
+                      if len({rid for rid,r in candidates})==1:
+                          r=candidates[0][1];item.update(independent_verified=True,method="EXACT_EXTERNAL_FULL_FIELD_OUTCOME",evidence=r.get("external_verification") or r.get("source"))
+                  if not item["independent_verified"]:item["reason"]="NO_EXACT_INDEPENDENT_SCOPE_OR_LAST_RUN_EVIDENCE"
+                  proofs.append(item)
+          assert len(proofs)==len(active)
+          gaps=[x for x in monthly["shared"] if x["missing_starts"] or x["conflicts"] or x["richer_source_fields"]]
+          formids={str(x["horse_id"]) for x in gaps}|{str(x["horse_id"]) for x in reviews if R.gap(x) or x["status"]=="PENDING_SAME_DAY_RESULT"}
+          externalids={x["horse_id"] for x in proofs if not x["independent_verified"]}
+          coverage=round(100*(len(active)-len(formids))/len(active),2)
+          with sqlite3.connect(db) as c:
+              assert c.execute("pragma quick_check").fetchone()==("ok",) and not c.execute("pragma foreign_key_check").fetchone()
+              last,n=c.execute("select max(race_date),count(*) from historical_races").fetchone();assert last<R.TARGET
+          report={**census,"active_runners":len(active),"source_version":version,"canonical_baseline_release":pointer["baseline_release_id"],"canonical_baseline_through":pointer["through"],"historical_through":last,"historical_races":n,"status_counts":dict(C.Counter(x["status"] for x in reviews)),"historical_form_coverage":coverage,"final_form_coverage":coverage,"coverage":coverage,"remaining_gaps":len(formids),"external_validation_attempted":len(proofs),"external_verified":len(active)-len(externalids),"external_unconfirmed":len(externalids),"external_provider_dates":len(checked),"external_provider_errors":provider_errors,"intake_declared":state.get("declared",0),"intake_verified":state.get("verified",0),"full_day_census_ready":day_complete,"current_results":state.get("status"),"rate_rebuild_complete":False,"score_ready":False,"production_changed":False}
+          T.dump(OUT/"summary.json",report);T.dump(OUT/"external-horse-receipts.json",proofs);T.dump(OUT/"gap-worklist.json",{"form":[x for x in reviews if str(x["horse_id"]) in formids],"monthly":gaps,"external":[x for x in proofs if not x["independent_verified"]],"current_day_held":held})
+          T.dump(R.OUT/"shared-monthly-source-audit.json",monthly["shared"]);T.dump(R.OUT/"shared-form-review.json",reviews);T.dump(R.OUT/"external-horse-receipts.json",proofs)
+          m.update(target=R.TARGET,target_exclusive=R.PREV,score_ready=False,production_changed=False,views={"shared":{"through":last,"races":n,"database_sha256":T.sha(db),"reference_sha256":T.sha(ref)}})
+          T.dump(R.DB/"manifest.json",m)
+          print("STAGE477_SUMMARY",json.dumps(report),flush=True)
+          shutil.rmtree(R.W/"retained-kaggle",ignore_errors=True)
+          PY
+          git rev-parse HEAD > stage477-output/source-commit.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage477-tuesday-diagnostics-${{ github.run_id }}
+          path: |
+            stage477-output/*.json
+            stage477-output/*.txt
+            stage248-output/state.json
+          retention-days: 7
+      - name: Preserve private reconciled state, never publish or change models
+        if: success()
+        run: |
+          set -euo pipefail
+          tar -cf - stage239-work/restored stage239-output stage248-output | gzip -1 | gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 3<<<"$HISTORY_BACKUP_PASSPHRASE" | split -b 256M -d -a 3 - stage477-output/state.tar.gz.gpg.part-
+          (cd stage477-output && sha256sum *.json *.txt state.tar.gz.gpg.part-* > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: stage477-tuesday-shadow-${{ github.run_id }}
+          path: stage477-output/
+          retention-days: 7
+      - name: Clean private state
+        if: always()
+        run: rm -rf stage477-input stage477-hourly stage248-prior stage248-output stage239-work stage239-output
